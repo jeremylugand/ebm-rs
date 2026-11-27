@@ -63,9 +63,13 @@ pub(crate) struct RawTerm {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum ClassLabel {
+    /// A boolean label.
     Bool(bool),
+    /// An integer label.
     Int(i64),
+    /// A floating-point label.
     Float(f64),
+    /// A string label.
     Str(String),
 }
 

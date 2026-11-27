@@ -37,12 +37,15 @@ pub enum Column<'a> {
     /// category is binned once per batch, then rows are a table lookup.
     /// A code past the end of `categories` goes to the unknown bin.
     Codes {
+        /// One code per row: an index into `categories`, or negative for missing.
         codes: &'a [i32],
+        /// The distinct values the codes refer to.
         categories: &'a [Value<'a>],
     },
 }
 
 impl Column<'_> {
+    /// Number of rows in the column.
     pub fn len(&self) -> usize {
         match self {
             Column::Numbers(v) => v.len(),
@@ -52,6 +55,7 @@ impl Column<'_> {
         }
     }
 
+    /// Whether the column has no rows.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

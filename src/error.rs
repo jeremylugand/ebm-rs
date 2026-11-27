@@ -3,9 +3,11 @@ use thiserror::Error;
 /// Errors raised while loading a model or scoring a row.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// The model file could not be read.
     #[error("failed to read model file: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The input is not valid JSON.
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -13,23 +15,38 @@ pub enum Error {
     #[error("invalid model: {0}")]
     Format(String),
 
+    /// The model uses a link function this crate does not implement
+    /// (for example `probit` or `cloglog`).
     #[error("unsupported link function '{0}'")]
     UnsupportedLink(String),
 
     #[error("got {got} values (or columns) but the model expects {expected} features")]
-    RowLength { expected: usize, got: usize },
-
-    #[error("column {column} has {got} rows but column 0 has {expected}")]
-    ColumnLength {
-        column: usize,
+    /// A row or batch has a different number of features than the model.
+    RowLength {
+        /// Number of features the model has.
         expected: usize,
+        /// Number of values or columns given.
         got: usize,
     },
 
+    /// The columns of a batch have different lengths.
+    #[error("column {column} has {got} rows but column 0 has {expected}")]
+    ColumnLength {
+        /// Index of the column whose length differs.
+        column: usize,
+        /// Length of column 0.
+        expected: usize,
+        /// Length of this column.
+        got: usize,
+    },
+
+    /// A classification-only method (such as `predict_proba`) was called
+    /// on a regression model.
     #[error("this operation needs a classification model")]
     NotClassifier,
 }
 
+/// Shorthand for `Result<T, ebm::Error>`.
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn format_err<T>(msg: impl Into<String>) -> Result<T> {

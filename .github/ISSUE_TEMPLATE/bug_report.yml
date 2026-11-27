@@ -1,0 +1,27 @@
+name: Bug report
+description: Something fails, or ebm-rs gives a different result from interpret
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: >
+        A short script, ideally. If results differ from interpret, the model JSON
+        (`ebm.to_json(path, detail="minimal")`) and one row that differs help most.
+      render: python
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: ebm-rs, interpret, Python or Rust, and OS.
+      placeholder: ebm-rs 0.1.0, interpret 0.7.8, Python 3.12, macOS 15
+    validations:
+      required: true

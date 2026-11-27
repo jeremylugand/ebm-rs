@@ -4,6 +4,10 @@ Fast inference for [InterpretML](https://github.com/interpretml/interpret) Expla
 Boosting Machines, written in Rust. Train with `interpret`, then score with `ebm_rs`.
 Results match `interpret`'s to floating-point rounding.
 
+```bash
+pip install ebm-rs
+```
+
 ## Getting a model
 
 **From a JSON file.** Save the model where you train, load it where you predict.
@@ -127,3 +131,8 @@ pip-audit ./python && pip-audit -r python/requirements-dev.txt
 
 The package needs Python 3.10 or newer. One wheel per platform covers every Python
 version from 3.10 up.
+
+## License
+
+MIT. ebm-rs is an independent project, not affiliated with or endorsed by Microsoft or
+the InterpretML project.

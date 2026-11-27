@@ -28,6 +28,8 @@
 //! # Ok::<(), ebm::Error>(())
 //! ```
 
+#![warn(missing_docs)]
+
 mod batch;
 mod error;
 mod json;

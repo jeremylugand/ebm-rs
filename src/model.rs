@@ -16,8 +16,11 @@ use crate::json::{CategoryEntry, ClassLabel, JsonF64, RawFeature, RawFile, RawTe
 ///   Categories the model never saw go to the unknown bin.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Value<'a> {
+    /// A missing value (`None`, `NaN`, null).
     Missing,
+    /// A number.
     Number(f64),
+    /// A string.
     Text(&'a str),
 }
 
@@ -45,19 +48,27 @@ impl<'a, T: Into<Value<'a>>> From<Option<T>> for Value<'a> {
     }
 }
 
+/// How a feature is binned, as set when the model was trained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeatureKind {
+    /// Numeric, binned by cut points.
     Continuous,
+    /// Unordered categories.
     Nominal,
+    /// Ordered categories.
     Ordinal,
 }
 
 /// The link function that maps an additive score to a prediction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Link {
+    /// Regression; the prediction is the score.
     Identity,
+    /// Regression with a log link (for example Poisson); the prediction is `exp(score)`.
     Log,
+    /// Binary classification; the probability is `sigmoid(score)`.
     Logit,
+    /// Multiclass classification; the probabilities are `softmax(scores)`.
     Mlogit,
 }
 
@@ -73,16 +84,24 @@ impl Link {
     }
 }
 
+/// What the model predicts.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Task {
-    Classification { classes: Vec<ClassLabel> },
+    /// Classification over these classes, in the model's order.
+    Classification {
+        /// The class labels, in the order of `predict_proba`'s columns.
+        classes: Vec<ClassLabel>,
+    },
+    /// Regression.
     Regression,
 }
 
 /// The result of [`Ebm::predict`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Prediction<'m> {
+    /// The most likely class, for a classifier.
     Class(&'m ClassLabel),
+    /// The predicted value, for a regressor.
     Value(f64),
 }
 
@@ -90,6 +109,7 @@ pub enum Prediction<'m> {
 /// equals [`Ebm::decision_function`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Explanation {
+    /// The model's intercept: one value per score.
     pub intercept: Vec<f64>,
     /// `contributions[term][score]`: one entry per term, each holding
     /// `n_scores` values (1 for regression and binary classification).
@@ -310,12 +330,14 @@ impl Ebm {
         Self::from_reader(std::io::BufReader::new(file))
     }
 
+    /// Load a model from a reader yielding the JSON written by `ebm.to_json()`.
     pub fn from_reader(mut reader: impl Read) -> Result<Self> {
         let mut s = String::new();
         reader.read_to_string(&mut s)?;
         Self::from_json_str(&s)
     }
 
+    /// Load a model from a string holding the JSON written by `ebm.to_json()`.
     pub fn from_json_str(s: &str) -> Result<Self> {
         let raw: RawFile = serde_json::from_str(s)?;
         Self::from_raw(raw)
@@ -403,10 +425,12 @@ impl Ebm {
         })
     }
 
+    /// Whether the model is a classifier (and its classes) or a regressor.
     pub fn task(&self) -> &Task {
         &self.task
     }
 
+    /// The link function that turns scores into predictions.
     pub fn link(&self) -> Link {
         self.link
     }
@@ -416,22 +440,27 @@ impl Ebm {
         self.intercept.len()
     }
 
+    /// The intercept: one value per score.
     pub fn intercept(&self) -> &[f64] {
         &self.intercept
     }
 
+    /// Number of features each row must have.
     pub fn n_features(&self) -> usize {
         self.features.len()
     }
 
+    /// Feature names, in the order rows and batches must use.
     pub fn feature_names(&self) -> impl Iterator<Item = &str> {
         self.features.iter().map(|f| f.name.as_str())
     }
 
+    /// How feature `index` is binned, or `None` if there is no such feature.
     pub fn feature_kind(&self, index: usize) -> Option<FeatureKind> {
         self.features.get(index).map(|f| f.kind)
     }
 
+    /// Position of the feature called `name`, if any.
     pub fn feature_index(&self, name: &str) -> Option<usize> {
         self.features.iter().position(|f| f.name == name)
     }

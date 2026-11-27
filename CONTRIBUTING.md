@@ -1,0 +1,74 @@
+# Contributing to ebm-rs
+
+Thanks for helping. Bug reports, model files that score differently from
+`interpret`, and pull requests are all welcome.
+
+## The one rule
+
+ebm-rs must give the same outputs as `interpret`, to floating-point rounding. Every
+change keeps the parity tests passing at a tolerance of 1e-12. If you find a model
+where the two disagree, that's a bug: please open an issue, with the model JSON if
+you can share it.
+
+## Setup
+
+You need a Rust toolchain (1.88 or newer) and, for the Python bindings, Python 3.10+
+and [uv](https://docs.astral.sh/uv/) or pip.
+
+```bash
+git clone https://github.com/jeremy010203/ebm-rs && cd ebm-rs
+```
+
+```bash
+uv venv && uv pip install -r python/requirements-dev.txt
+```
+
+```bash
+.venv/bin/maturin develop --release -m python/Cargo.toml
+```
+
+## Checks
+
+CI runs all of these on every pull request:
+
+```bash
+cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
+```
+
+```bash
+cargo test && cargo test --no-default-features
+```
+
+```bash
+.venv/bin/pytest python/tests
+```
+
+```bash
+.venv/bin/ruff check . && .venv/bin/ruff format --check . && (cd python && ../.venv/bin/mypy)
+```
+
+## Test fixtures
+
+`tests/fixtures/` holds models trained with `interpret`, with `interpret`'s own
+outputs on sample and edge-case rows. Both the Rust and the Python tests compare
+against them. To add a model or regenerate them (for example after upgrading
+`interpret`):
+
+```bash
+uv pip install -r scripts/requirements.txt && .venv/bin/python scripts/make_fixtures.py
+```
+
+Training is seeded, so regenerating without changes gives byte-identical files.
+
+## Performance changes
+
+If a change is meant to make something faster, include before and after numbers from
+`cargo run --release --example bench` (Rust) or `scripts/bench_bindings.py` (Python),
+and the machine you ran them on. See [BENCHMARKS.md](BENCHMARKS.md).
+
+## Pull requests
+
+- Keep each pull request to one change, and add a test for it.
+- Add a line to the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md) for anything
+  users would notice.
+- By contributing, you agree that your contribution is licensed under the MIT license.

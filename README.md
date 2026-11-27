@@ -1,5 +1,11 @@
 # ebm-rs
 
+[![CI](https://github.com/jeremy010203/ebm-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jeremy010203/ebm-rs/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/ebm.svg)](https://crates.io/crates/ebm)
+[![docs.rs](https://img.shields.io/docsrs/ebm)](https://docs.rs/ebm)
+[![PyPI](https://img.shields.io/pypi/v/ebm-rs.svg)](https://pypi.org/project/ebm-rs/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A Rust inference engine for **Explainable Boosting Machines** (EBMs) trained with
 Microsoft's [InterpretML](https://github.com/interpretml/interpret).
 
@@ -19,6 +25,16 @@ prediction = inverse_link(score)
 There are no trees to walk. Each feature is binned, the score for each term is looked
 up, and the scores are summed. Because every term adds its own score, each prediction
 comes with an exact explanation.
+
+## Install
+
+```bash
+cargo add ebm
+```
+
+```bash
+pip install ebm-rs
+```
 
 ## Usage
 
@@ -163,3 +179,17 @@ To regenerate the fixtures, for example after upgrading `interpret`:
 uv venv && uv pip install -r scripts/requirements.txt
 .venv/bin/python scripts/make_fixtures.py
 ```
+
+## Contributing
+
+Bug reports, models that score differently from `interpret`, and pull requests are
+welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), and report security issues as
+described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE).
+
+ebm-rs is an independent project, not affiliated with or endorsed by Microsoft or the
+InterpretML project. EBMs and the `interpret` package are theirs; this crate only reads
+the models `interpret` exports.

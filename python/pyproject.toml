@@ -8,13 +8,27 @@ version = "0.1.0"
 description = "Fast inference for InterpretML Explainable Boosting Machines, written in Rust"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jérémy Lugand" }]
+keywords = ["ebm", "explainable-boosting-machine", "interpretml", "interpretability", "inference"]
 dependencies = ["numpy>=1.23"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: Implementation :: CPython",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
 ]
+
+[project.urls]
+Repository = "https://github.com/jeremy010203/ebm-rs"
+Issues = "https://github.com/jeremy010203/ebm-rs/issues"
+Changelog = "https://github.com/jeremy010203/ebm-rs/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 test = ["pytest", "pandas", "polars", "pyarrow"]

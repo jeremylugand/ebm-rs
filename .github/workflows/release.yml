@@ -1,0 +1,145 @@
+name: Release
+
+# Run manually to build and test the wheels without publishing anything.
+# Pushing a tag like v0.1.0 also publishes to PyPI and crates.io (see RELEASING.md).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versions agree with each other and with the tag
+        run: |
+          crate=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          binding=$(grep -m1 '^version' python/Cargo.toml | cut -d'"' -f2)
+          py=$(grep -m1 '^version' python/pyproject.toml | cut -d'"' -f2)
+          echo "ebm $crate, ebm-rs-python $binding, ebm-rs (PyPI) $py"
+          test "$crate" = "$binding" && test "$crate" = "$py"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then test "v$crate" = "$GITHUB_REF_NAME"; fi
+
+  wheels:
+    needs: check-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64, test: true }
+          - { os: ubuntu-24.04-arm, target: aarch64, test: true }
+          - { os: macos-latest, target: aarch64, test: true }
+          - { os: macos-latest, target: x86_64, test: false } # cross-compiled
+          - { os: windows-latest, target: x64, test: true }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -m python/Cargo.toml
+          manylinux: auto
+      - name: Test the wheel
+        if: matrix.test
+        shell: bash
+        run: |
+          pip install ebm-rs --no-index --find-links dist
+          pip install pytest pandas polars pyarrow
+          pytest python/tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: dist
+
+  sdist:
+    needs: check-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist -m python/Cargo.toml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and test from the sdist
+        run: |
+          pip install dist/*.tar.gz pytest pandas
+          pytest python/tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+  crate:
+    needs: check-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo publish -p ebm --dry-run
+
+  publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [wheels, sdist, crate]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # PyPI trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-crate:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [wheels, sdist, crate]
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      id-token: write # crates.io trusted publishing
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip if this version is already on crates.io (the first one is published by hand)
+        id: exists
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          code=$(curl -s -o /dev/null -w '%{http_code}' -A "ebm-rs release workflow" \
+            "https://crates.io/api/v1/crates/ebm/$version")
+          echo "published=$([ "$code" = 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.exists.outputs.published == 'false'
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.exists.outputs.published == 'false'
+        id: auth
+      - run: cargo publish -p ebm
+        if: steps.exists.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish-pypi, publish-crate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the GitHub release with the wheels attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "See [CHANGELOG.md](CHANGELOG.md)."
