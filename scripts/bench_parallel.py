@@ -32,7 +32,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from make_fixtures import OUT, train_models  # noqa: E402
+from make_fixtures import OUT, train_models
 
 MODELS = ["binary", "multiclass", "breast_cancer"]
 N_SAMPLE_ROWS = 150
@@ -57,7 +57,8 @@ _state = {}
 
 def _init(payload, n_workers, barrier):
     warnings.filterwarnings("ignore")
-    models = pickle.loads(payload)
+    # Safe: the payload was pickled moments ago by our own parent process.
+    models = pickle.loads(payload)  # noqa: S301
     _state["barrier"] = barrier
     _state["models"] = {}
     rows_each = SCALING_BATCH // n_workers

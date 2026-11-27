@@ -58,7 +58,7 @@ def edge_rows(model, X):
     """Rows that probe binning edge cases, built from a typical row."""
     base = X.iloc[0].tolist()
     rows = []
-    for fi, (ftype, levels) in enumerate(zip(model.feature_types_in_, model.bins_)):
+    for fi, (ftype, levels) in enumerate(zip(model.feature_types_in_, model.bins_, strict=True)):
         probes = []
         if ftype == "continuous":
             for cuts in levels:
@@ -67,7 +67,7 @@ def edge_rows(model, X):
             probes += [-np.inf, np.inf, np.nan, "not a number", " 1.5 ", "-1e300", 1e300]
         else:
             cats = list(levels[0].keys())
-            probes += cats + [None, "__never_seen__", ""]
+            probes += [*cats, None, "__never_seen__", ""]
             if all(c.lstrip("-").isdigit() for c in cats):
                 probes += [float(cats[0]), int(cats[-1]), 12345.0]
         for p in probes:
@@ -111,9 +111,7 @@ def write_fixture(name, model, X):
         "rows": [[encode(v) for v in r] for r in rows],
         "decision_function": scores.tolist(),
         "contributions": contributions.tolist(),
-        "predict": [
-            p.item() if hasattr(p, "item") else p for p in model.predict(Xt)
-        ],
+        "predict": [p.item() if hasattr(p, "item") else p for p in model.predict(Xt)],
     }
     if hasattr(model, "predict_proba"):
         cases["predict_proba"] = model.predict_proba(Xt).tolist()
@@ -131,31 +129,28 @@ def train_models(only=None):
     are fitted; the random draws still happen in the same order, so a model
     comes out identical whether or not the others are fitted.
     """
-    want = lambda name: only is None or name in only
+
+    def want(name):
+        return only is None or name in only
+
     rng = np.random.default_rng(SEED)
-    common = dict(random_state=SEED, outer_bags=4, max_bins=128)
+    common = {"random_state": SEED, "outer_bags": 4, "max_bins": 128}
 
     X, s = synthetic(2000, rng)
 
     y = (s + rng.normal(0, 0.5, len(s)) > 0.3).astype(int)
     if want("binary"):
-        m = ExplainableBoostingClassifier(
-            feature_types=FEATURE_TYPES, interactions=4, **common
-        )
+        m = ExplainableBoostingClassifier(feature_types=FEATURE_TYPES, interactions=4, **common)
         yield "binary", m.fit(X, y), X
 
     y = np.where(s < -0.3, "low", np.where(s < 0.6, "mid", "high"))
     if want("multiclass"):
-        m = ExplainableBoostingClassifier(
-            feature_types=FEATURE_TYPES, interactions=3, **common
-        )
+        m = ExplainableBoostingClassifier(feature_types=FEATURE_TYPES, interactions=3, **common)
         yield "multiclass", m.fit(X, y), X
 
     y = 3.0 * s + rng.normal(0, 0.3, len(s))
     if want("regression"):
-        m = ExplainableBoostingRegressor(
-            feature_types=FEATURE_TYPES, interactions=4, **common
-        )
+        m = ExplainableBoostingRegressor(feature_types=FEATURE_TYPES, interactions=4, **common)
         yield "regression", m.fit(X, y), X
 
     y = rng.poisson(np.exp(0.5 * s))

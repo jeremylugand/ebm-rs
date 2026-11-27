@@ -7,17 +7,17 @@ Results match `interpret`'s to floating-point rounding.
 ```python
 import ebm_rs
 
-model = ebm_rs.Ebm.from_interpret(fitted_ebm)   # or: ebm_rs.Ebm.load("model.json")
+model = ebm_rs.Ebm.from_interpret(fitted_ebm)  # or: ebm_rs.Ebm.load("model.json")
 
 # Batches: pandas, polars, pyarrow, numpy, or a dict of columns
-proba  = model.predict_proba(df)                # (n, n_classes)
+proba = model.predict_proba(df)  # (n, n_classes)
 labels = model.predict(df)
 scores = model.decision_function(df)
-terms  = model.explain(df)                      # per-term contributions, like interpret's eval_terms
+terms = model.explain(df)  # per-term contributions, like interpret's eval_terms
 
 # One row: a dict keyed by feature name, or a list in feature order
 model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
-model.explain_one([42, "blue", 3])              # {"age": ..., "color": ..., "age & color": ...}
+model.explain_one([42, "blue", 3])  # {"age": ..., "color": ..., "age & color": ...}
 ```
 
 To save a model from `interpret` instead of converting it in memory, use
@@ -67,6 +67,38 @@ maturin develop --release -m python/Cargo.toml
 ```bash
 pytest python/tests
 ```
+
+## Code quality and security checks
+
+CI runs these on every push. Run them from the repository root:
+
+```bash
+pip install -r python/requirements-dev.txt
+```
+
+```bash
+ruff check . && ruff format --check .
+```
+
+```bash
+cd python && mypy
+```
+
+```bash
+cargo audit
+```
+
+```bash
+pip-audit ./python && pip-audit -r python/requirements-dev.txt
+```
+
+- **mypy** runs in strict mode on the package, with relaxed settings for the tests.
+- **cargo audit** fails on any known vulnerability in a Rust dependency. "Unmaintained"
+  notices are only reported: `chrono` and `chrono-tz`, which arrive through Arrow, are
+  currently flagged as unmaintained, with no vulnerability and no replacement
+  available.
+- The `Security audit` workflow also runs weekly, to catch new advisories against
+  dependencies that haven't changed.
 
 The package needs Python 3.10 or newer. One wheel per platform covers every Python
 version from 3.10 up.

@@ -111,7 +111,7 @@ polars and pyarrow inputs, and can convert a fitted `interpret` model in memory:
 import ebm_rs
 
 model = ebm_rs.Ebm.from_interpret(fitted_ebm)
-model.predict_proba(df)                         # pandas / polars / pyarrow / numpy
+model.predict_proba(df)  # pandas / polars / pyarrow / numpy
 model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
 ```
 

@@ -1,0 +1,39 @@
+name: Security audit
+
+# Scan dependencies for known vulnerabilities on every change and once a
+# week, so new advisories against unchanged dependencies are caught too.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+jobs:
+  rust:
+    name: cargo audit (RustSec)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Fails on vulnerabilities; "unmaintained" notices are reported only.
+      - run: cargo audit
+
+  python:
+    name: pip-audit (PyPI advisories)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      - name: Runtime dependencies of the ebm-rs package
+        run: pip-audit ./python
+      - name: Development and test tools
+        run: pip-audit -r python/requirements-dev.txt
+      - name: Fixture and benchmark tools
+        run: pip-audit -r scripts/requirements.txt

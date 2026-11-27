@@ -4,8 +4,15 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 import numpy as np
+from numpy.typing import NDArray
 
 _Op = Literal["decision_function", "predict_proba", "predict", "explain"]
+# One column of a batch, as the compiled module expects it.
+_Spec = (
+    tuple[Literal["numbers"], NDArray[np.float64]]
+    | tuple[Literal["codes"], NDArray[np.int32], list[Any]]
+    | tuple[Literal["values"], list[Any]]
+)
 
 class Model:
     @staticmethod
@@ -32,5 +39,5 @@ class Model:
     def predict_proba_one(self, row: Mapping[str, Any] | Any) -> list[float]: ...
     def predict_one(self, row: Mapping[str, Any] | Any) -> Any: ...
     def explain_one(self, row: Mapping[str, Any] | Any) -> dict[str, float | list[float]]: ...
-    def score_columns(self, op: _Op, specs: list[tuple], parallel: bool = True) -> np.ndarray: ...
+    def score_columns(self, op: _Op, specs: list[_Spec], parallel: bool = True) -> np.ndarray: ...
     def score_arrow(self, op: _Op, table: Any, parallel: bool = True) -> np.ndarray: ...

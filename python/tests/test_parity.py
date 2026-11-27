@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -18,7 +19,12 @@ import ebm_rs
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 MODELS = ["binary", "multiclass", "regression", "poisson", "breast_cancer"]
 N_SAMPLE = 150  # ordinary rows at the start of each cases file; the rest are edge cases
-TOL = dict(rtol=1e-12, atol=1e-12)
+TOL = 1e-12
+
+
+def close(actual: Any, desired: Any) -> None:
+    """Equal to within floating-point rounding."""
+    np.testing.assert_allclose(actual, desired, rtol=TOL, atol=TOL)
 
 
 def decode(v):
@@ -37,19 +43,19 @@ class Case:
         self.scores = np.asarray(raw["decision_function"])
         self.contributions = np.asarray(raw["contributions"])
         self.predict = np.asarray(raw["predict"])
-        self.proba = np.asarray(raw["predict_proba"]) if "predict_proba" in raw else None
+        self.proba = np.asarray(raw.get("predict_proba", []))
 
     def check(self, X, rows=slice(None), parallel=True):
         """All four batch methods on X match the expected outputs for `rows`."""
         m = self.model
-        np.testing.assert_allclose(m.decision_function(X, parallel=parallel), self.scores[rows], **TOL)
-        np.testing.assert_allclose(m.explain(X, parallel=parallel), self.contributions[rows], **TOL)
+        close(m.decision_function(X, parallel=parallel), self.scores[rows])
+        close(m.explain(X, parallel=parallel), self.contributions[rows])
         got = m.predict(X, parallel=parallel)
         if m.task == "classification":
             assert (got == self.predict[rows]).all()
-            np.testing.assert_allclose(m.predict_proba(X, parallel=parallel), self.proba[rows], **TOL)
+            close(m.predict_proba(X, parallel=parallel), self.proba[rows])
         else:
-            np.testing.assert_allclose(got, self.predict[rows], **TOL)
+            close(got, self.predict[rows])
 
     def numeric_or_text(self, rows):
         """Per column: 'number' if every non-missing value is a number, else 'text'
@@ -78,18 +84,18 @@ def test_single_rows_as_lists_and_dicts(case):
     m = case.model
     for i, row in enumerate(case.rows):
         want = case.scores[i]
-        np.testing.assert_allclose(m.decision_function_one(row), want, **TOL)
-        as_dict = dict(zip(case.columns, row))
-        np.testing.assert_allclose(m.decision_function_one(as_dict), want, **TOL)
+        close(m.decision_function_one(row), want)
+        as_dict = dict(zip(case.columns, row, strict=True))
+        close(m.decision_function_one(as_dict), want)
         if m.task == "regression":
             assert m.predict_one(row) == pytest.approx(case.predict[i], rel=1e-12)
         else:
             assert m.predict_one(row) == case.predict[i]
-        if case.proba is not None:
-            np.testing.assert_allclose(m.predict_proba_one(row), case.proba[i], **TOL)
+        if m.task == "classification":
+            close(m.predict_proba_one(row), case.proba[i])
         explained = m.explain_one(row)
         assert list(explained) == m.term_names
-        np.testing.assert_allclose(list(explained.values()), case.contributions[i], **TOL)
+        close(list(explained.values()), case.contributions[i])
 
 
 # ---- numpy ---------------------------------------------------------------
@@ -176,7 +182,9 @@ def polars_frame(case, rows, categorical=None):
     for j, name in enumerate(case.columns):
         vals = [r[j] for r in rows]
         if kinds[j] == "number":
-            data[name] = pl.Series(name, [None if v is None else float(v) for v in vals], dtype=pl.Float64)
+            data[name] = pl.Series(
+                name, [None if v is None else float(v) for v in vals], dtype=pl.Float64
+            )
         elif categorical == "categorical":
             data[name] = pl.Series(name, vals, dtype=pl.Categorical)
         elif categorical == "enum":
@@ -216,8 +224,7 @@ def test_pyarrow_table_and_batch(case):
     # Plain and large (64-bit offset) strings, not just string views.
     for string_type in [pa.string(), pa.large_string()]:
         fields = [
-            f.with_type(string_type) if pa.types.is_string_view(f.type) else f
-            for f in table.schema
+            f.with_type(string_type) if pa.types.is_string_view(f.type) else f for f in table.schema
         ]
         case.check(table.cast(pa.schema(fields)), slice(0, N_SAMPLE))
 
@@ -251,13 +258,14 @@ def test_from_interpret_matches_interpret():
     y = (X["x"] + (X["c"] == "a") > 0.2).astype(int)
     ebm = ExplainableBoostingClassifier(max_rounds=50, outer_bags=2, random_state=0).fit(X, y)
     model = ebm_rs.Ebm.from_interpret(ebm)
-    np.testing.assert_allclose(model.predict_proba(X), ebm.predict_proba(X), **TOL)
+    close(model.predict_proba(X), ebm.predict_proba(X))
     assert (model.predict(X) == ebm.predict(X)).all()
 
 
 def test_metadata():
     m = Case("multiclass").model
     assert m.task == "classification"
+    assert m.classes is not None
     assert sorted(m.classes.tolist()) == ["high", "low", "mid"]
     assert m.feature_types == ["continuous", "nominal", "continuous", "nominal", "ordinal"]
     assert any(" & " in t for t in m.term_names)
@@ -284,7 +292,7 @@ def test_errors():
         m.predict_one([object(), "red", 1.0, 10, "S"])
     with pytest.raises(ValueError, match="classification"):
         Case("regression").model.predict_proba([[40.0, "red", 1.0, 10, "S"]])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="invalid JSON"):
         ebm_rs.Ebm.from_json("{not json")
     pl = pytest.importorskip("polars")
     with pytest.raises(TypeError, match="collect"):

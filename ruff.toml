@@ -1,0 +1,27 @@
+# Ruff settings for all Python in the repository (bindings, tests, scripts).
+target-version = "py310"
+line-length = 100
+extend-exclude = [".venv", "target"]
+
+[lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # import sorting
+    "B",        # flake8-bugbear: likely bugs
+    "UP",       # pyupgrade: modern syntax for the target version
+    "SIM",      # simplifications
+    "C4",       # comprehensions
+    "PERF",     # performance anti-patterns
+    "RUF",      # ruff-specific checks
+    "S",        # flake8-bandit: security issues
+    "PT",       # pytest style
+    "NPY",      # numpy-specific checks
+    "PD",       # pandas-specific checks
+]
+[lint.per-file-ignores]
+"python/tests/**" = ["S101"]  # assert is how pytest works
+"scripts/**" = ["S101"]       # asserts guard benchmark preconditions
+
+[lint.isort]
+known-first-party = ["ebm_rs", "make_fixtures"]

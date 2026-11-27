@@ -13,6 +13,7 @@ import statistics
 import sys
 import time
 import warnings
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +23,7 @@ import polars as pl
 import ebm_rs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from make_fixtures import OUT, train_models  # noqa: E402
+from make_fixtures import OUT, train_models
 
 MODELS = ["binary", "multiclass", "breast_cancer"]
 N_SAMPLE_ROWS = 150
@@ -76,33 +77,73 @@ def main():
 
         # ---- single rows ----
         singles = [X.iloc[[i]] for i in range(len(X))]
-        report(name, "single", 1, "interpret (1-row DataFrame)",
-               time_per_call(cycle(ebm.predict_proba, singles)))
+        report(
+            name,
+            "single",
+            1,
+            "interpret (1-row DataFrame)",
+            time_per_call(cycle(ebm.predict_proba, singles)),
+        )
         dicts = X.to_dict(orient="records")
         lists = [list(d.values()) for d in dicts]
-        report(name, "single", 1, "ebm-rs predict_proba_one(dict)",
-               time_per_call(cycle(model.predict_proba_one, dicts)))
-        report(name, "single", 1, "ebm-rs predict_proba_one(list)",
-               time_per_call(cycle(model.predict_proba_one, lists)))
-        report(name, "single", 1, "ebm-rs predict_proba(1-row DataFrame)",
-               time_per_call(cycle(model.predict_proba, singles)))
+        report(
+            name,
+            "single",
+            1,
+            "ebm-rs predict_proba_one(dict)",
+            time_per_call(cycle(model.predict_proba_one, dicts)),
+        )
+        report(
+            name,
+            "single",
+            1,
+            "ebm-rs predict_proba_one(list)",
+            time_per_call(cycle(model.predict_proba_one, lists)),
+        )
+        report(
+            name,
+            "single",
+            1,
+            "ebm-rs predict_proba(1-row DataFrame)",
+            time_per_call(cycle(model.predict_proba, singles)),
+        )
 
         # ---- batches ----
         for n in BATCH_SIZES:
             batch = X.iloc[np.arange(n) % len(X)].reset_index(drop=True)
             batch_pl = pl.from_pandas(batch)
-            report(name, "batch", n, "interpret (DataFrame)",
-                   time_per_call(lambda: ebm.predict_proba(batch)))
+            report(
+                name,
+                "batch",
+                n,
+                "interpret (DataFrame)",
+                time_per_call(partial(ebm.predict_proba, batch)),
+            )
             for parallel, label in [(False, "1 core"), (True, "all cores")]:
-                report(name, "batch", n, f"ebm-rs pandas, {label}",
-                       time_per_call(lambda: model.predict_proba(batch, parallel=parallel)))
-                report(name, "batch", n, f"ebm-rs polars, {label}",
-                       time_per_call(lambda: model.predict_proba(batch_pl, parallel=parallel)))
+                report(
+                    name,
+                    "batch",
+                    n,
+                    f"ebm-rs pandas, {label}",
+                    time_per_call(partial(model.predict_proba, batch, parallel=parallel)),
+                )
+                report(
+                    name,
+                    "batch",
+                    n,
+                    f"ebm-rs polars, {label}",
+                    time_per_call(partial(model.predict_proba, batch_pl, parallel=parallel)),
+                )
             if all(dt.kind == "f" for dt in batch.dtypes):
                 arr = batch.to_numpy(dtype=np.float64)
                 for parallel, label in [(False, "1 core"), (True, "all cores")]:
-                    report(name, "batch", n, f"ebm-rs numpy, {label}",
-                           time_per_call(lambda: model.predict_proba(arr, parallel=parallel)))
+                    report(
+                        name,
+                        "batch",
+                        n,
+                        f"ebm-rs numpy, {label}",
+                        time_per_call(partial(model.predict_proba, arr, parallel=parallel)),
+                    )
 
 
 if __name__ == "__main__":

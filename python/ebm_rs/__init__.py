@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 import numpy as np
+from numpy.typing import NDArray
 
 from ._ebm_rs import Model as _Model
 
@@ -27,6 +28,12 @@ __all__ = ["Ebm"]
 __version__ = "0.1.0"
 
 _Op = Literal["decision_function", "predict_proba", "predict", "explain"]
+# One column of a batch, as the compiled module expects it.
+_Spec = (
+    tuple[Literal["numbers"], NDArray[np.float64]]
+    | tuple[Literal["codes"], NDArray[np.int32], list[Any]]
+    | tuple[Literal["values"], list[Any]]
+)
 
 
 class Ebm:
@@ -45,7 +52,7 @@ class Ebm:
     ``parallel=True`` (the default), uses every core for large batches.
     """
 
-    __slots__ = ("_model", "_classes")
+    __slots__ = ("_classes", "_model")
 
     def __init__(self, model: _Model) -> None:
         self._model = model
@@ -167,7 +174,7 @@ class Ebm:
             raise TypeError("call .collect() on the polars LazyFrame first")
         return self._model.score_columns(op, self._numpy_specs(np.asarray(X)), parallel)
 
-    def _numpy_specs(self, X: np.ndarray) -> list[tuple]:
+    def _numpy_specs(self, X: np.ndarray) -> list[_Spec]:
         if X.ndim != 2:
             raise ValueError(
                 f"expected a 2-D array (rows x features), got {X.ndim}-D; "
@@ -182,18 +189,18 @@ class Ebm:
             return [("numbers", Xf[:, j]) for j in range(n)]
         return [("values", X[:, j].tolist()) for j in range(n)]
 
-    def _mapping_specs(self, X: Mapping[str, Any]) -> list[tuple]:
-        specs = []
+    def _mapping_specs(self, X: Mapping[str, Any]) -> list[_Spec]:
+        specs: list[_Spec] = []
         for name in self.feature_names:
             if name not in X:
                 raise KeyError(f"input has no column named {name!r}")
             specs.append(_array_spec(X[name]))
         return specs
 
-    def _pandas_specs(self, df: Any) -> list[tuple]:
+    def _pandas_specs(self, df: Any) -> list[_Spec]:
         import pandas as pd
 
-        specs = []
+        specs: list[_Spec] = []
         for name in self.feature_names:
             if name not in df.columns:
                 raise KeyError(f"input has no column named {name!r}")
@@ -216,7 +223,7 @@ class Ebm:
         return specs
 
 
-def _array_spec(values: Any) -> tuple:
+def _array_spec(values: Any) -> _Spec:
     arr = np.asarray(values)
     if arr.ndim != 1:
         raise ValueError("each column must be 1-D")
