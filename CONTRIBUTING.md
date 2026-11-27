@@ -16,7 +16,7 @@ You need a Rust toolchain (1.88 or newer) and, for the Python bindings, Python 3
 and [uv](https://docs.astral.sh/uv/) or pip.
 
 ```bash
-git clone https://github.com/jeremy010203/ebm-rs && cd ebm-rs
+git clone https://github.com/jeremylugand/ebm-rs && cd ebm-rs
 ```
 
 ```bash

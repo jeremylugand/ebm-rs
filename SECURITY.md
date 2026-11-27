@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please report security issues privately, through GitHub's
-[private vulnerability reporting](https://github.com/jeremy010203/ebm-rs/security/advisories/new),
+[private vulnerability reporting](https://github.com/jeremylugand/ebm-rs/security/advisories/new),
 not in a public issue. You'll get a reply within a week.
 
 Examples of what counts: a model file that makes the loader crash, hang or use

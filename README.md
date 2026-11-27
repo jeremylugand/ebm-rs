@@ -1,6 +1,6 @@
 # ebm-rs
 
-[![CI](https://github.com/jeremy010203/ebm-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jeremy010203/ebm-rs/actions/workflows/ci.yml)
+[![CI](https://github.com/jeremylugand/ebm-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jeremylugand/ebm-rs/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/ebm.svg)](https://crates.io/crates/ebm)
 [![docs.rs](https://img.shields.io/docsrs/ebm)](https://docs.rs/ebm)
 [![PyPI](https://img.shields.io/pypi/v/ebm-rs.svg)](https://pypi.org/project/ebm-rs/)

@@ -7,13 +7,13 @@ an sdist, then publishes to PyPI and crates.io and creates a GitHub release.
 ## One-time setup
 
 1. **PyPI:** add a [trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
-   for project `ebm-rs`: owner `jeremy010203`, repository `ebm-rs`, workflow
+   for project `ebm-rs`: owner `jeremylugand`, repository `ebm-rs`, workflow
    `release.yml`, environment `pypi`. For the first release, add it as a "pending"
    publisher.
 2. **crates.io:** trusted publishing only works for a crate that already exists, so
    publish the first version by hand (`cargo login`, then `cargo publish -p ebm`).
    Then, in the crate's settings on crates.io, add a trusted publisher: repository
-   `jeremy010203/ebm-rs`, workflow `release.yml`, environment `crates-io`. The
+   `jeremylugand/ebm-rs`, workflow `release.yml`, environment `crates-io`. The
    workflow skips a version that's already on crates.io, so tagging that first
    version still publishes the Python package and the GitHub release.
 3. **GitHub:** create the `pypi` and `crates-io` environments (Settings →

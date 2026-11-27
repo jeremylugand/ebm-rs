@@ -26,9 +26,9 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/jeremy010203/ebm-rs"
-Issues = "https://github.com/jeremy010203/ebm-rs/issues"
-Changelog = "https://github.com/jeremy010203/ebm-rs/blob/main/CHANGELOG.md"
+Repository = "https://github.com/jeremylugand/ebm-rs"
+Issues = "https://github.com/jeremylugand/ebm-rs/issues"
+Changelog = "https://github.com/jeremylugand/ebm-rs/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 test = ["pytest", "pandas", "polars", "pyarrow"]
