@@ -66,6 +66,21 @@ let preds  = model.predict_batch(&columns)?;
 `Column::Values(&[Value])` takes mixed input, and is binned exactly like a single row.
 Use `decision_function_batch_into` to write into a buffer you reuse.
 
+### Multiple cores
+
+- **Batches:** the `_par` methods (`predict_proba_batch_par`,
+  `decision_function_batch_par`, `predict_batch_par`, `decision_function_batch_par_into`)
+  spread a batch over all cores with [rayon](https://crates.io/crates/rayon). They give
+  exactly the same results as the single-threaded methods. Batches too small to gain
+  stay on the calling thread. To limit the threads, set `RAYON_NUM_THREADS`, or call
+  them inside your own `rayon::ThreadPool::install`.
+- **Single rows on many threads:** a loaded `Ebm` is never modified after loading, so it
+  is `Send + Sync`. Share it in an `Arc<Ebm>` and score from any number of threads at
+  once, with no locking.
+
+The `parallel` feature, on by default, provides the `_par` methods. Turn it off with
+`default-features = false` to drop the rayon dependency.
+
 ## Supported
 
 | | |
@@ -89,12 +104,15 @@ model loads.
 
 ## Performance
 
-Single thread, Apple M5, compared with `interpret` 0.7.8:
+Compared with `interpret` 0.7.8 on an Apple M5:
 
-- **One row:** 130–300 ns, 360–870× faster.
-- **Batches:** 2.2–6.9× faster, from 1,000 to 100,000 rows.
+| | one core | all 10 cores |
+|---|---|---|
+| **One row** | 130–310 ns per row, **350–840× faster** | 17–44M rows/s across threads, **640–1,040× faster** |
+| **Batches (1k–100k rows)** | **2.2–6.9× faster** | 100k rows in 0.7–1.7 ms, **2.2–3.1× faster** |
 
-See [BENCHMARKS.md](BENCHMARKS.md) for details.
+On all cores, `interpret` runs as one process per core, timed in the best case for it.
+See [BENCHMARKS.md](BENCHMARKS.md) for the method and scaling charts.
 
 ## Tests
 

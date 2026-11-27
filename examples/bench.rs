@@ -1,4 +1,5 @@
-//! Inference benchmark: one row at a time (latency) and batches (throughput).
+//! Inference benchmark: one row at a time (latency), batches (throughput),
+//! and how both scale with the number of threads.
 //!
 //!     cargo run --release --example bench
 //!
@@ -18,6 +19,10 @@ const N_SAMPLE_ROWS: usize = 150;
 const BATCH_SIZES: &[usize] = &[1_000, 100_000];
 const REPEATS: usize = 7;
 const MIN_TIME: Duration = Duration::from_millis(300);
+/// Thread counts for the scaling runs.
+const THREADS: &[usize] = &[1, 2, 4, 6, 8, 10];
+/// Batch size for the batch scaling run.
+const SCALING_BATCH: usize = 100_000;
 
 fn to_value(v: &Json) -> Value<'_> {
     match v {
@@ -66,7 +71,7 @@ fn main() {
             );
             i += 1;
         });
-        report(name, "single", 1, secs);
+        report(name, "single", 1, 1, secs);
 
         for &n in BATCH_SIZES {
             // Batch API: one typed column per feature, like a DataFrame.
@@ -75,7 +80,13 @@ fn main() {
             let secs = time_per_call(|| {
                 black_box(model.predict_proba_batch(black_box(&columns)).unwrap());
             });
-            report(name, "batch", n, secs);
+            report(name, "batch", n, 1, secs);
+
+            // Multi-core batch API on rayon's default pool (all cores).
+            let secs = time_per_call(|| {
+                black_box(model.predict_proba_batch_par(black_box(&columns)).unwrap());
+            });
+            report(name, "batch_par", n, rayon::current_num_threads(), secs);
 
             // For comparison: calling the single-row API in a loop.
             let batch: Vec<&[Value]> = (0..n).map(|i| rows[i % rows.len()].as_slice()).collect();
@@ -86,9 +97,71 @@ fn main() {
                     .collect();
                 black_box(out);
             });
-            report(name, "row_loop", n, secs);
+            report(name, "row_loop", n, 1, secs);
+        }
+
+        // Scaling: one batch spread over t threads.
+        let owned = typed_columns(&rows, SCALING_BATCH);
+        let columns: Vec<Column> = owned.iter().map(TypedColumn::as_column).collect();
+        for &t in THREADS {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(t)
+                .build()
+                .unwrap();
+            let secs = pool.install(|| {
+                time_per_call(|| {
+                    black_box(model.predict_proba_batch_par(black_box(&columns)).unwrap());
+                })
+            });
+            report(name, "scaling_batch", SCALING_BATCH, t, secs);
+        }
+
+        // Scaling: t threads each scoring single rows from one shared model,
+        // like a multi-threaded server. Reported as time per row overall.
+        for &t in THREADS {
+            let secs = time_per_row_threaded(t, |i| {
+                black_box(
+                    model
+                        .predict_proba(black_box(&rows[i % rows.len()]))
+                        .unwrap(),
+                );
+            });
+            report(name, "scaling_single", 1, t, secs);
         }
     }
+}
+
+/// Run `f` on `threads` threads at once and return wall time divided by the
+/// total number of calls (so `1 / result` is the combined calls per second).
+/// Median over `REPEATS` runs of `MIN_TIME` each.
+fn time_per_row_threaded(threads: usize, f: impl Fn(usize) + Sync) -> f64 {
+    let mut samples = Vec::with_capacity(REPEATS);
+    for _ in 0..REPEATS {
+        let barrier = std::sync::Barrier::new(threads);
+        let total: u64 = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|t| {
+                    let (f, barrier) = (&f, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let start = Instant::now();
+                        let mut calls = 0u64;
+                        while start.elapsed() < MIN_TIME {
+                            f(t * 7919 + calls as usize);
+                            calls += 1;
+                        }
+                        // Normalise to exactly MIN_TIME of work per thread.
+                        (calls as f64 * MIN_TIME.as_secs_f64() / start.elapsed().as_secs_f64())
+                            as u64
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        samples.push(MIN_TIME.as_secs_f64() / total as f64);
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[REPEATS / 2]
 }
 
 enum TypedColumn<'a> {
@@ -131,7 +204,7 @@ fn typed_columns<'a>(rows: &[Vec<Value<'a>>], n: usize) -> Vec<TypedColumn<'a>> 
         .collect()
 }
 
-fn report(model: &str, mode: &str, rows: usize, secs_per_call: f64) {
+fn report(model: &str, mode: &str, rows: usize, threads: usize, secs_per_call: f64) {
     println!(
         "{}",
         serde_json::json!({
@@ -139,6 +212,7 @@ fn report(model: &str, mode: &str, rows: usize, secs_per_call: f64) {
             "model": model,
             "mode": mode,
             "rows": rows,
+            "threads": threads,
             "seconds_per_call": secs_per_call,
         })
     );

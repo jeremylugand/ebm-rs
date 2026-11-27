@@ -195,6 +195,21 @@ fn check_batch(name: &str, typed: bool) {
         Task::Regression => None,
     };
 
+    // The multi-core methods must give bit-identical results.
+    #[cfg(feature = "parallel")]
+    {
+        assert_eq!(model.decision_function_batch_par(&columns).unwrap(), scores);
+        assert_eq!(model.predict_batch_par(&columns).unwrap(), predictions);
+        if let Some(p) = &proba {
+            assert_eq!(&model.predict_proba_batch_par(&columns).unwrap(), p);
+        }
+        let mut buf = vec![f64::NAN; scores.len()];
+        model
+            .decision_function_batch_par_into(&columns, &mut buf)
+            .unwrap();
+        assert_eq!(buf, scores);
+    }
+
     for i in 0..BATCH_ROWS {
         let src = i % cases.rows.len();
         let input = &cases.rows[src];
@@ -238,6 +253,42 @@ fn batch_matches_interpret() {
         check_batch(name, true);
         check_batch(name, false);
     }
+}
+
+/// A loaded model can be shared across threads (e.g. in an `Arc`).
+#[test]
+fn model_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Ebm>();
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_batch_on_a_large_input() {
+    // Many chunks, uneven last chunk, several threads.
+    let (model, cases) = fixture("breast_cancer");
+    let rows: Vec<Vec<Value>> = cases.rows[..150]
+        .iter()
+        .map(|r| r.iter().map(to_value).collect())
+        .collect();
+    let n = 50_123;
+    let cols: Vec<Vec<f64>> = (0..rows[0].len())
+        .map(|c| {
+            (0..n)
+                .map(|i| match rows[i % rows.len()][c] {
+                    Value::Number(x) => x,
+                    _ => f64::NAN,
+                })
+                .collect()
+        })
+        .collect();
+    let columns: Vec<Column> = cols.iter().map(|c| Column::Numbers(c)).collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let par = pool.install(|| model.predict_proba_batch_par(&columns).unwrap());
+    assert_eq!(par, model.predict_proba_batch(&columns).unwrap());
 }
 
 #[test]

@@ -11,6 +11,14 @@ use crate::model::{Binning, Ebm, Link, Prediction, Task, Term, Value, number_key
 /// Rows per chunk.
 const CHUNK: usize = 512;
 
+/// The `_par` methods stay on the calling thread below this much work,
+/// counted as rows × (columns binned + terms), because handing work to other
+/// threads would cost more than it saves. Measured on Apple M5: 1,000 rows of
+/// a 5-feature, 9-term model (14k units) ran faster single-threaded, while
+/// 1,000 rows of a 30-feature, 40-term model (70k units) gained from threads.
+#[cfg(feature = "parallel")]
+const PAR_MIN_WORK: usize = 50_000;
+
 /// One feature's values for every row of a batch.
 ///
 /// Use the most specific variant you can: `Numbers` and `Texts` are binned
@@ -153,6 +161,122 @@ impl Ebm {
         Ok(n)
     }
 
+    /// Score rows `start..start + rows` into `scores` (`rows * n_scores`).
+    fn score_chunk(
+        &self,
+        columns: &[Column<'_>],
+        start: usize,
+        bins: &mut [u32],
+        scores: &mut [f64],
+    ) {
+        let k = self.n_scores();
+        let rows = scores.len() / k;
+        for &s in &self.used_slots {
+            let (fi, level) = self.slots[s];
+            let binning = &self.features[fi].levels[level];
+            let dst = &mut bins[s * CHUNK..s * CHUNK + rows];
+            bin_column(binning, &columns[fi], start, dst);
+        }
+        for row in scores.chunks_exact_mut(k) {
+            row.copy_from_slice(&self.intercept);
+        }
+        for term in &self.terms {
+            add_term(term, bins, rows, k, scores);
+        }
+    }
+
+    /// Run `f(first_row, scratch, out_chunk)` for each chunk of rows, where
+    /// `out` holds `width` values per row. With `parallel`, chunks are spread
+    /// over rayon's thread pool, each worker reusing its own scratch space.
+    fn for_each_chunk<T: Send>(
+        &self,
+        out: &mut [T],
+        width: usize,
+        parallel: bool,
+        f: impl Fn(usize, &mut Scratch, &mut [T]) + Sync,
+    ) {
+        let new_scratch = || Scratch {
+            bins: vec![0u32; self.slots.len() * CHUNK],
+            scores: vec![0.0; CHUNK * self.n_scores()],
+        };
+        let step = CHUNK * width;
+        #[cfg(feature = "parallel")]
+        let rows = out.len() / width.max(1);
+        #[cfg(feature = "parallel")]
+        if parallel && rows * (self.used_slots.len() + self.terms.len()) >= PAR_MIN_WORK {
+            use rayon::prelude::*;
+            out.par_chunks_mut(step)
+                .enumerate()
+                .for_each_init(new_scratch, |scratch, (i, chunk)| {
+                    f(i * CHUNK, scratch, chunk)
+                });
+            return;
+        }
+        let _ = parallel;
+        let mut scratch = new_scratch();
+        for (i, chunk) in out.chunks_mut(step).enumerate() {
+            f(i * CHUNK, &mut scratch, chunk);
+        }
+    }
+
+    fn decision_function_impl(
+        &self,
+        columns: &[Column<'_>],
+        out: &mut [f64],
+        parallel: bool,
+    ) -> Result<()> {
+        let n = self.check_columns(columns)?;
+        let k = self.n_scores();
+        assert_eq!(out.len(), n * k, "output buffer has the wrong length");
+        self.for_each_chunk(out, k, parallel, |start, scratch, chunk| {
+            self.score_chunk(columns, start, &mut scratch.bins, chunk);
+        });
+        Ok(())
+    }
+
+    fn predict_proba_impl(&self, columns: &[Column<'_>], parallel: bool) -> Result<Vec<f64>> {
+        if !matches!(self.task, Task::Classification { .. }) {
+            return Err(Error::NotClassifier);
+        }
+        let n = self.check_columns(columns)?;
+        let k = self.n_scores();
+        // Binary models report both classes, like interpret.
+        let width = if self.link == Link::Logit { 2 } else { k };
+        let mut out = vec![0.0; n * width];
+        self.for_each_chunk(&mut out, width, parallel, |start, scratch, chunk| {
+            let rows = chunk.len() / width;
+            if self.link == Link::Logit {
+                let scores = &mut scratch.scores[..rows];
+                self.score_chunk(columns, start, &mut scratch.bins, scores);
+                for (pair, &s) in chunk.as_chunks_mut::<2>().0.iter_mut().zip(scores.iter()) {
+                    let p = crate::model::sigmoid(s);
+                    pair[0] = 1.0 - p;
+                    pair[1] = p;
+                }
+            } else {
+                self.score_chunk(columns, start, &mut scratch.bins, chunk);
+                for row in chunk.chunks_exact_mut(k) {
+                    crate::model::softmax_in_place(row);
+                }
+            }
+        });
+        Ok(out)
+    }
+
+    fn predict_impl(&self, columns: &[Column<'_>], parallel: bool) -> Result<Vec<Prediction<'_>>> {
+        let n = self.check_columns(columns)?;
+        let k = self.n_scores();
+        let mut out = vec![Prediction::Value(0.0); n];
+        self.for_each_chunk(&mut out, 1, parallel, |start, scratch, chunk| {
+            let scores = &mut scratch.scores[..chunk.len() * k];
+            self.score_chunk(columns, start, &mut scratch.bins, scores);
+            for (o, s) in chunk.iter_mut().zip(scores.chunks_exact(k)) {
+                *o = self.prediction_from_scores(s);
+            }
+        });
+        Ok(out)
+    }
+
     /// Raw scores for a batch given as one [`Column`] per feature, written
     /// row-major into `out` (`n_rows * n_scores` values).
     pub fn decision_function_batch_into(
@@ -160,69 +284,70 @@ impl Ebm {
         columns: &[Column<'_>],
         out: &mut [f64],
     ) -> Result<()> {
-        let n = self.check_columns(columns)?;
-        let k = self.n_scores();
-        assert_eq!(out.len(), n * k, "output buffer has the wrong length");
-
-        let mut bins = vec![0u32; self.slots.len() * CHUNK];
-        for start in (0..n).step_by(CHUNK) {
-            let rows = CHUNK.min(n - start);
-            for &s in &self.used_slots {
-                let (fi, level) = self.slots[s];
-                let binning = &self.features[fi].levels[level];
-                let dst = &mut bins[s * CHUNK..s * CHUNK + rows];
-                bin_column(binning, &columns[fi], start, dst);
-            }
-            let chunk_out = &mut out[start * k..(start + rows) * k];
-            for row in chunk_out.chunks_exact_mut(k) {
-                row.copy_from_slice(&self.intercept);
-            }
-            for term in &self.terms {
-                add_term(term, &bins, rows, k, chunk_out);
-            }
-        }
-        Ok(())
+        self.decision_function_impl(columns, out, false)
     }
 
     /// Raw scores for a batch: `n_rows * n_scores` values, row-major.
     pub fn decision_function_batch(&self, columns: &[Column<'_>]) -> Result<Vec<f64>> {
         let n = self.check_columns(columns)?;
         let mut out = vec![0.0; n * self.n_scores()];
-        self.decision_function_batch_into(columns, &mut out)?;
+        self.decision_function_impl(columns, &mut out, false)?;
         Ok(out)
     }
 
     /// Class probabilities for a batch: `n_rows * n_classes` values,
     /// row-major (binary models give 2 columns, like `interpret`).
     pub fn predict_proba_batch(&self, columns: &[Column<'_>]) -> Result<Vec<f64>> {
-        if !matches!(self.task, Task::Classification { .. }) {
-            return Err(Error::NotClassifier);
-        }
-        let mut scores = self.decision_function_batch(columns)?;
-        Ok(match self.link {
-            Link::Logit => {
-                let mut out = Vec::with_capacity(scores.len() * 2);
-                for s in scores {
-                    let p = crate::model::sigmoid(s);
-                    out.extend([1.0 - p, p]);
-                }
-                out
-            }
-            _ => {
-                for row in scores.chunks_exact_mut(self.n_scores()) {
-                    crate::model::softmax_in_place(row);
-                }
-                scores
-            }
-        })
+        self.predict_proba_impl(columns, false)
     }
 
     /// Predictions for a batch: one per row, as in [`Ebm::predict`].
     pub fn predict_batch(&self, columns: &[Column<'_>]) -> Result<Vec<Prediction<'_>>> {
-        let scores = self.decision_function_batch(columns)?;
-        Ok(scores
-            .chunks_exact(self.n_scores())
-            .map(|s| self.prediction_from_scores(s))
-            .collect())
+        self.predict_impl(columns, false)
     }
+}
+
+/// Multi-core versions of the batch methods (feature `parallel`, on by
+/// default). They give exactly the same results as the single-threaded ones.
+///
+/// Work is spread over rayon's global thread pool, which uses every core
+/// unless configured otherwise (`RAYON_NUM_THREADS`, or
+/// `rayon::ThreadPoolBuilder`; call inside `ThreadPool::install` to use a
+/// pool of your own). Batches too small to gain from threads (a few
+/// thousand rows for a small model, a few hundred for a large one) are
+/// scored on the calling thread.
+#[cfg(feature = "parallel")]
+impl Ebm {
+    /// Multi-core [`decision_function_batch_into`](Self::decision_function_batch_into).
+    pub fn decision_function_batch_par_into(
+        &self,
+        columns: &[Column<'_>],
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.decision_function_impl(columns, out, true)
+    }
+
+    /// Multi-core [`decision_function_batch`](Self::decision_function_batch).
+    pub fn decision_function_batch_par(&self, columns: &[Column<'_>]) -> Result<Vec<f64>> {
+        let n = self.check_columns(columns)?;
+        let mut out = vec![0.0; n * self.n_scores()];
+        self.decision_function_impl(columns, &mut out, true)?;
+        Ok(out)
+    }
+
+    /// Multi-core [`predict_proba_batch`](Self::predict_proba_batch).
+    pub fn predict_proba_batch_par(&self, columns: &[Column<'_>]) -> Result<Vec<f64>> {
+        self.predict_proba_impl(columns, true)
+    }
+
+    /// Multi-core [`predict_batch`](Self::predict_batch).
+    pub fn predict_batch_par(&self, columns: &[Column<'_>]) -> Result<Vec<Prediction<'_>>> {
+        self.predict_impl(columns, true)
+    }
+}
+
+/// Per-worker buffers reused across chunks.
+struct Scratch {
+    bins: Vec<u32>,
+    scores: Vec<f64>,
 }
