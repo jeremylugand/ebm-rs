@@ -7,7 +7,13 @@ Results match `interpret`'s to floating-point rounding.
 ```python
 from ebm_rs import Ebm
 
-model = Ebm.from_interpret(fitted_ebm)  # or: Ebm.load("model.json")
+# Load a model saved where you train, with interpret's own export:
+#     fitted_ebm.to_json("model.json", detail="minimal")
+# interpret doesn't need to be installed where you predict.
+model = Ebm.load("model.json")
+
+# Or convert a fitted interpret model in memory, without a file:
+model = Ebm.from_interpret(fitted_ebm)
 
 # Batches: pandas, polars, pyarrow, numpy, or a dict of columns
 proba = model.predict_proba(df)  # (n, n_classes)
@@ -20,8 +26,9 @@ model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
 model.explain_one([42, "blue", 3])  # {"age": ..., "color": ..., "age & color": ...}
 ```
 
-To save a model from `interpret` instead of converting it in memory, use
-`fitted_ebm.to_json("model.json")`.
+`Ebm.from_json(text)` loads the same JSON from a string, for example one read from a
+database or object store. `detail="minimal"` gives the smallest file; `to_json()`'s other
+detail levels load too.
 
 ## Inputs
 
