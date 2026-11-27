@@ -1,3 +1,6 @@
 /target
 /.venv
 __pycache__/
+/python/ebm_rs/*.so
+/python/ebm_rs/*.pyd
+.pytest_cache/

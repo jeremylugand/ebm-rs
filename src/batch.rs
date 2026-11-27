@@ -31,6 +31,15 @@ pub enum Column<'a> {
     Texts(&'a [Option<&'a str>]),
     /// Any mix of values, binned exactly like the single-row API.
     Values(&'a [Value<'a>]),
+    /// Dictionary-encoded values, as in pandas `Categorical`, polars
+    /// `Categorical`/`Enum` or Arrow dictionary arrays: row `i` has value
+    /// `categories[codes[i]]`, and a negative code means missing. Each
+    /// category is binned once per batch, then rows are a table lookup.
+    /// A code past the end of `categories` goes to the unknown bin.
+    Codes {
+        codes: &'a [i32],
+        categories: &'a [Value<'a>],
+    },
 }
 
 impl Column<'_> {
@@ -39,6 +48,7 @@ impl Column<'_> {
             Column::Numbers(v) => v.len(),
             Column::Texts(v) => v.len(),
             Column::Values(v) => v.len(),
+            Column::Codes { codes, .. } => codes.len(),
         }
     }
 
@@ -66,9 +76,26 @@ impl<'a> From<&'a [Value<'a>]> for Column<'a> {
 }
 
 /// Bin rows `start..start + out.len()` of `col` with `binning`.
-fn bin_column(binning: &Binning, col: &Column<'_>, start: usize, out: &mut [u32]) {
+/// `code_bins` holds the bin of each category when `col` is `Codes`.
+fn bin_column(
+    binning: &Binning,
+    col: &Column<'_>,
+    code_bins: &[u32],
+    start: usize,
+    out: &mut [u32],
+) {
     let end = start + out.len();
     match (binning, col) {
+        (b, Column::Codes { codes, .. }) => {
+            let unknown = (b.n_bins() - 1) as u32;
+            for (o, &c) in out.iter_mut().zip(&codes[start..end]) {
+                *o = if c < 0 {
+                    0
+                } else {
+                    code_bins.get(c as usize).copied().unwrap_or(unknown)
+                };
+            }
+        }
         (Binning::Continuous { cuts }, Column::Numbers(xs)) => {
             for (o, &x) in out.iter_mut().zip(&xs[start..end]) {
                 *o = Binning::bin_continuous(cuts, x) as u32;
@@ -161,22 +188,38 @@ impl Ebm {
         Ok(n)
     }
 
-    /// Score rows `start..start + rows` into `scores` (`rows * n_scores`).
-    fn score_chunk(
-        &self,
-        columns: &[Column<'_>],
-        start: usize,
-        bins: &mut [u32],
-        scores: &mut [f64],
-    ) {
-        let k = self.n_scores();
-        let rows = scores.len() / k;
+    /// Check the columns and bin the categories of any `Codes` columns once.
+    fn prepare<'c>(&self, columns: &'c [Column<'c>]) -> Result<(usize, Batch<'c>)> {
+        let n = self.check_columns(columns)?;
+        let code_bins = self
+            .slots
+            .iter()
+            .map(|&(fi, level)| match columns[fi] {
+                Column::Codes { categories, .. } => {
+                    let binning = &self.features[fi].levels[level];
+                    categories.iter().map(|&v| binning.bin(v) as u32).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        Ok((n, Batch { columns, code_bins }))
+    }
+
+    /// Bin rows `start..start + rows` into every used slot of `bins`.
+    fn bin_chunk(&self, batch: &Batch<'_>, start: usize, rows: usize, bins: &mut [u32]) {
         for &s in &self.used_slots {
             let (fi, level) = self.slots[s];
             let binning = &self.features[fi].levels[level];
             let dst = &mut bins[s * CHUNK..s * CHUNK + rows];
-            bin_column(binning, &columns[fi], start, dst);
+            bin_column(binning, &batch.columns[fi], &batch.code_bins[s], start, dst);
         }
+    }
+
+    /// Score rows `start..start + rows` into `scores` (`rows * n_scores`).
+    fn score_chunk(&self, batch: &Batch<'_>, start: usize, bins: &mut [u32], scores: &mut [f64]) {
+        let k = self.n_scores();
+        let rows = scores.len() / k;
+        self.bin_chunk(batch, start, rows, bins);
         for row in scores.chunks_exact_mut(k) {
             row.copy_from_slice(&self.intercept);
         }
@@ -225,20 +268,46 @@ impl Ebm {
         out: &mut [f64],
         parallel: bool,
     ) -> Result<()> {
-        let n = self.check_columns(columns)?;
+        let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
         assert_eq!(out.len(), n * k, "output buffer has the wrong length");
         self.for_each_chunk(out, k, parallel, |start, scratch, chunk| {
-            self.score_chunk(columns, start, &mut scratch.bins, chunk);
+            self.score_chunk(&batch, start, &mut scratch.bins, chunk);
         });
         Ok(())
+    }
+
+    fn explain_impl(&self, columns: &[Column<'_>], parallel: bool) -> Result<Vec<f64>> {
+        let (n, batch) = self.prepare(columns)?;
+        let k = self.n_scores();
+        let width = self.terms.len() * k;
+        let mut out = vec![0.0; n * width];
+        if width == 0 {
+            return Ok(out);
+        }
+        self.for_each_chunk(&mut out, width, parallel, |start, scratch, chunk| {
+            let rows = chunk.len() / width;
+            self.bin_chunk(&batch, start, rows, &mut scratch.bins);
+            let bins = &scratch.bins;
+            for (r, row) in chunk.chunks_exact_mut(width).enumerate() {
+                for (term, dst) in self.terms.iter().zip(row.chunks_exact_mut(k)) {
+                    let base: usize = term
+                        .dims
+                        .iter()
+                        .map(|&(s, stride)| bins[s * CHUNK + r] as usize * stride)
+                        .sum();
+                    dst.copy_from_slice(&term.scores[base..base + k]);
+                }
+            }
+        });
+        Ok(out)
     }
 
     fn predict_proba_impl(&self, columns: &[Column<'_>], parallel: bool) -> Result<Vec<f64>> {
         if !matches!(self.task, Task::Classification { .. }) {
             return Err(Error::NotClassifier);
         }
-        let n = self.check_columns(columns)?;
+        let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
         // Binary models report both classes, like interpret.
         let width = if self.link == Link::Logit { 2 } else { k };
@@ -247,14 +316,14 @@ impl Ebm {
             let rows = chunk.len() / width;
             if self.link == Link::Logit {
                 let scores = &mut scratch.scores[..rows];
-                self.score_chunk(columns, start, &mut scratch.bins, scores);
+                self.score_chunk(&batch, start, &mut scratch.bins, scores);
                 for (pair, &s) in chunk.as_chunks_mut::<2>().0.iter_mut().zip(scores.iter()) {
                     let p = crate::model::sigmoid(s);
                     pair[0] = 1.0 - p;
                     pair[1] = p;
                 }
             } else {
-                self.score_chunk(columns, start, &mut scratch.bins, chunk);
+                self.score_chunk(&batch, start, &mut scratch.bins, chunk);
                 for row in chunk.chunks_exact_mut(k) {
                     crate::model::softmax_in_place(row);
                 }
@@ -264,12 +333,12 @@ impl Ebm {
     }
 
     fn predict_impl(&self, columns: &[Column<'_>], parallel: bool) -> Result<Vec<Prediction<'_>>> {
-        let n = self.check_columns(columns)?;
+        let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
         let mut out = vec![Prediction::Value(0.0); n];
         self.for_each_chunk(&mut out, 1, parallel, |start, scratch, chunk| {
             let scores = &mut scratch.scores[..chunk.len() * k];
-            self.score_chunk(columns, start, &mut scratch.bins, scores);
+            self.score_chunk(&batch, start, &mut scratch.bins, scores);
             for (o, s) in chunk.iter_mut().zip(scores.chunks_exact(k)) {
                 *o = self.prediction_from_scores(s);
             }
@@ -304,6 +373,13 @@ impl Ebm {
     /// Predictions for a batch: one per row, as in [`Ebm::predict`].
     pub fn predict_batch(&self, columns: &[Column<'_>]) -> Result<Vec<Prediction<'_>>> {
         self.predict_impl(columns, false)
+    }
+
+    /// Each term's contribution for every row, as in [`Ebm::explain`]:
+    /// `n_rows * n_terms * n_scores` values, row-major (row, then term,
+    /// then score).
+    pub fn explain_batch(&self, columns: &[Column<'_>]) -> Result<Vec<f64>> {
+        self.explain_impl(columns, false)
     }
 }
 
@@ -344,6 +420,18 @@ impl Ebm {
     pub fn predict_batch_par(&self, columns: &[Column<'_>]) -> Result<Vec<Prediction<'_>>> {
         self.predict_impl(columns, true)
     }
+
+    /// Multi-core [`explain_batch`](Self::explain_batch).
+    pub fn explain_batch_par(&self, columns: &[Column<'_>]) -> Result<Vec<f64>> {
+        self.explain_impl(columns, true)
+    }
+}
+
+/// A checked batch, with the categories of `Codes` columns already binned.
+struct Batch<'c> {
+    columns: &'c [Column<'c>],
+    /// Per slot: the bin of each category, for `Codes` columns (else empty).
+    code_bins: Vec<Vec<u32>>,
 }
 
 /// Per-worker buffers reused across chunks.

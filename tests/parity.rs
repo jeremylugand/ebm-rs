@@ -138,9 +138,40 @@ enum Owned<'a> {
     Numbers(Vec<f64>),
     Texts(Vec<Option<&'a str>>),
     Values(Vec<Value<'a>>),
+    Codes(Vec<i32>, Vec<Value<'a>>),
 }
 
-fn batch_columns<'a>(cases: &'a Cases, typed: bool) -> Vec<Owned<'a>> {
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    /// Every column as mixed `Values`.
+    Mixed,
+    /// `Numbers` / `Texts` where the column allows it.
+    Typed,
+    /// Every column dictionary-encoded, with missing as code -1.
+    Codes,
+}
+
+/// Dictionary-encode a column: distinct values in first-seen order.
+fn encode<'a>(values: &[&'a Json]) -> Owned<'a> {
+    let mut categories: Vec<&Json> = Vec::new();
+    let codes = values
+        .iter()
+        .map(|&v| {
+            if v.is_null() {
+                return -1;
+            }
+            let i = categories.iter().position(|&c| c == v).unwrap_or_else(|| {
+                categories.push(v);
+                categories.len() - 1
+            });
+            i as i32
+        })
+        .collect();
+    Owned::Codes(codes, categories.into_iter().map(to_value).collect())
+}
+
+fn batch_columns(cases: &Cases, mode: Mode) -> Vec<Owned<'_>> {
+    let typed = matches!(mode, Mode::Typed);
     let n_cols = cases.rows[0].len();
     (0..n_cols)
         .map(|c| {
@@ -151,7 +182,9 @@ fn batch_columns<'a>(cases: &'a Cases, typed: bool) -> Vec<Owned<'a>> {
                 .iter()
                 .all(|v| v.is_null() || v.is_number() || v.is_object());
             let textual = values.iter().all(|v| v.is_null() || v.is_string());
-            if typed && numeric {
+            if matches!(mode, Mode::Codes) {
+                encode(&values)
+            } else if typed && numeric {
                 let xs = values
                     .iter()
                     .map(|v| match to_value(v) {
@@ -169,19 +202,23 @@ fn batch_columns<'a>(cases: &'a Cases, typed: bool) -> Vec<Owned<'a>> {
         .collect()
 }
 
-fn check_batch(name: &str, typed: bool) {
+fn check_batch(name: &str, mode: Mode) {
     let (model, cases) = fixture(name);
-    let owned = batch_columns(&cases, typed);
+    let owned = batch_columns(&cases, mode);
     let columns: Vec<Column> = owned
         .iter()
         .map(|c| match c {
             Owned::Numbers(v) => Column::Numbers(v),
             Owned::Texts(v) => Column::Texts(v),
             Owned::Values(v) => Column::Values(v),
+            Owned::Codes(codes, categories) => Column::Codes { codes, categories },
         })
         .collect();
 
     let k = model.n_scores();
+    let n_terms = model.term_names().count();
+    let explained = model.explain_batch(&columns).unwrap();
+    assert_eq!(explained.len(), BATCH_ROWS * n_terms * k);
     let scores = model.decision_function_batch(&columns).unwrap();
     let predictions = model.predict_batch(&columns).unwrap();
     assert_eq!(scores.len(), BATCH_ROWS * k);
@@ -200,6 +237,7 @@ fn check_batch(name: &str, typed: bool) {
     {
         assert_eq!(model.decision_function_batch_par(&columns).unwrap(), scores);
         assert_eq!(model.predict_batch_par(&columns).unwrap(), predictions);
+        assert_eq!(model.explain_batch_par(&columns).unwrap(), explained);
         if let Some(p) = &proba {
             assert_eq!(&model.predict_proba_batch_par(&columns).unwrap(), p);
         }
@@ -238,6 +276,12 @@ fn check_batch(name: &str, typed: bool) {
             model.predict(&row).unwrap(),
             "batch predict, row {i}"
         );
+        let want_terms = cases.raw["contributions"][src].as_array().unwrap();
+        for (t, want) in want_terms.iter().enumerate() {
+            let at = (i * n_terms + t) * k;
+            let what = format!("batch contribution of term {t}");
+            assert_close(&explained[at..at + k], &floats(want), &what, i, input);
+        }
     }
 }
 
@@ -250,8 +294,9 @@ fn batch_matches_interpret() {
         "poisson",
         "breast_cancer",
     ] {
-        check_batch(name, true);
-        check_batch(name, false);
+        for mode in [Mode::Mixed, Mode::Typed, Mode::Codes] {
+            check_batch(name, mode);
+        }
     }
 }
 
@@ -318,6 +363,25 @@ fn batch_rejects_mismatched_columns() {
             got: 2
         })
     ));
+}
+
+#[test]
+fn codes_out_of_range_go_to_unknown_bin() {
+    // A code past the end of the categories behaves like an unseen category.
+    let (model, cases) = fixture("binary");
+    let row: Vec<Value> = cases.rows[0].iter().map(to_value).collect();
+    let mut with_unseen = row.clone();
+    with_unseen[1] = Value::Text("__never_seen__");
+    let want = model.decision_function(&with_unseen).unwrap();
+
+    let singles: Vec<[Value; 1]> = row.iter().map(|&v| [v]).collect();
+    let mut columns: Vec<Column> = singles.iter().map(|v| Column::Values(v)).collect();
+    let categories = [Value::Text("red")];
+    columns[1] = Column::Codes {
+        codes: &[5],
+        categories: &categories,
+    };
+    assert_eq!(model.decision_function_batch(&columns).unwrap(), want);
 }
 
 #[test]

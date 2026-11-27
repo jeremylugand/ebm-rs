@@ -1,0 +1,609 @@
+//! Python bindings for the `ebm` crate.
+//!
+//! This module is the low-level layer. The public Python API, which detects
+//! numpy / pandas / polars / pyarrow inputs and shapes the results, lives in
+//! `ebm_rs/__init__.py` and calls into the functions here.
+//!
+//! Inputs arrive in one of three forms:
+//! * a single row: a dict (feature name -> value) or a sequence in feature order;
+//! * a list of column specs, one per feature (built by the Python layer from
+//!   numpy arrays and pandas DataFrames);
+//! * any object implementing the Arrow PyCapsule stream interface
+//!   (`__arrow_c_stream__`): polars and pyarrow tables, DuckDB results, ...
+//!
+//! Batch scoring releases the GIL.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, Int32Type};
+use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_schema::DataType;
+use ebm::{ClassLabel, Column, Ebm, FeatureKind, Link, Prediction, Task, Value};
+use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1};
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3_arrow::PyTable;
+
+fn value_error(e: impl std::fmt::Display) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+
+/// What a batch call computes.
+#[derive(Clone, Copy)]
+enum Op {
+    DecisionFunction,
+    PredictProba,
+    Predict,
+    Explain,
+}
+
+impl Op {
+    fn parse(s: &str) -> PyResult<Self> {
+        Ok(match s {
+            "decision_function" => Op::DecisionFunction,
+            "predict_proba" => Op::PredictProba,
+            "predict" => Op::Predict,
+            "explain" => Op::Explain,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown operation '{other}'"
+                )));
+            }
+        })
+    }
+}
+
+/// Batch results before they become a numpy array.
+enum Output {
+    Floats(Vec<f64>),
+    /// Class indexes, for `predict` on a classifier.
+    Classes(Vec<i64>),
+}
+
+/// Convert one Python value. Strings are borrowed from the Python object, so
+/// `obj` must outlive the returned value.
+fn to_value<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<Value<'a>> {
+    if obj.is_none() {
+        return Ok(Value::Missing);
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(Value::Text(s.to_str()?));
+    }
+    if let Ok(f) = obj.cast::<PyFloat>() {
+        return Ok(Value::Number(f.value()));
+    }
+    if obj.cast::<PyInt>().is_ok() {
+        return Ok(Value::Number(obj.extract::<f64>()?));
+    }
+    // numpy scalars and other number-likes.
+    if let Ok(x) = obj.extract::<f64>() {
+        return Ok(Value::Number(x));
+    }
+    // pandas.NA and pandas.NaT.
+    let ty = obj.get_type();
+    let name = ty.name()?;
+    if name == "NAType" || name == "NaTType" {
+        return Ok(Value::Missing);
+    }
+    Err(PyTypeError::new_err(format!(
+        "unsupported value of type '{name}': expected a number, a string or None"
+    )))
+}
+
+/// The scored model, shared by every Python thread.
+#[pyclass(frozen, module = "ebm_rs._ebm_rs", name = "Model")]
+struct Model {
+    inner: Arc<Ebm>,
+    /// Class labels as Python objects (empty for regression).
+    classes: Vec<Py<PyAny>>,
+}
+
+fn class_to_py(py: Python<'_>, c: &ClassLabel) -> PyResult<Py<PyAny>> {
+    Ok(match c {
+        ClassLabel::Bool(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
+        ClassLabel::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
+        ClassLabel::Float(x) => x.into_pyobject(py)?.into_any().unbind(),
+        ClassLabel::Str(s) => s.into_pyobject(py)?.into_any().unbind(),
+    })
+}
+
+impl Model {
+    fn new(py: Python<'_>, ebm: Ebm) -> PyResult<Self> {
+        let classes = match ebm.task() {
+            Task::Classification { classes } => classes
+                .iter()
+                .map(|c| class_to_py(py, c))
+                .collect::<PyResult<_>>()?,
+            Task::Regression => Vec::new(),
+        };
+        Ok(Model {
+            inner: Arc::new(ebm),
+            classes,
+        })
+    }
+
+    /// The row's values in feature order, from a dict or a sequence.
+    fn row<'py>(&self, row: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        let n = self.inner.n_features();
+        let mut items = Vec::with_capacity(n);
+        if let Ok(d) = row.cast::<PyDict>() {
+            for name in self.inner.feature_names() {
+                let v = d.get_item(name)?.ok_or_else(|| {
+                    PyKeyError::new_err(format!("row has no value for feature '{name}'"))
+                })?;
+                items.push(v);
+            }
+        } else {
+            let len = row.len()?;
+            if len != n {
+                return Err(PyValueError::new_err(format!(
+                    "row has {len} values but the model has {n} features"
+                )));
+            }
+            for i in 0..n {
+                items.push(row.get_item(i)?);
+            }
+        }
+        Ok(items)
+    }
+
+    /// Run `f` on the row converted to `Value`s.
+    fn with_row<T>(
+        &self,
+        row: &Bound<'_, PyAny>,
+        f: impl FnOnce(&[Value<'_>]) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let items = self.row(row)?;
+        let values = items.iter().map(to_value).collect::<PyResult<Vec<_>>>()?;
+        f(&values)
+    }
+
+    fn scores_to_py(&self, py: Python<'_>, scores: &[f64]) -> PyResult<Py<PyAny>> {
+        Ok(if scores.len() == 1 {
+            scores[0].into_pyobject(py)?.into_any().unbind()
+        } else {
+            PyList::new(py, scores)?.into_any().unbind()
+        })
+    }
+
+    /// Score prepared columns; called without the GIL.
+    fn run(&self, op: Op, columns: &[Column<'_>], parallel: bool) -> ebm::Result<Output> {
+        let m = &*self.inner;
+        Ok(match (op, parallel) {
+            (Op::DecisionFunction, true) => Output::Floats(m.decision_function_batch_par(columns)?),
+            (Op::DecisionFunction, false) => Output::Floats(m.decision_function_batch(columns)?),
+            (Op::PredictProba, true) => Output::Floats(m.predict_proba_batch_par(columns)?),
+            (Op::PredictProba, false) => Output::Floats(m.predict_proba_batch(columns)?),
+            (Op::Explain, true) => Output::Floats(m.explain_batch_par(columns)?),
+            (Op::Explain, false) => Output::Floats(m.explain_batch(columns)?),
+            (Op::Predict, par) => {
+                let preds = if par {
+                    m.predict_batch_par(columns)?
+                } else {
+                    m.predict_batch(columns)?
+                };
+                match m.task() {
+                    Task::Classification { classes } => Output::Classes(
+                        preds
+                            .iter()
+                            .map(|p| match p {
+                                Prediction::Class(c) => {
+                                    classes.iter().position(|x| std::ptr::eq(x, *c)).unwrap() as i64
+                                }
+                                Prediction::Value(_) => unreachable!(),
+                            })
+                            .collect(),
+                    ),
+                    Task::Regression => Output::Floats(
+                        preds
+                            .iter()
+                            .map(|p| match p {
+                                Prediction::Value(v) => *v,
+                                Prediction::Class(_) => unreachable!(),
+                            })
+                            .collect(),
+                    ),
+                }
+            }
+        })
+    }
+
+    /// Values per row of the result of `op`.
+    fn width(&self, op: Op) -> usize {
+        let k = self.inner.n_scores();
+        match op {
+            Op::DecisionFunction => k,
+            Op::PredictProba => {
+                if self.inner.link() == Link::Logit {
+                    2
+                } else {
+                    k
+                }
+            }
+            Op::Predict => 1,
+            Op::Explain => self.inner.term_names().count() * k,
+        }
+    }
+
+    /// Shape results as interpret does: (n,) when there is one value per row,
+    /// (n, k) for multiclass scores and probabilities, (n, terms[, k]) for
+    /// explanations.
+    fn to_numpy(&self, py: Python<'_>, op: Op, out: Output, n: usize) -> PyResult<Py<PyAny>> {
+        let k = self.inner.n_scores();
+        let shape: Vec<usize> = match op {
+            Op::Predict => vec![n],
+            Op::Explain if k == 1 => vec![n, self.inner.term_names().count()],
+            Op::Explain => vec![n, self.inner.term_names().count(), k],
+            _ if self.width(op) == 1 => vec![n],
+            _ => vec![n, self.width(op)],
+        };
+        Ok(match out {
+            Output::Floats(v) => v.into_pyarray(py).reshape(shape)?.into_any().unbind(),
+            Output::Classes(v) => v.into_pyarray(py).reshape(shape)?.into_any().unbind(),
+        })
+    }
+}
+
+/// A column spec from the Python layer, before borrowing it as a `Column`.
+enum Spec<'py> {
+    Numbers(PyReadonlyArray1<'py, f64>),
+    Codes(PyReadonlyArray1<'py, i32>, Vec<Bound<'py, PyAny>>),
+    Values(Vec<Bound<'py, PyAny>>),
+}
+
+fn parse_spec<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Spec<'py>> {
+    if let Ok(t) = obj.cast::<PyTuple>() {
+        let kind: String = t.get_item(0)?.extract()?;
+        return match kind.as_str() {
+            "numbers" => Ok(Spec::Numbers(t.get_item(1)?.extract()?)),
+            "codes" => {
+                let codes = t.get_item(1)?.extract()?;
+                let cats = t.get_item(2)?.cast::<PyList>()?.iter().collect();
+                Ok(Spec::Codes(codes, cats))
+            }
+            "values" => Ok(Spec::Values(
+                t.get_item(1)?.cast::<PyList>()?.iter().collect(),
+            )),
+            other => Err(PyValueError::new_err(format!(
+                "unknown column kind '{other}'"
+            ))),
+        };
+    }
+    Err(PyTypeError::new_err("column spec must be a tuple"))
+}
+
+/// An Arrow column converted to something a `Column` can borrow.
+enum ArrowCol<'a> {
+    Numbers(Cow<'a, [f64]>),
+    Texts(Vec<Option<&'a str>>),
+    Codes(Vec<i32>, Vec<Value<'a>>),
+}
+
+impl ArrowCol<'_> {
+    fn as_column(&self) -> Column<'_> {
+        match self {
+            ArrowCol::Numbers(v) => Column::Numbers(v),
+            ArrowCol::Texts(v) => Column::Texts(v),
+            ArrowCol::Codes(codes, categories) => Column::Codes { codes, categories },
+        }
+    }
+}
+
+fn arrow_strings(arr: &dyn Array) -> Option<Vec<Option<&str>>> {
+    Some(match arr.data_type() {
+        DataType::Utf8 => arr.as_string::<i32>().iter().collect(),
+        DataType::LargeUtf8 => arr.as_string::<i64>().iter().collect(),
+        DataType::Utf8View => arr.as_string_view().iter().collect(),
+        _ => return None,
+    })
+}
+
+fn arrow_numbers(arr: &dyn Array) -> Result<Cow<'_, [f64]>, String> {
+    if let DataType::Float64 = arr.data_type() {
+        let a = arr.as_primitive::<Float64Type>();
+        if a.null_count() == 0 {
+            return Ok(Cow::Borrowed(a.values()));
+        }
+    }
+    let cast = arrow_cast::cast(arr, &DataType::Float64).map_err(|e| e.to_string())?;
+    let a = cast.as_primitive::<Float64Type>();
+    Ok(Cow::Owned(
+        (0..a.len())
+            .map(|i| if a.is_null(i) { f64::NAN } else { a.value(i) })
+            .collect(),
+    ))
+}
+
+fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, String> {
+    let arr = arr.as_ref();
+    if let Some(texts) = arrow_strings(arr) {
+        return Ok(ArrowCol::Texts(texts));
+    }
+    match arr.data_type() {
+        DataType::Dictionary(_, value_type) => {
+            let dict = arr.as_any_dictionary();
+            let keys =
+                arrow_cast::cast(dict.keys(), &DataType::Int32).map_err(|e| e.to_string())?;
+            let keys = keys.as_primitive::<Int32Type>();
+            let codes = (0..keys.len())
+                .map(|i| if keys.is_null(i) { -1 } else { keys.value(i) })
+                .collect();
+            let values = dict.values().as_ref();
+            let categories = if let Some(texts) = arrow_strings(values) {
+                texts
+                    .into_iter()
+                    .map(|t| t.map_or(Value::Missing, Value::Text))
+                    .collect()
+            } else if value_type.is_numeric() {
+                arrow_numbers(values)?
+                    .iter()
+                    .map(|&x| Value::Number(x))
+                    .collect()
+            } else {
+                return Err(format!(
+                    "column '{name}': unsupported dictionary values of type {value_type}"
+                ));
+            };
+            Ok(ArrowCol::Codes(codes, categories))
+        }
+        DataType::Null => Ok(ArrowCol::Numbers(Cow::Owned(vec![f64::NAN; arr.len()]))),
+        dt if dt.is_numeric() || matches!(dt, DataType::Boolean) => {
+            Ok(ArrowCol::Numbers(arrow_numbers(arr)?))
+        }
+        dt => Err(format!("column '{name}': unsupported type {dt}")),
+    }
+}
+
+/// Score one record batch, selecting the model's features by column name.
+fn score_record_batch(
+    model: &Model,
+    op: Op,
+    batch: &RecordBatch,
+    parallel: bool,
+) -> Result<Output, String> {
+    let schema = batch.schema();
+    let cols = model
+        .inner
+        .feature_names()
+        .map(|name| {
+            let idx = schema
+                .index_of(name)
+                .map_err(|_| format!("input has no column named '{name}'"))?;
+            convert_arrow(name, batch.column(idx))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let columns: Vec<Column> = cols.iter().map(ArrowCol::as_column).collect();
+    model.run(op, &columns, parallel).map_err(|e| e.to_string())
+}
+
+#[pymethods]
+impl Model {
+    /// Load a model from the JSON written by interpret's `ebm.to_json(path)`.
+    #[staticmethod]
+    fn from_json_path(py: Python<'_>, path: std::path::PathBuf) -> PyResult<Self> {
+        let ebm = py.detach(|| Ebm::from_path(&path)).map_err(value_error)?;
+        Model::new(py, ebm)
+    }
+
+    /// Load a model from a JSON string in interpret's `to_json` format.
+    #[staticmethod]
+    fn from_json_str(py: Python<'_>, json: &str) -> PyResult<Self> {
+        let ebm = Ebm::from_json_str(json).map_err(value_error)?;
+        Model::new(py, ebm)
+    }
+
+    #[getter]
+    fn feature_names(&self) -> Vec<String> {
+        self.inner.feature_names().map(String::from).collect()
+    }
+
+    #[getter]
+    fn feature_types(&self) -> Vec<&'static str> {
+        (0..self.inner.n_features())
+            .map(|i| match self.inner.feature_kind(i).unwrap() {
+                FeatureKind::Continuous => "continuous",
+                FeatureKind::Nominal => "nominal",
+                FeatureKind::Ordinal => "ordinal",
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn term_names(&self) -> Vec<String> {
+        self.inner.term_names().map(String::from).collect()
+    }
+
+    #[getter]
+    fn classes(&self, py: Python<'_>) -> Option<Vec<Py<PyAny>>> {
+        match self.inner.task() {
+            Task::Classification { .. } => {
+                Some(self.classes.iter().map(|c| c.clone_ref(py)).collect())
+            }
+            Task::Regression => None,
+        }
+    }
+
+    #[getter]
+    fn task(&self) -> &'static str {
+        match self.inner.task() {
+            Task::Classification { .. } => "classification",
+            Task::Regression => "regression",
+        }
+    }
+
+    #[getter]
+    fn link(&self) -> &'static str {
+        match self.inner.link() {
+            Link::Identity => "identity",
+            Link::Log => "log",
+            Link::Logit => "logit",
+            Link::Mlogit => "mlogit",
+        }
+    }
+
+    #[getter]
+    fn intercept(&self) -> Vec<f64> {
+        self.inner.intercept().to_vec()
+    }
+
+    #[getter]
+    fn n_scores(&self) -> usize {
+        self.inner.n_scores()
+    }
+
+    // ---- single rows --------------------------------------------------
+
+    fn decision_function_one(&self, py: Python<'_>, row: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let scores = self.with_row(row, |v| {
+            self.inner.decision_function(v).map_err(value_error)
+        })?;
+        self.scores_to_py(py, &scores)
+    }
+
+    fn predict_proba_one(&self, row: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+        self.with_row(row, |v| self.inner.predict_proba(v).map_err(value_error))
+    }
+
+    fn predict_one(&self, py: Python<'_>, row: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.with_row(row, |v| {
+            match self.inner.predict(v).map_err(value_error)? {
+                Prediction::Value(x) => Ok(x.into_pyobject(py)?.into_any().unbind()),
+                Prediction::Class(c) => {
+                    let Task::Classification { classes } = self.inner.task() else {
+                        unreachable!()
+                    };
+                    let i = classes.iter().position(|x| std::ptr::eq(x, c)).unwrap();
+                    Ok(self.classes[i].clone_ref(py))
+                }
+            }
+        })
+    }
+
+    fn explain_one<'py>(
+        &self,
+        py: Python<'py>,
+        row: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let exp = self.with_row(row, |v| self.inner.explain(v).map_err(value_error))?;
+        let out = PyDict::new(py);
+        for (name, c) in self.inner.term_names().zip(&exp.contributions) {
+            out.set_item(name, self.scores_to_py(py, c)?)?;
+        }
+        Ok(out)
+    }
+
+    // ---- batches ------------------------------------------------------
+
+    /// Score a batch given as one column spec per feature, in feature order:
+    /// `("numbers", float64 array)`, `("codes", int32 array, [categories])`
+    /// or `("values", [python values])`.
+    #[pyo3(signature = (op, specs, parallel = true))]
+    fn score_columns(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        specs: &Bound<'_, PyList>,
+        parallel: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let op = Op::parse(op)?;
+        let n_features = self.inner.n_features();
+        if specs.len() != n_features {
+            return Err(PyValueError::new_err(format!(
+                "got {} columns but the model has {n_features} features",
+                specs.len()
+            )));
+        }
+        let specs = specs
+            .iter()
+            .map(|s| parse_spec(&s))
+            .collect::<PyResult<Vec<_>>>()?;
+
+        // Borrow everything as plain Rust data, so scoring can run without the GIL.
+        enum Prepared<'a> {
+            Numbers(&'a [f64]),
+            Codes(&'a [i32], Vec<Value<'a>>),
+            Values(Vec<Value<'a>>),
+        }
+        let prepared = specs
+            .iter()
+            .map(|s| {
+                Ok(match s {
+                    Spec::Numbers(a) => Prepared::Numbers(a.as_slice().map_err(value_error)?),
+                    Spec::Codes(codes, cats) => Prepared::Codes(
+                        codes.as_slice().map_err(value_error)?,
+                        cats.iter().map(to_value).collect::<PyResult<_>>()?,
+                    ),
+                    Spec::Values(items) => {
+                        Prepared::Values(items.iter().map(to_value).collect::<PyResult<_>>()?)
+                    }
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let columns: Vec<Column> = prepared
+            .iter()
+            .map(|p| match p {
+                Prepared::Numbers(v) => Column::Numbers(v),
+                Prepared::Codes(codes, categories) => Column::Codes { codes, categories },
+                Prepared::Values(v) => Column::Values(v),
+            })
+            .collect();
+        let n = columns.first().map_or(0, Column::len);
+        let out = py
+            .detach(|| self.run(op, &columns, parallel))
+            .map_err(value_error)?;
+        self.to_numpy(py, op, out, n)
+    }
+
+    /// Score anything with `__arrow_c_stream__` (polars, pyarrow, DuckDB, ...).
+    /// Columns are matched to features by name; extra columns are ignored.
+    #[pyo3(signature = (op, table, parallel = true))]
+    fn score_arrow(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        table: PyTable,
+        parallel: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let op = Op::parse(op)?;
+        let (batches, _schema) = table.into_inner();
+        let n: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let out = py
+            .detach(|| {
+                let mut floats = Vec::new();
+                let mut classes = Vec::new();
+                for batch in &batches {
+                    match score_record_batch(self, op, batch, parallel)? {
+                        Output::Floats(v) => floats.extend(v),
+                        Output::Classes(v) => classes.extend(v),
+                    }
+                }
+                let is_classes = matches!(op, Op::Predict)
+                    && matches!(self.inner.task(), Task::Classification { .. });
+                Ok::<_, String>(if is_classes {
+                    Output::Classes(classes)
+                } else {
+                    Output::Floats(floats)
+                })
+            })
+            .map_err(PyValueError::new_err)?;
+        self.to_numpy(py, op, out, n)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Model(task='{}', features={}, terms={})",
+            self.task(),
+            self.inner.n_features(),
+            self.inner.term_names().count()
+        )
+    }
+}
+
+#[pymodule]
+fn _ebm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Model>()?;
+    Ok(())
+}

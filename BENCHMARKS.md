@@ -108,6 +108,57 @@ brackets.
   across your server's threads. A single core handles 3–8M rows/s, so the model is
   unlikely to be the bottleneck.
 
+## From Python
+
+This section times the Python bindings (`import ebm_rs`) against `interpret`, both
+called from Python, so every ebm-rs figure includes the cost of crossing from Python
+into Rust and converting the input. `interpret` gets a pandas DataFrame with the
+training dtypes. ebm-rs gets the input type in its row. "all cores" means
+`parallel=True`, the default.
+
+| model | rows | call | time | vs interpret |
+|---|---:|---|---:|---:|
+| binary | 1 | interpret, 1-row DataFrame | 105 µs | – |
+| binary | 1 | `predict_proba_one(dict)` | 539 ns | **195×** |
+| binary | 1 | `predict_proba_one(list)` | 457 ns | **229×** |
+| binary | 1 | `predict_proba(1-row DataFrame)` | 67.1 µs | 1.6× |
+| breast_cancer | 1 | interpret, 1-row DataFrame | 311 µs | – |
+| breast_cancer | 1 | `predict_proba_one(dict)` | 1.5 µs | **202×** |
+| breast_cancer | 1 | `predict_proba_one(list)` | 1.1 µs | **290×** |
+| binary | 1,000 | interpret | 155 µs | – |
+| binary | 1,000 | pandas | 103 µs | 1.5× |
+| binary | 1,000 | polars | 39.7 µs | **3.9×** |
+| binary | 100,000 | interpret | 4.97 ms | – |
+| binary | 100,000 | pandas, 1 core / all cores | 2.94 / 1.84 ms | 1.7× / **2.7×** |
+| binary | 100,000 | polars, 1 core / all cores | 3.71 / 1.64 ms | 1.3× / **3.0×** |
+| multiclass | 1,000 | interpret | 239 µs | – |
+| multiclass | 1,000 | pandas | 122 µs | 2.0× |
+| multiclass | 1,000 | polars | 58.3 µs | **4.1×** |
+| multiclass | 100,000 | interpret | 13.3 ms | – |
+| multiclass | 100,000 | pandas, 1 core / all cores | 4.78 / 2.13 ms | 2.8× / **6.2×** |
+| multiclass | 100,000 | polars, 1 core / all cores | 5.60 / 2.01 ms | 2.4× / **6.6×** |
+| breast_cancer | 1,000 | interpret | 579 µs | – |
+| breast_cancer | 1,000 | pandas / polars / numpy | 237 / 97 / 86 µs | 2.5× / **6.0×** / **6.8×** |
+| breast_cancer | 100,000 | interpret | 16.9 ms | – |
+| breast_cancer | 100,000 | pandas, 1 core / all cores | 7.84 / 1.86 ms | 2.2× / **9.1×** |
+| breast_cancer | 100,000 | polars, 1 core / all cores | 7.78 / 1.75 ms | 2.2× / **9.6×** |
+| breast_cancer | 100,000 | numpy, 1 core / all cores | 7.60 / 1.61 ms | 2.2× / **10.5×** |
+
+At 1,000 rows, 1-core and all-core times are the same: the batch is below the size
+where ebm-rs hands work to other threads.
+
+- **Single rows:** a `predict_proba_one` call costs 0.5–1.5 µs, of which the Rust
+  scoring is 0.13–0.31 µs. The rest is Python's call overhead and converting the row.
+  Passing a 1-row DataFrame to `predict_proba` instead is slow, because pandas overhead
+  dominates. Use the `*_one` methods.
+- **polars, pyarrow and numpy** reach the Rust code without copying their data, so they
+  stay close to the native Rust speed. pandas text columns are first turned into
+  integer codes plus their distinct values (`pd.factorize`), so each distinct value
+  crosses into Rust once, not once per row. Converting each value instead was slower
+  than `interpret` (8.7 ms at 100k rows).
+- **Reproduce:** run `.venv/bin/python scripts/bench_bindings.py` after building the
+  bindings into the venv.
+
 ## What makes it fast
 
 1. **Columns in, chunks out.** Batches are processed 512 rows at a time. Each column is

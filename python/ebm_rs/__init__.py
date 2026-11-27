@@ -1,0 +1,230 @@
+"""Fast inference for InterpretML Explainable Boosting Machines.
+
+Train with `interpret`, then score with ebm-rs::
+
+    import ebm_rs
+
+    model = ebm_rs.Ebm.from_interpret(fitted_ebm)    # or Ebm.load("model.json")
+    proba = model.predict_proba(df)                 # numpy / pandas / polars / pyarrow
+    p = model.predict_proba_one({"age": 42, "color": "blue"})
+
+Results match interpret's to floating-point rounding.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from collections.abc import Mapping
+from typing import Any, Literal
+
+import numpy as np
+
+from ._ebm_rs import Model as _Model
+
+__all__ = ["Ebm"]
+__version__ = "0.1.0"
+
+_Op = Literal["decision_function", "predict_proba", "predict", "explain"]
+
+
+class Ebm:
+    """An Explainable Boosting Machine loaded for inference.
+
+    Batch methods accept:
+
+    * a pandas DataFrame (columns matched by name; categorical, nullable and
+      object columns supported),
+    * a polars DataFrame, pyarrow Table / RecordBatch, or anything else with
+      ``__arrow_c_stream__`` (columns matched by name),
+    * a 2-D numpy array or nested list (columns in the model's feature order),
+    * a dict mapping feature names to 1-D arrays.
+
+    Extra columns are ignored. Batch scoring releases the GIL and, with
+    ``parallel=True`` (the default), uses every core for large batches.
+    """
+
+    __slots__ = ("_model", "_classes")
+
+    def __init__(self, model: _Model) -> None:
+        self._model = model
+        classes = model.classes
+        self._classes = None if classes is None else np.asarray(classes)
+
+    # ---- loading ----------------------------------------------------------
+
+    @classmethod
+    def load(cls, path: str | os.PathLike[str]) -> Ebm:
+        """Load a model saved with interpret's ``ebm.to_json(path)``."""
+        return cls(_Model.from_json_path(os.fspath(path)))
+
+    @classmethod
+    def from_json(cls, json_str: str) -> Ebm:
+        """Load a model from a JSON string in interpret's ``to_json`` format."""
+        return cls(_Model.from_json_str(json_str))
+
+    @classmethod
+    def from_interpret(cls, ebm: Any) -> Ebm:
+        """Convert a fitted interpret ``ExplainableBoosting*`` model."""
+        return cls.from_json(json.dumps(ebm.to_jsonable(detail="minimal")))
+
+    # ---- metadata ---------------------------------------------------------
+
+    @property
+    def feature_names(self) -> list[str]:
+        return self._model.feature_names
+
+    @property
+    def feature_types(self) -> list[str]:
+        """``"continuous"``, ``"nominal"`` or ``"ordinal"`` per feature."""
+        return self._model.feature_types
+
+    @property
+    def term_names(self) -> list[str]:
+        """Term names, e.g. ``"age"`` or ``"age & color"``."""
+        return self._model.term_names
+
+    @property
+    def classes(self) -> np.ndarray | None:
+        """Class labels for a classifier, ``None`` for a regressor."""
+        return self._classes
+
+    @property
+    def task(self) -> Literal["classification", "regression"]:
+        return self._model.task  # type: ignore[return-value]
+
+    @property
+    def link(self) -> str:
+        return self._model.link
+
+    @property
+    def intercept(self) -> np.ndarray:
+        return np.asarray(self._model.intercept)
+
+    def __repr__(self) -> str:
+        return (
+            f"Ebm(task={self.task!r}, features={len(self.feature_names)}, "
+            f"terms={len(self.term_names)})"
+        )
+
+    # ---- batches ----------------------------------------------------------
+
+    def decision_function(self, X: Any, *, parallel: bool = True) -> np.ndarray:
+        """Raw additive scores: shape ``(n,)``, or ``(n, n_classes)`` for multiclass."""
+        return self._score("decision_function", X, parallel)
+
+    def predict_proba(self, X: Any, *, parallel: bool = True) -> np.ndarray:
+        """Class probabilities, shape ``(n, n_classes)``."""
+        return self._score("predict_proba", X, parallel)
+
+    def predict(self, X: Any, *, parallel: bool = True) -> np.ndarray:
+        """Class labels for a classifier, or predicted values for a regressor."""
+        out = self._score("predict", X, parallel)
+        return out if self._classes is None else self._classes[out]
+
+    def explain(self, X: Any, *, parallel: bool = True) -> np.ndarray:
+        """Each term's contribution per row: shape ``(n, n_terms)``, or
+        ``(n, n_terms, n_classes)`` for multiclass. Same as interpret's
+        ``eval_terms``."""
+        return self._score("explain", X, parallel)
+
+    # ---- single rows ------------------------------------------------------
+
+    def decision_function_one(self, row: Mapping[str, Any] | Any) -> float | list[float]:
+        """Raw score for one row: a dict keyed by feature name, or a sequence
+        in feature order."""
+        return self._model.decision_function_one(row)
+
+    def predict_proba_one(self, row: Mapping[str, Any] | Any) -> list[float]:
+        """Class probabilities for one row."""
+        return self._model.predict_proba_one(row)
+
+    def predict_one(self, row: Mapping[str, Any] | Any) -> Any:
+        """Predicted class (or value, for a regressor) for one row."""
+        return self._model.predict_one(row)
+
+    def explain_one(self, row: Mapping[str, Any] | Any) -> dict[str, float | list[float]]:
+        """Each term's contribution for one row, keyed by term name."""
+        return self._model.explain_one(row)
+
+    # ---- input dispatch ---------------------------------------------------
+
+    def _score(self, op: _Op, X: Any, parallel: bool) -> np.ndarray:
+        if _is_pandas_frame(X):
+            return self._model.score_columns(op, self._pandas_specs(X), parallel)
+        if isinstance(X, np.ndarray):
+            return self._model.score_columns(op, self._numpy_specs(X), parallel)
+        if isinstance(X, Mapping):
+            return self._model.score_columns(op, self._mapping_specs(X), parallel)
+        if hasattr(X, "__arrow_c_stream__"):
+            return self._model.score_arrow(op, X, parallel)
+        if hasattr(X, "__arrow_c_array__"):  # e.g. pyarrow.RecordBatch
+            import pyarrow as pa
+
+            return self._model.score_arrow(op, pa.Table.from_batches([X]), parallel)
+        if type(X).__name__ == "LazyFrame":
+            raise TypeError("call .collect() on the polars LazyFrame first")
+        return self._model.score_columns(op, self._numpy_specs(np.asarray(X)), parallel)
+
+    def _numpy_specs(self, X: np.ndarray) -> list[tuple]:
+        if X.ndim != 2:
+            raise ValueError(
+                f"expected a 2-D array (rows x features), got {X.ndim}-D; "
+                "use the *_one methods for a single row"
+            )
+        n = len(self.feature_names)
+        if X.shape[1] != n:
+            raise ValueError(f"X has {X.shape[1]} columns but the model has {n} features")
+        if X.dtype.kind in "biuf":
+            # Column-major, so each column is a contiguous view: no copy per column.
+            Xf = np.asfortranarray(X, dtype=np.float64)
+            return [("numbers", Xf[:, j]) for j in range(n)]
+        return [("values", X[:, j].tolist()) for j in range(n)]
+
+    def _mapping_specs(self, X: Mapping[str, Any]) -> list[tuple]:
+        specs = []
+        for name in self.feature_names:
+            if name not in X:
+                raise KeyError(f"input has no column named {name!r}")
+            specs.append(_array_spec(X[name]))
+        return specs
+
+    def _pandas_specs(self, df: Any) -> list[tuple]:
+        import pandas as pd
+
+        specs = []
+        for name in self.feature_names:
+            if name not in df.columns:
+                raise KeyError(f"input has no column named {name!r}")
+            s = df[name]
+            if isinstance(s, pd.DataFrame):
+                raise ValueError(f"input has more than one column named {name!r}")
+            dtype = s.dtype
+            if isinstance(dtype, pd.CategoricalDtype):
+                codes = np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32)
+                specs.append(("codes", codes, s.cat.categories.tolist()))
+            elif dtype.kind in "biuf":
+                arr = s.to_numpy(dtype=np.float64, na_value=np.nan)
+                specs.append(("numbers", np.ascontiguousarray(arr)))
+            else:
+                # Text or mixed: factorize in pandas' C code, so each distinct
+                # value crosses into Rust once instead of once per row.
+                codes, uniques = pd.factorize(s, use_na_sentinel=True)
+                codes = np.ascontiguousarray(codes, dtype=np.int32)
+                specs.append(("codes", codes, list(uniques)))
+        return specs
+
+
+def _array_spec(values: Any) -> tuple:
+    arr = np.asarray(values)
+    if arr.ndim != 1:
+        raise ValueError("each column must be 1-D")
+    if arr.dtype.kind in "biuf":
+        return ("numbers", np.ascontiguousarray(arr, dtype=np.float64))
+    return ("values", arr.tolist())
+
+
+def _is_pandas_frame(X: Any) -> bool:
+    pd = sys.modules.get("pandas")
+    return pd is not None and isinstance(X, pd.DataFrame)

@@ -1,0 +1,72 @@
+# ebm-rs for Python
+
+Fast inference for [InterpretML](https://github.com/interpretml/interpret) Explainable
+Boosting Machines, written in Rust. Train with `interpret`, then score with `ebm_rs`.
+Results match `interpret`'s to floating-point rounding.
+
+```python
+import ebm_rs
+
+model = ebm_rs.Ebm.from_interpret(fitted_ebm)   # or: ebm_rs.Ebm.load("model.json")
+
+# Batches: pandas, polars, pyarrow, numpy, or a dict of columns
+proba  = model.predict_proba(df)                # (n, n_classes)
+labels = model.predict(df)
+scores = model.decision_function(df)
+terms  = model.explain(df)                      # per-term contributions, like interpret's eval_terms
+
+# One row: a dict keyed by feature name, or a list in feature order
+model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
+model.explain_one([42, "blue", 3])              # {"age": ..., "color": ..., "age & color": ...}
+```
+
+To save a model from `interpret` instead of converting it in memory, use
+`fitted_ebm.to_json("model.json")`.
+
+## Inputs
+
+| input | columns matched | notes |
+|---|---|---|
+| pandas `DataFrame` | by name | numeric, nullable (`Int64`, `Float64`), `category`, `string` and object columns |
+| polars `DataFrame` | by name | including `Categorical` and `Enum`; call `.collect()` on a `LazyFrame` first |
+| pyarrow `Table` / `RecordBatch`, DuckDB results, anything with `__arrow_c_stream__` | by name | read without copying |
+| numpy 2-D array or nested list | by position, in `model.feature_names` order | float arrays are fastest; object arrays allow mixed types |
+| `dict` of 1-D arrays | by name | |
+
+Extra columns are ignored. Missing values can be `None`, `NaN`, `pd.NA` or nulls.
+
+## Speed
+
+Batch methods release the GIL. With `parallel=True` (the default) they use every core
+for batches large enough to gain; pass `parallel=False` to stay on one thread.
+
+Measured on an Apple M5 against `interpret` 0.7.8 (see `BENCHMARKS.md` in the
+repository):
+
+- **One row:** `predict_proba_one` takes 0.5–1.5 µs, 195–290× faster than
+  `interpret`'s `predict_proba` on a 1-row DataFrame.
+- **100,000 rows on all cores:** 2.7–10.5× faster than `interpret`, depending on the
+  model and the input type.
+
+Use the `*_one` methods for single rows. Passing a 1-row DataFrame works, but pandas
+overhead then dominates, and it's only about 1.6× faster than `interpret`.
+
+## Building from source
+
+Building needs a Rust toolchain and [maturin](https://www.maturin.rs). From the
+repository root:
+
+```bash
+pip install maturin
+```
+
+```bash
+maturin develop --release -m python/Cargo.toml
+```
+
+```bash
+pytest python/tests
+```
+
+The package needs Python 3.10 or newer. One wheel per platform covers every Python
+version from 3.10 up.

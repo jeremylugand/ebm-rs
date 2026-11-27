@@ -102,6 +102,22 @@ Binning follows `interpret` exactly:
 Other links (`probit`, `cloglog`, …) are rejected with `Error::UnsupportedLink` when the
 model loads.
 
+## Python
+
+Python bindings live in [`python/`](python/README.md). They take numpy, pandas,
+polars and pyarrow inputs, and can convert a fitted `interpret` model in memory:
+
+```python
+import ebm_rs
+
+model = ebm_rs.Ebm.from_interpret(fitted_ebm)
+model.predict_proba(df)                         # pandas / polars / pyarrow / numpy
+model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
+```
+
+From Python, one row takes 0.5–1.5 µs (195–290× faster than `interpret`), and
+100,000-row batches are 2.7–10.5× faster on all cores.
+
 ## Performance
 
 Compared with `interpret` 0.7.8 on an Apple M5:
