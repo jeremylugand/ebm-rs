@@ -2,10 +2,10 @@
 
 Train with `interpret`, then score with ebm-rs::
 
-    import ebm_rs
+    from ebm_rs import Ebm
 
-    model = ebm_rs.Ebm.from_interpret(fitted_ebm)    # or Ebm.load("model.json")
-    proba = model.predict_proba(df)                 # numpy / pandas / polars / pyarrow
+    model = Ebm.from_interpret(fitted_ebm)  # or Ebm.load("model.json")
+    proba = model.predict_proba(df)         # numpy / pandas / polars / pyarrow
     p = model.predict_proba_one({"age": 42, "color": "blue"})
 
 Results match interpret's to floating-point rounding.

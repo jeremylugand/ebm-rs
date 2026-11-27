@@ -5,9 +5,9 @@ Boosting Machines, written in Rust. Train with `interpret`, then score with `ebm
 Results match `interpret`'s to floating-point rounding.
 
 ```python
-import ebm_rs
+from ebm_rs import Ebm
 
-model = ebm_rs.Ebm.from_interpret(fitted_ebm)  # or: ebm_rs.Ebm.load("model.json")
+model = Ebm.from_interpret(fitted_ebm)  # or: Ebm.load("model.json")
 
 # Batches: pandas, polars, pyarrow, numpy, or a dict of columns
 proba = model.predict_proba(df)  # (n, n_classes)

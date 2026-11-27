@@ -108,9 +108,9 @@ Python bindings live in [`python/`](python/README.md). They take numpy, pandas,
 polars and pyarrow inputs, and can convert a fitted `interpret` model in memory:
 
 ```python
-import ebm_rs
+from ebm_rs import Ebm
 
-model = ebm_rs.Ebm.from_interpret(fitted_ebm)
+model = Ebm.from_interpret(fitted_ebm)
 model.predict_proba(df)  # pandas / polars / pyarrow / numpy
 model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
 ```
