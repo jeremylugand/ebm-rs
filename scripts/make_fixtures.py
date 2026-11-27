@@ -124,42 +124,60 @@ def write_fixture(name, model, X):
     print(f"{name}: {len(rows)} rows, {len(model.term_features_)} terms")
 
 
-def main():
-    OUT.mkdir(parents=True, exist_ok=True)
+def train_models(only=None):
+    """Yield (name, fitted model, training X) for each reference model.
+
+    The models are deterministic (fixed seeds). `only` restricts which ones
+    are fitted; the random draws still happen in the same order, so a model
+    comes out identical whether or not the others are fitted.
+    """
+    want = lambda name: only is None or name in only
     rng = np.random.default_rng(SEED)
     common = dict(random_state=SEED, outer_bags=4, max_bins=128)
 
     X, s = synthetic(2000, rng)
 
     y = (s + rng.normal(0, 0.5, len(s)) > 0.3).astype(int)
-    m = ExplainableBoostingClassifier(
-        feature_types=FEATURE_TYPES, interactions=4, **common
-    ).fit(X, y)
-    write_fixture("binary", m, X)
+    if want("binary"):
+        m = ExplainableBoostingClassifier(
+            feature_types=FEATURE_TYPES, interactions=4, **common
+        )
+        yield "binary", m.fit(X, y), X
 
     y = np.where(s < -0.3, "low", np.where(s < 0.6, "mid", "high"))
-    m = ExplainableBoostingClassifier(
-        feature_types=FEATURE_TYPES, interactions=3, **common
-    ).fit(X, y)
-    write_fixture("multiclass", m, X)
+    if want("multiclass"):
+        m = ExplainableBoostingClassifier(
+            feature_types=FEATURE_TYPES, interactions=3, **common
+        )
+        yield "multiclass", m.fit(X, y), X
 
     y = 3.0 * s + rng.normal(0, 0.3, len(s))
-    m = ExplainableBoostingRegressor(
-        feature_types=FEATURE_TYPES, interactions=4, **common
-    ).fit(X, y)
-    write_fixture("regression", m, X)
+    if want("regression"):
+        m = ExplainableBoostingRegressor(
+            feature_types=FEATURE_TYPES, interactions=4, **common
+        )
+        yield "regression", m.fit(X, y), X
 
     y = rng.poisson(np.exp(0.5 * s))
-    m = ExplainableBoostingRegressor(
-        feature_types=FEATURE_TYPES, objective="poisson_deviance", interactions=2, **common
-    ).fit(X, y)
-    write_fixture("poisson", m, X)
+    if want("poisson"):
+        m = ExplainableBoostingRegressor(
+            feature_types=FEATURE_TYPES,
+            objective="poisson_deviance",
+            interactions=2,
+            **common,
+        )
+        yield "poisson", m.fit(X, y), X
 
-    bc = load_breast_cancer(as_frame=True)
-    m = ExplainableBoostingClassifier(random_state=SEED, interactions=10).fit(
-        bc.data, bc.target
-    )
-    write_fixture("breast_cancer", m, bc.data)
+    if want("breast_cancer"):
+        bc = load_breast_cancer(as_frame=True)
+        m = ExplainableBoostingClassifier(random_state=SEED, interactions=10)
+        yield "breast_cancer", m.fit(bc.data, bc.target), bc.data
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    for name, model, X in train_models():
+        write_fixture(name, model, X)
 
 
 if __name__ == "__main__":

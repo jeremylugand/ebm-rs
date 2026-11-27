@@ -69,6 +69,12 @@ Binning follows `interpret` exactly:
 Other links (`probit`, `cloglog`, …) are rejected with `Error::UnsupportedLink` when the
 model loads.
 
+## Performance
+
+Scoring one row takes 0.2–0.8 µs, 150–400× faster than calling `interpret` for one
+row. Large batches are currently slower than `interpret`'s vectorized path. See
+[BENCHMARKS.md](BENCHMARKS.md).
+
 ## Tests
 
 `tests/fixtures/` holds models trained with `interpret` 0.7.8, together with
