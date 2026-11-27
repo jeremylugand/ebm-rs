@@ -4,17 +4,39 @@ Fast inference for [InterpretML](https://github.com/interpretml/interpret) Expla
 Boosting Machines, written in Rust. Train with `interpret`, then score with `ebm_rs`.
 Results match `interpret`'s to floating-point rounding.
 
+## Getting a model
+
+**From a JSON file.** Save the model where you train, load it where you predict.
+`interpret` doesn't need to be installed where you predict.
+
+```python
+# Where you train
+fitted_ebm.to_json("model.json", detail="minimal")
+```
+
+```python
+# Where you predict
+from ebm_rs import Ebm
+
+model = Ebm.load("model.json")
+```
+
+**From a fitted `interpret` model, in memory.** No file, when both run in the same
+process:
+
 ```python
 from ebm_rs import Ebm
 
-# Load a model saved where you train, with interpret's own export:
-#     fitted_ebm.to_json("model.json", detail="minimal")
-# interpret doesn't need to be installed where you predict.
-model = Ebm.load("model.json")
-
-# Or convert a fitted interpret model in memory, without a file:
 model = Ebm.from_interpret(fitted_ebm)
+```
 
+`Ebm.from_json(text)` loads the same JSON from a string, for example one read from a
+database or object store. `detail="minimal"` gives the smallest file; `to_json()`'s other
+detail levels load too.
+
+## Predicting
+
+```python
 # Batches: pandas, polars, pyarrow, numpy, or a dict of columns
 proba = model.predict_proba(df)  # (n, n_classes)
 labels = model.predict(df)
@@ -25,10 +47,6 @@ terms = model.explain(df)  # per-term contributions, like interpret's eval_terms
 model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
 model.explain_one([42, "blue", 3])  # {"age": ..., "color": ..., "age & color": ...}
 ```
-
-`Ebm.from_json(text)` loads the same JSON from a string, for example one read from a
-database or object store. `detail="minimal"` gives the smallest file; `to_json()`'s other
-detail levels load too.
 
 ## Inputs
 

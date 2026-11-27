@@ -105,23 +105,33 @@ model loads.
 ## Python
 
 Python bindings live in [`python/`](python/README.md). They take numpy, pandas,
-polars and pyarrow inputs. Load a model saved with `interpret`'s `to_json()`, or convert
-a fitted one in memory:
+polars and pyarrow inputs. There are two ways to get a model.
+
+**From a JSON file.** Save the model where you train, load it where you predict.
+`interpret` doesn't need to be installed where you predict.
+
+```python
+# Where you train
+fitted_ebm.to_json("model.json", detail="minimal")
+```
+
+```python
+# Where you predict
+from ebm_rs import Ebm
+
+model = Ebm.load("model.json")
+model.predict_proba(df)  # pandas / polars / pyarrow / numpy
+model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
+```
+
+**From a fitted `interpret` model, in memory.** No file, when both run in the same
+process:
 
 ```python
 from ebm_rs import Ebm
 
-# Where you train (needs interpret):
-fitted_ebm.to_json("model.json", detail="minimal")
-
-# Where you predict (needs only ebm_rs):
-model = Ebm.load("model.json")
-
-# Or skip the file when interpret is installed:
 model = Ebm.from_interpret(fitted_ebm)
-
-model.predict_proba(df)  # pandas / polars / pyarrow / numpy
-model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
+model.predict_proba(df)
 ```
 
 From Python, one row takes 0.5–1.5 µs (195–290× faster than `interpret`), and
