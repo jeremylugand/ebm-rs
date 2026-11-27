@@ -40,7 +40,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install ruff mypy numpy pytest
+      - run: pip install ruff mypy numpy pytest pandas-stubs
       - run: ruff check .
       - run: ruff format --check .
       - name: mypy (strict, config in python/pyproject.toml)

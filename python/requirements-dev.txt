@@ -8,4 +8,5 @@ pyarrow
 interpret-core
 ruff
 mypy
+pandas-stubs
 pip-audit
