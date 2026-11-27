@@ -50,8 +50,8 @@ jobs:
         if: matrix.test
         shell: bash
         run: |
-          pip install ebm-rs --no-index --find-links dist
-          pip install pytest pandas polars pyarrow
+          pip install numpy pytest pandas polars pyarrow
+          pip install ebm-rs --no-index --no-deps --find-links dist
           pytest python/tests
       - uses: actions/upload-artifact@v4
         with:
