@@ -9,7 +9,7 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ebm::{Ebm, Value};
+use ebm::{Column, Ebm, Value};
 use serde_json::Value as Json;
 
 const MODELS: &[&str] = &["binary", "multiclass", "breast_cancer"];
@@ -68,8 +68,16 @@ fn main() {
         });
         report(name, "single", 1, secs);
 
-        // Batch: score many rows and collect the probabilities.
         for &n in BATCH_SIZES {
+            // Batch API: one typed column per feature, like a DataFrame.
+            let owned = typed_columns(&rows, n);
+            let columns: Vec<Column> = owned.iter().map(TypedColumn::as_column).collect();
+            let secs = time_per_call(|| {
+                black_box(model.predict_proba_batch(black_box(&columns)).unwrap());
+            });
+            report(name, "batch", n, secs);
+
+            // For comparison: calling the single-row API in a loop.
             let batch: Vec<&[Value]> = (0..n).map(|i| rows[i % rows.len()].as_slice()).collect();
             let secs = time_per_call(|| {
                 let out: Vec<Vec<f64>> = batch
@@ -78,9 +86,49 @@ fn main() {
                     .collect();
                 black_box(out);
             });
-            report(name, "batch", n, secs);
+            report(name, "row_loop", n, secs);
         }
     }
+}
+
+enum TypedColumn<'a> {
+    Numbers(Vec<f64>),
+    Texts(Vec<Option<&'a str>>),
+}
+
+impl TypedColumn<'_> {
+    fn as_column(&self) -> Column<'_> {
+        match self {
+            TypedColumn::Numbers(v) => Column::Numbers(v),
+            TypedColumn::Texts(v) => Column::Texts(v),
+        }
+    }
+}
+
+/// `n` rows (cycling through `rows`) as one typed column per feature.
+fn typed_columns<'a>(rows: &[Vec<Value<'a>>], n: usize) -> Vec<TypedColumn<'a>> {
+    (0..rows[0].len())
+        .map(|c| {
+            let vals = (0..n).map(|i| rows[i % rows.len()][c]);
+            if rows.iter().any(|r| matches!(r[c], Value::Text(_))) {
+                TypedColumn::Texts(
+                    vals.map(|v| match v {
+                        Value::Text(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect(),
+                )
+            } else {
+                TypedColumn::Numbers(
+                    vals.map(|v| match v {
+                        Value::Number(x) => x,
+                        _ => f64::NAN,
+                    })
+                    .collect(),
+                )
+            }
+        })
+        .collect()
 }
 
 fn report(model: &str, mode: &str, rows: usize, secs_per_call: f64) {

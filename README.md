@@ -48,6 +48,24 @@ for (term, c) in model.term_names().zip(&why.contributions) {
 }
 ```
 
+For many rows, pass one `Column` per feature, like the columns of a DataFrame:
+
+```rust
+use ebm::Column;
+
+let age    = [42.0, f64::NAN, 37.5];            // NaN = missing
+let color  = [Some("blue"), None, Some("red")]; // None = missing
+let visits = [1.0, 3.0, 0.0];
+let columns = [Column::Numbers(&age), Column::Texts(&color), Column::Numbers(&visits)];
+
+let proba  = model.predict_proba_batch(&columns)?; // n_rows × n_classes, row-major
+let scores = model.decision_function_batch(&columns)?;
+let preds  = model.predict_batch(&columns)?;
+```
+
+`Column::Values(&[Value])` takes mixed input, and is binned exactly like a single row.
+Use `decision_function_batch_into` to write into a buffer you reuse.
+
 ## Supported
 
 | | |
@@ -71,9 +89,12 @@ model loads.
 
 ## Performance
 
-Scoring one row takes 0.2–0.8 µs, 150–400× faster than calling `interpret` for one
-row. Large batches are currently slower than `interpret`'s vectorized path. See
-[BENCHMARKS.md](BENCHMARKS.md).
+Single thread, Apple M5, compared with `interpret` 0.7.8:
+
+- **One row:** 130–300 ns, 360–870× faster.
+- **Batches:** 2.2–6.9× faster, from 1,000 to 100,000 rows.
+
+See [BENCHMARKS.md](BENCHMARKS.md) for details.
 
 ## Tests
 

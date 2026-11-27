@@ -9,35 +9,53 @@ and the same input rows.
   reports the median time per call. Rows cycle through 150 ordinary rows from the
   fixtures.
 - **Models:** `binary` and `multiclass` have 5 mixed-type features with interactions
-  (9 and 8 terms). `breast_cancer` has 30 continuous features and 40 terms.
+  (9 and 8 terms). `breast_cancer` has 30 continuous features (about 500 cuts each) and
+  40 terms.
+- **ebm-rs calls:** `predict_proba` for single rows, and `predict_proba_batch` with one
+  typed `Column` per feature for batches. The "row loop" column calls `predict_proba`
+  once per row instead, for comparison.
 
-| model | mode | rows | interpret input | interpret | ebm-rs | ebm-rs vs interpret |
-|---|---|---:|---|---:|---:|---:|
-| binary | single | 1 | DataFrame | 78.7 µs | 202 ns | **390× faster** |
-| binary | single | 1 | numpy | 53.2 µs | 202 ns | **263× faster** |
-| binary | batch | 1,000 | DataFrame | 162 µs | 183 µs | 1.1× slower |
-| binary | batch | 100,000 | DataFrame | 8.88 ms | 18.7 ms | 2.1× slower |
-| multiclass | single | 1 | DataFrame | 85.7 µs | 216 ns | **397× faster** |
-| multiclass | single | 1 | numpy | 57.6 µs | 216 ns | **267× faster** |
-| multiclass | batch | 1,000 | DataFrame | 243 µs | 198 µs | 1.2× faster |
-| multiclass | batch | 100,000 | DataFrame | 17.0 ms | 19.9 ms | 1.2× slower |
-| breast_cancer | single | 1 | DataFrame | 268 µs | 764 ns | **351× faster** |
-| breast_cancer | single | 1 | numpy | 110 µs | 764 ns | **145× faster** |
-| breast_cancer | batch | 1,000 | DataFrame | 537 µs | 752 µs | 1.4× slower |
-| breast_cancer | batch | 100,000 | DataFrame | 16.6 ms | 74.4 ms | 4.5× slower |
+| model | mode | rows | interpret input | interpret | ebm-rs | ebm-rs row loop | ebm-rs vs interpret |
+|---|---|---:|---|---:|---:|---:|---:|
+| binary | single | 1 | DataFrame | 78.6 µs | 134 ns | – | **585× faster** |
+| binary | single | 1 | numpy | 52.9 µs | 134 ns | – | **394× faster** |
+| binary | batch | 1,000 | DataFrame | 161 µs | 28.6 µs | 112 µs | **5.6× faster** |
+| binary | batch | 100,000 | DataFrame | 8.82 ms | 2.86 ms | 11.2 ms | **3.1× faster** |
+| multiclass | single | 1 | DataFrame | 81.9 µs | 135 ns | – | **609× faster** |
+| multiclass | single | 1 | numpy | 56.7 µs | 135 ns | – | **421× faster** |
+| multiclass | batch | 1,000 | DataFrame | 246 µs | 45.3 µs | 113 µs | **5.4× faster** |
+| multiclass | batch | 100,000 | DataFrame | 17.1 ms | 4.49 ms | 11.3 ms | **3.8× faster** |
+| breast_cancer | single | 1 | DataFrame | 263 µs | 302 ns | – | **870× faster** |
+| breast_cancer | single | 1 | numpy | 109 µs | 302 ns | – | **361× faster** |
+| breast_cancer | batch | 1,000 | DataFrame | 537 µs | 77.4 µs | 286 µs | **6.9× faster** |
+| breast_cancer | batch | 100,000 | DataFrame | 16.7 ms | 7.74 ms | 28.8 ms | **2.2× faster** |
 
 ## Reading the results
 
-- **One row at a time** (a request handler in production): ebm-rs is 150–400× faster.
-  Most of `interpret`'s 50–270 µs goes on fixed per-call costs: input validation,
-  pandas/numpy conversion, and calls into native code. Scoring one row is only a few
-  hundred nanoseconds of actual work.
-- **Large batches:** `interpret` is faster today. It bins each column in one vectorized
-  native call and looks scores up with numpy fancy indexing, so its per-row cost falls
-  to about 90–170 ns. The batch loop here just calls `predict_proba` once per row, and
-  each call makes one small heap allocation per feature for its bin indexes, plus one
-  for the scores and one for the output. The gap is widest on `breast_cancer`, which
-  has the most features, which fits allocation being the main cost.
+- **One row at a time** (a request handler in production): ebm-rs is 360–870× faster.
+  Most of `interpret`'s 50–260 µs goes on fixed per-call costs: input validation,
+  pandas/numpy conversion, and calls into native code. Scoring one row is 130–300 ns of
+  actual work, and it doesn't allocate except for the returned `Vec`.
+- **Batches:** ebm-rs is 2.2–6.9× faster. The gap is biggest at 1,000 rows, where
+  `interpret`'s fixed costs still matter, and smallest on wide all-continuous models,
+  where both spend most of their time finding each value's bin.
+
+## What makes the batch path fast
+
+1. **Columns in, chunks out.** Rows are processed 512 at a time. Each column is binned
+   once into a reused `u32` buffer, then each term adds its scores across the chunk,
+   with tight loops for one- and two-feature terms. Nothing is allocated per row.
+2. **Grid-indexed bin search.** Before this, about 90% of the batch time on
+   `breast_cancer` went on binary searches over ~500 cuts. Each continuous feature now
+   has a uniform grid over its cut range, with 8 buckets per cut, that jumps straight to
+   the few cuts near a value. Results are still exact: the bucket function is monotonic,
+   so only the cuts in the value's own bucket need comparing. A unit test checks this
+   against a plain binary search, including at cut points and their neighbouring floats.
+   This brought binning on `breast_cancer` from 16 ms to under 5 ms per 100k rows.
+   - A branchless binary search was also tried. It was slower than the standard
+     library's `partition_point`, so it was dropped.
+3. **Numeric categories by bits.** Numbers in a categorical column are looked up by
+   their bit pattern instead of being formatted to a string each time.
 
 ## Reproduce
 

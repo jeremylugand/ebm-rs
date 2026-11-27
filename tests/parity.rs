@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use ebm::{ClassLabel, Ebm, Prediction, Task, Value};
+use ebm::{ClassLabel, Column, Ebm, Prediction, Task, Value};
 use serde_json::Value as Json;
 
 const TOL: f64 = 1e-12;
@@ -127,6 +127,154 @@ fn check(name: &str) {
             }
         }
     }
+}
+
+/// Rows per batch: more than two 512-row chunks, so chunk edges get tested.
+const BATCH_ROWS: usize = 1100;
+
+/// The fixture's columns for `BATCH_ROWS` rows (cycling through the cases),
+/// as typed columns where possible (`typed`) or as mixed `Values`.
+enum Owned<'a> {
+    Numbers(Vec<f64>),
+    Texts(Vec<Option<&'a str>>),
+    Values(Vec<Value<'a>>),
+}
+
+fn batch_columns<'a>(cases: &'a Cases, typed: bool) -> Vec<Owned<'a>> {
+    let n_cols = cases.rows[0].len();
+    (0..n_cols)
+        .map(|c| {
+            let values: Vec<&Json> = (0..BATCH_ROWS)
+                .map(|i| &cases.rows[i % cases.rows.len()][c])
+                .collect();
+            let numeric = values
+                .iter()
+                .all(|v| v.is_null() || v.is_number() || v.is_object());
+            let textual = values.iter().all(|v| v.is_null() || v.is_string());
+            if typed && numeric {
+                let xs = values
+                    .iter()
+                    .map(|v| match to_value(v) {
+                        Value::Number(x) => x,
+                        _ => f64::NAN,
+                    })
+                    .collect();
+                Owned::Numbers(xs)
+            } else if typed && textual {
+                Owned::Texts(values.iter().map(|v| v.as_str()).collect())
+            } else {
+                Owned::Values(values.iter().map(|v| to_value(v)).collect())
+            }
+        })
+        .collect()
+}
+
+fn check_batch(name: &str, typed: bool) {
+    let (model, cases) = fixture(name);
+    let owned = batch_columns(&cases, typed);
+    let columns: Vec<Column> = owned
+        .iter()
+        .map(|c| match c {
+            Owned::Numbers(v) => Column::Numbers(v),
+            Owned::Texts(v) => Column::Texts(v),
+            Owned::Values(v) => Column::Values(v),
+        })
+        .collect();
+
+    let k = model.n_scores();
+    let scores = model.decision_function_batch(&columns).unwrap();
+    let predictions = model.predict_batch(&columns).unwrap();
+    assert_eq!(scores.len(), BATCH_ROWS * k);
+    assert_eq!(predictions.len(), BATCH_ROWS);
+    let proba = match model.task() {
+        Task::Classification { classes } => {
+            let p = model.predict_proba_batch(&columns).unwrap();
+            assert_eq!(p.len(), BATCH_ROWS * classes.len().max(2));
+            Some(p)
+        }
+        Task::Regression => None,
+    };
+
+    for i in 0..BATCH_ROWS {
+        let src = i % cases.rows.len();
+        let input = &cases.rows[src];
+        let want = floats(&cases.raw["decision_function"][src]);
+        assert_close(
+            &scores[i * k..(i + 1) * k],
+            &want,
+            "batch decision_function",
+            i,
+            input,
+        );
+        if let Some(p) = &proba {
+            let want = floats(&cases.raw["predict_proba"][src]);
+            let w = want.len();
+            assert_close(
+                &p[i * w..(i + 1) * w],
+                &want,
+                "batch predict_proba",
+                i,
+                input,
+            );
+        }
+        let row: Vec<Value> = input.iter().map(to_value).collect();
+        assert_eq!(
+            predictions[i],
+            model.predict(&row).unwrap(),
+            "batch predict, row {i}"
+        );
+    }
+}
+
+#[test]
+fn batch_matches_interpret() {
+    for name in [
+        "binary",
+        "multiclass",
+        "regression",
+        "poisson",
+        "breast_cancer",
+    ] {
+        check_batch(name, true);
+        check_batch(name, false);
+    }
+}
+
+#[test]
+fn batch_rejects_mismatched_columns() {
+    let (model, _) = fixture("binary");
+    let a = [1.0, 2.0];
+    let b = [1.0];
+    let cols = [
+        Column::Numbers(&a),
+        Column::Numbers(&b),
+        Column::Numbers(&a),
+        Column::Numbers(&a),
+        Column::Numbers(&a),
+    ];
+    assert!(matches!(
+        model.decision_function_batch(&cols),
+        Err(ebm::Error::ColumnLength {
+            column: 1,
+            expected: 2,
+            got: 1
+        })
+    ));
+    assert!(matches!(
+        model.decision_function_batch(&cols[..2]),
+        Err(ebm::Error::RowLength {
+            expected: 5,
+            got: 2
+        })
+    ));
+}
+
+#[test]
+fn batch_of_zero_rows() {
+    let (model, _) = fixture("multiclass");
+    let empty: [f64; 0] = [];
+    let cols = vec![Column::Numbers(&empty); 5];
+    assert!(model.predict_proba_batch(&cols).unwrap().is_empty());
 }
 
 #[test]

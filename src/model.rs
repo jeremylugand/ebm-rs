@@ -97,18 +97,21 @@ pub struct Explanation {
 }
 
 #[derive(Debug, Clone)]
-enum Binning {
+pub(crate) enum Binning {
     Continuous {
-        cuts: Vec<f64>,
+        cuts: Cuts,
     },
     Categorical {
         lookup: HashMap<String, usize>,
+        /// Categories that are the shortest string form of a number, keyed by
+        /// that number's bits, so numeric input needs no string formatting.
+        numeric: HashMap<u64, usize>,
         n_bins: usize,
     },
 }
 
 impl Binning {
-    fn n_bins(&self) -> usize {
+    pub(crate) fn n_bins(&self) -> usize {
         match self {
             // missing + (cuts + 1) intervals + unknown
             Binning::Continuous { cuts } => cuts.len() + 3,
@@ -116,7 +119,7 @@ impl Binning {
         }
     }
 
-    fn bin(&self, value: Value<'_>) -> usize {
+    pub(crate) fn bin(&self, value: Value<'_>) -> usize {
         match self {
             Binning::Continuous { cuts } => {
                 let x = match value {
@@ -127,26 +130,134 @@ impl Binning {
                         None => return self.n_bins() - 1,
                     },
                 };
-                if x.is_nan() {
-                    return 0;
-                }
-                // A value equal to a cut point belongs to the upper bin.
-                cuts.partition_point(|&c| c <= x) + 1
+                Self::bin_continuous(cuts, x)
             }
-            Binning::Categorical { lookup, n_bins } => {
+            Binning::Categorical {
+                lookup,
+                numeric,
+                n_bins,
+            } => {
                 let unknown = n_bins - 1;
                 match value {
                     Value::Missing => 0,
                     Value::Text(s) => lookup.get(s).copied().unwrap_or(unknown),
                     Value::Number(x) if x.is_nan() => 0,
-                    Value::Number(x) => {
-                        let x = if x == 0.0 { 0.0 } else { x }; // "-0" -> "0"
-                        lookup.get(&x.to_string()).copied().unwrap_or(unknown)
-                    }
+                    Value::Number(x) => numeric.get(&number_key(x)).copied().unwrap_or(unknown),
                 }
             }
         }
     }
+
+    /// Continuous binning of a number (NaN -> missing bin).
+    #[inline]
+    pub(crate) fn bin_continuous(cuts: &Cuts, x: f64) -> usize {
+        if x.is_nan() {
+            0
+        } else {
+            // A value equal to a cut point belongs to the upper bin.
+            cuts.count_le(x) + 1
+        }
+    }
+}
+
+/// Sorted cut points plus a uniform grid over `[first cut, last cut]` that
+/// narrows the search for a value to the few cuts in its grid bucket.
+///
+/// The search is exact, with no tolerance involved. `bucket` is monotonic
+/// in `x`, so every cut in an earlier bucket is below `x` and every cut in a
+/// later bucket is above it; only the cuts in `x`'s own bucket are compared.
+#[derive(Debug, Clone)]
+pub(crate) struct Cuts {
+    cuts: Vec<f64>,
+    lo: f64,
+    hi: f64,
+    scale: f64,
+    /// `grid[b]` = number of cuts in buckets before `b`; `len = buckets + 1`.
+    grid: Vec<u32>,
+}
+
+impl Cuts {
+    /// Buckets per cut: more means fewer cuts to scan per lookup. Cuts are
+    /// quantiles, so they bunch up where the data is dense; 8 per cut keeps
+    /// those buckets small (measured: 2 → 4 → 8 cut a 30-feature batch from
+    /// 10.7 → 8.8 → 7.7 ms).
+    const BUCKETS_PER_CUT: usize = 8;
+    /// Grid size cap (32 KB per feature) so wide models stay small.
+    const MAX_BUCKETS: usize = 8192;
+    /// Buckets holding more cuts than this are binary-searched instead.
+    const MAX_SCAN: u32 = 8;
+
+    fn new(cuts: Vec<f64>) -> Self {
+        let n = cuts.len();
+        let (lo, hi) = match (cuts.first(), cuts.last()) {
+            (Some(&lo), Some(&hi)) => (lo, hi),
+            _ => (0.0, 0.0),
+        };
+        let mut this = Cuts {
+            cuts,
+            lo,
+            hi,
+            scale: 0.0,
+            grid: Vec::new(),
+        };
+        let span = hi - lo;
+        if n >= 2 && span.is_finite() && span > 0.0 {
+            let buckets = (n * Self::BUCKETS_PER_CUT).min(Self::MAX_BUCKETS);
+            this.scale = buckets as f64 / span;
+            let mut counts = vec![0u32; buckets];
+            for &c in &this.cuts {
+                counts[this.bucket(c, buckets)] += 1;
+            }
+            this.grid.reserve(buckets + 1);
+            this.grid.push(0);
+            let mut total = 0;
+            for c in counts {
+                total += c;
+                this.grid.push(total);
+            }
+        }
+        this
+    }
+
+    /// Grid bucket for `lo <= x`, clamped to the last bucket.
+    #[inline]
+    fn bucket(&self, x: f64, buckets: usize) -> usize {
+        // `as usize` saturates, and the clamp keeps it monotonic.
+        (((x - self.lo) * self.scale) as usize).min(buckets - 1)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.cuts.len()
+    }
+
+    /// Number of cuts `<= x`, for `x` that is not NaN.
+    #[inline]
+    pub(crate) fn count_le(&self, x: f64) -> usize {
+        if self.grid.is_empty() {
+            return self.cuts.partition_point(|&c| c <= x);
+        }
+        if x < self.lo {
+            return 0;
+        }
+        if x >= self.hi {
+            return self.cuts.len();
+        }
+        let b = self.bucket(x, self.grid.len() - 1);
+        let (start, end) = (self.grid[b], self.grid[b + 1]);
+        let window = &self.cuts[start as usize..end as usize];
+        let within = if end - start <= Self::MAX_SCAN {
+            window.iter().filter(|&&c| c <= x).count()
+        } else {
+            window.partition_point(|&c| c <= x)
+        };
+        start as usize + within
+    }
+}
+
+/// Key for looking a number up among numeric categories; `-0.0` matches "0".
+#[inline]
+pub(crate) fn number_key(x: f64) -> u64 {
+    if x == 0.0 { 0 } else { x.to_bits() }
 }
 
 fn parse_float(s: &str) -> Option<f64> {
@@ -157,31 +268,39 @@ fn parse_float(s: &str) -> Option<f64> {
 }
 
 #[derive(Debug, Clone)]
-struct Feature {
-    name: String,
-    kind: FeatureKind,
+pub(crate) struct Feature {
+    pub(crate) name: String,
+    pub(crate) kind: FeatureKind,
     /// Binning levels: index 0 for single-feature terms, index 1 for pairs, ...
     /// A term with more features than levels uses the last level.
-    levels: Vec<Binning>,
+    pub(crate) levels: Vec<Binning>,
 }
 
 #[derive(Debug, Clone)]
-struct Term {
-    name: String,
-    /// `(feature index, binning level, stride into scores)` per dimension.
-    dims: Vec<(usize, usize, usize)>,
+pub(crate) struct Term {
+    pub(crate) name: String,
+    /// `(bin slot, stride into scores)` per dimension. See [`Ebm::slots`].
+    pub(crate) dims: Vec<(usize, usize)>,
     /// Flattened row-major table; the class axis (if any) is innermost.
-    scores: Vec<f64>,
+    pub(crate) scores: Vec<f64>,
 }
+
+/// Rows with at most this many bin slots are binned into a stack buffer.
+const STACK_SLOTS: usize = 256;
 
 /// An Explainable Boosting Machine loaded from `interpret`'s JSON export.
 #[derive(Debug, Clone)]
 pub struct Ebm {
-    features: Vec<Feature>,
-    terms: Vec<Term>,
-    intercept: Vec<f64>,
-    link: Link,
-    task: Task,
+    pub(crate) features: Vec<Feature>,
+    /// One slot per (feature index, binning level): the unit a row is binned
+    /// into. Slots are numbered feature by feature, level by level.
+    pub(crate) slots: Vec<(usize, usize)>,
+    /// The slots some term reads; only these need binning.
+    pub(crate) used_slots: Vec<usize>,
+    pub(crate) terms: Vec<Term>,
+    pub(crate) intercept: Vec<f64>,
+    pub(crate) link: Link,
+    pub(crate) task: Task,
 }
 
 impl Ebm {
@@ -253,14 +372,30 @@ impl Ebm {
             .enumerate()
             .map(|(i, f)| (f.name.as_str(), i))
             .collect();
+        let mut slots = Vec::new();
+        let mut first_slot = Vec::with_capacity(features.len());
+        for (fi, f) in features.iter().enumerate() {
+            first_slot.push(slots.len());
+            slots.extend((0..f.levels.len()).map(|level| (fi, level)));
+        }
         let terms = ebm
             .terms
             .into_iter()
-            .map(|t| build_term(t, &features, &by_name, n_scores))
+            .map(|t| build_term(t, &features, &first_slot, &by_name, n_scores))
             .collect::<Result<Vec<_>>>()?;
+
+        let mut used = vec![false; slots.len()];
+        for term in &terms {
+            for &(slot, _) in &term.dims {
+                used[slot] = true;
+            }
+        }
+        let used_slots = (0..slots.len()).filter(|&s| used[s]).collect();
 
         Ok(Ebm {
             features,
+            slots,
+            used_slots,
             terms,
             intercept,
             link,
@@ -316,19 +451,31 @@ impl Ebm {
         Ok(())
     }
 
-    /// Bin the row for every feature once per binning level it has.
-    fn bins(&self, row: &[Value<'_>]) -> Vec<Vec<usize>> {
-        self.features
-            .iter()
-            .zip(row)
-            .map(|(f, &v)| f.levels.iter().map(|b| b.bin(v)).collect())
-            .collect()
+    /// Bin the row into every slot and pass the bin indexes to `f`, using a
+    /// stack buffer for typical models so scoring a row doesn't allocate.
+    fn with_bins<T>(&self, row: &[Value<'_>], f: impl FnOnce(&[usize]) -> T) -> T {
+        let fill = |bins: &mut [usize]| {
+            for &slot in &self.used_slots {
+                let (fi, level) = self.slots[slot];
+                bins[slot] = self.features[fi].levels[level].bin(row[fi]);
+            }
+        };
+        let n = self.slots.len();
+        if n <= STACK_SLOTS {
+            let mut buf = [0usize; STACK_SLOTS];
+            fill(&mut buf[..n]);
+            f(&buf[..n])
+        } else {
+            let mut buf = vec![0usize; n];
+            fill(&mut buf);
+            f(&buf)
+        }
     }
 
-    fn term_offset(term: &Term, bins: &[Vec<usize>]) -> usize {
+    fn term_offset(term: &Term, bins: &[usize]) -> usize {
         term.dims
             .iter()
-            .map(|&(feature, level, stride)| bins[feature][level] * stride)
+            .map(|&(slot, stride)| bins[slot] * stride)
             .sum()
     }
 
@@ -350,30 +497,31 @@ impl Ebm {
             "output buffer has the wrong length"
         );
         out.copy_from_slice(&self.intercept);
-        let bins = self.bins(row);
         let k = self.n_scores();
-        for term in &self.terms {
-            let base = Self::term_offset(term, &bins);
-            for (o, s) in out.iter_mut().zip(&term.scores[base..base + k]) {
-                *o += s;
+        self.with_bins(row, |bins| {
+            for term in &self.terms {
+                let base = Self::term_offset(term, bins);
+                for (o, s) in out.iter_mut().zip(&term.scores[base..base + k]) {
+                    *o += s;
+                }
             }
-        }
+        });
         Ok(())
     }
 
     /// Each term's contribution to the score for this row.
     pub fn explain(&self, row: &[Value<'_>]) -> Result<Explanation> {
         self.check_row(row)?;
-        let bins = self.bins(row);
         let k = self.n_scores();
-        let contributions = self
-            .terms
-            .iter()
-            .map(|term| {
-                let base = Self::term_offset(term, &bins);
-                term.scores[base..base + k].to_vec()
-            })
-            .collect();
+        let contributions = self.with_bins(row, |bins| {
+            self.terms
+                .iter()
+                .map(|term| {
+                    let base = Self::term_offset(term, bins);
+                    term.scores[base..base + k].to_vec()
+                })
+                .collect()
+        });
         Ok(Explanation {
             intercept: self.intercept.clone(),
             contributions,
@@ -385,36 +533,40 @@ impl Ebm {
         if !matches!(self.task, Task::Classification { .. }) {
             return Err(Error::NotClassifier);
         }
-        let scores = self.decision_function(row)?;
+        let mut scores = self.decision_function(row)?;
         Ok(match self.link {
             Link::Logit => {
                 let p = sigmoid(scores[0]);
                 vec![1.0 - p, p]
             }
-            _ => softmax(&scores),
+            _ => {
+                softmax_in_place(&mut scores);
+                scores
+            }
         })
     }
 
     /// The predicted class, or the predicted value for regression (after the
     /// inverse link, e.g. `exp(score)` for a log link).
     pub fn predict(&self, row: &[Value<'_>]) -> Result<Prediction<'_>> {
+        let scores = self.decision_function(row)?;
+        Ok(self.prediction_from_scores(&scores))
+    }
+
+    pub(crate) fn prediction_from_scores(&self, scores: &[f64]) -> Prediction<'_> {
         match &self.task {
             Task::Classification { classes } => {
-                let scores = self.decision_function(row)?;
                 let best = if self.link == Link::Logit {
                     usize::from(scores[0] > 0.0)
                 } else {
-                    argmax(&scores)
+                    argmax(scores)
                 };
-                Ok(Prediction::Class(&classes[best]))
+                Prediction::Class(&classes[best])
             }
-            Task::Regression => {
-                let s = self.decision_function(row)?[0];
-                Ok(Prediction::Value(match self.link {
-                    Link::Log => s.exp(),
-                    _ => s,
-                }))
-            }
+            Task::Regression => Prediction::Value(match self.link {
+                Link::Log => scores[0].exp(),
+                _ => scores[0],
+            }),
         }
     }
 }
@@ -444,7 +596,9 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
                 {
                     return format_err(format!("feature '{}': cuts are not increasing", raw.name));
                 }
-                Ok(Binning::Continuous { cuts })
+                Ok(Binning::Continuous {
+                    cuts: Cuts::new(cuts),
+                })
             })
             .collect::<Result<_>>()?
     } else {
@@ -463,9 +617,21 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
                         lookup.insert(name.clone(), i + 1);
                     }
                 }
+                // Numbers are matched to categories by their shortest string
+                // form, the way interpret stores numeric categories.
+                let numeric = lookup
+                    .iter()
+                    .filter_map(|(name, &bin)| {
+                        let x: f64 = name.parse().ok()?;
+                        let canonical = if x == 0.0 { 0.0 } else { x };
+                        (x.is_finite() && canonical.to_string() == *name)
+                            .then(|| (number_key(x), bin))
+                    })
+                    .collect();
                 // missing + categories + unknown
                 Binning::Categorical {
                     lookup,
+                    numeric,
                     n_bins: level.len() + 2,
                 }
             })
@@ -484,6 +650,7 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
 fn build_term(
     raw: RawTerm,
     features: &[Feature],
+    first_slot: &[usize],
     by_name: &HashMap<&str, usize>,
     n_scores: usize,
 ) -> Result<Term> {
@@ -502,7 +669,7 @@ fn build_term(
         let levels = &features[fi].levels;
         let level = levels.len().min(n_dims) - 1;
         shape.push(levels[level].n_bins());
-        picked.push((fi, level));
+        picked.push(first_slot[fi] + level);
     }
     if n_scores > 1 {
         shape.push(n_scores);
@@ -514,10 +681,10 @@ fn build_term(
 
     // Row-major strides, with each step along the last feature axis moving
     // past the n_scores values of one cell.
-    let mut dims = vec![(0, 0, 0); n_dims];
+    let mut dims = vec![(0, 0); n_dims];
     let mut stride = n_scores;
     for d in (0..n_dims).rev() {
-        dims[d] = (picked[d].0, picked[d].1, stride);
+        dims[d] = (picked[d], stride);
         stride *= shape[d];
     }
     Ok(Term { name, dims, scores })
@@ -553,7 +720,7 @@ fn flatten_scores(
     }
 }
 
-fn sigmoid(x: f64) -> f64 {
+pub(crate) fn sigmoid(x: f64) -> f64 {
     if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())
     } else {
@@ -562,11 +729,16 @@ fn sigmoid(x: f64) -> f64 {
     }
 }
 
-fn softmax(xs: &[f64]) -> Vec<f64> {
+pub(crate) fn softmax_in_place(xs: &mut [f64]) {
     let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let exps: Vec<f64> = xs.iter().map(|x| (x - max).exp()).collect();
-    let sum: f64 = exps.iter().sum();
-    exps.into_iter().map(|e| e / sum).collect()
+    let mut sum = 0.0;
+    for x in xs.iter_mut() {
+        *x = (*x - max).exp();
+        sum += *x;
+    }
+    for x in xs.iter_mut() {
+        *x /= sum;
+    }
 }
 
 fn argmax(xs: &[f64]) -> usize {
@@ -577,4 +749,80 @@ fn argmax(xs: &[f64]) -> usize {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cuts;
+
+    /// Small deterministic generator, so the test needs no dependencies.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn check(cuts: Vec<f64>, probes: &[f64]) {
+        let index = Cuts::new(cuts.clone());
+        for &x in probes {
+            let want = cuts.partition_point(|&c| c <= x);
+            assert_eq!(index.count_le(x), want, "x = {x:e}, cuts = {cuts:?}");
+        }
+    }
+
+    /// Every cut, its neighbouring floats, and random values in and around the range.
+    fn probes(cuts: &[f64], rng: &mut Lcg) -> Vec<f64> {
+        let mut p = vec![
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            f64::MIN,
+            0.0,
+            -0.0,
+        ];
+        for &c in cuts {
+            p.extend([c, c.next_down(), c.next_up()]);
+        }
+        if let (Some(&lo), Some(&hi)) = (cuts.first(), cuts.last()) {
+            let span = (hi - lo).max(1.0);
+            p.extend((0..2000).map(|_| lo - span + 3.0 * span * rng.next()));
+        }
+        p
+    }
+
+    #[test]
+    fn grid_lookup_matches_binary_search() {
+        let mut rng = Lcg(42);
+        let mut cases: Vec<Vec<f64>> = vec![
+            vec![],
+            vec![1.5],
+            vec![0.5, 1.5, 2.5, 3.5],
+            // Clustered cuts: many land in one bucket (binary-search path).
+            (0..200)
+                .map(|i| 1.0 + i as f64 * 1e-12)
+                .chain([5.0, 1e6])
+                .collect(),
+            // Huge and tiny magnitudes.
+            vec![-1e300, -1.0, 1e-300, 1.0, 1e300],
+            // Spans that overflow to infinity fall back to a plain search.
+            vec![-f64::MAX, 0.0, f64::MAX],
+        ];
+        for _ in 0..50 {
+            let n = 1 + (rng.next() * 600.0) as usize;
+            let scale = 10f64.powf(rng.next() * 8.0 - 4.0);
+            let mut c: Vec<f64> = (0..n).map(|_| (rng.next() - 0.3) * scale).collect();
+            c.sort_by(f64::total_cmp);
+            c.dedup();
+            cases.push(c);
+        }
+        for cuts in cases {
+            let p = probes(&cuts, &mut rng);
+            check(cuts, &p);
+        }
+    }
 }

@@ -16,8 +16,15 @@ pub enum Error {
     #[error("unsupported link function '{0}'")]
     UnsupportedLink(String),
 
-    #[error("row has {got} values but the model expects {expected} features")]
+    #[error("got {got} values (or columns) but the model expects {expected} features")]
     RowLength { expected: usize, got: usize },
+
+    #[error("column {column} has {got} rows but column 0 has {expected}")]
+    ColumnLength {
+        column: usize,
+        expected: usize,
+        got: usize,
+    },
 
     #[error("this operation needs a classification model")]
     NotClassifier,
