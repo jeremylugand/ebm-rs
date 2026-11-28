@@ -94,7 +94,7 @@ maturin develop --release -m python/Cargo.toml
 ```
 
 ```bash
-pytest python/tests
+pip install --group python/pyproject.toml:test && pytest python/tests
 ```
 
 ## Code quality and security checks
@@ -102,7 +102,7 @@ pytest python/tests
 CI runs these on every push. Run them from the repository root:
 
 ```bash
-pip install -r python/requirements-dev.txt
+pip install --group python/pyproject.toml:dev  # needs pip 25.1+
 ```
 
 ```bash
@@ -118,9 +118,11 @@ cargo audit
 ```
 
 ```bash
-pip-audit ./python && pip-audit -r python/requirements-dev.txt
+pip-audit ./python && pip-audit
 ```
 
+- **pip-audit** checks the package's runtime dependencies (`./python`), then everything
+  installed in your environment, including the `dev` group.
 - **mypy** runs in strict mode on the package, with relaxed settings for the tests.
 - **cargo audit** fails on any known vulnerability in a Rust dependency. "Unmaintained"
   notices are only reported: `chrono` and `chrono-tz`, which arrive through Arrow, are

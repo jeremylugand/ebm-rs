@@ -50,7 +50,8 @@ jobs:
         if: matrix.test
         shell: bash
         run: |
-          pip install numpy pytest pandas polars pyarrow
+          pip install -U pip
+          pip install numpy --group python/pyproject.toml:test
           pip install ebm-rs --no-index --no-deps --find-links dist
           pytest python/tests
       - uses: actions/upload-artifact@v7
@@ -72,7 +73,8 @@ jobs:
           python-version: "3.12"
       - name: Build and test from the sdist
         run: |
-          pip install dist/*.tar.gz pytest pandas
+          pip install -U pip
+          pip install dist/*.tar.gz --group python/pyproject.toml:test
           pytest python/tests
       - uses: actions/upload-artifact@v7
         with:

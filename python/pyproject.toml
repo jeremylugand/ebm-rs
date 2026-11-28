@@ -30,8 +30,20 @@ Repository = "https://github.com/jeremylugand/ebm-rs"
 Issues = "https://github.com/jeremylugand/ebm-rs/issues"
 Changelog = "https://github.com/jeremylugand/ebm-rs/blob/main/CHANGELOG.md"
 
-[project.optional-dependencies]
+[dependency-groups]
+# For working on ebm-rs only; not published with the package.
+# Install with `pip install --group python/pyproject.toml:dev` (pip 25.1+)
+# or `uv pip install --group python/pyproject.toml:dev`.
 test = ["pytest", "pandas", "polars", "pyarrow"]
+interpret = ["interpret-core"] # for the from_interpret test; skipped without it
+lint = ["ruff", "mypy", "pandas-stubs", "numpy", "pytest"]
+dev = [
+    "maturin",
+    "pip-audit",
+    { include-group = "test" },
+    { include-group = "interpret" },
+    { include-group = "lint" },
+]
 
 [tool.maturin]
 module-name = "ebm_rs._ebm_rs"

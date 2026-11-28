@@ -20,7 +20,7 @@ git clone https://github.com/jeremylugand/ebm-rs && cd ebm-rs
 ```
 
 ```bash
-uv venv && uv pip install -r python/requirements-dev.txt
+uv venv && uv pip install --group python/pyproject.toml:dev
 ```
 
 ```bash

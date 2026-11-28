@@ -50,7 +50,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: cargo clippy -p ebm-rs-python -- -D warnings
-      - run: pip install ./python -r python/requirements-dev.txt
+      - run: pip install -U pip # dependency groups need pip 25.1+
+      - run: pip install ./python --group python/pyproject.toml:test --group python/pyproject.toml:interpret
       - run: pytest python/tests
 
   python-lint:
@@ -60,7 +61,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install ruff mypy numpy pytest pandas-stubs
+      - run: pip install -U pip # dependency groups need pip 25.1+
+      - run: pip install --group python/pyproject.toml:lint
       - run: ruff check .
       - run: ruff format --check .
       - name: mypy (strict, config in python/pyproject.toml)
