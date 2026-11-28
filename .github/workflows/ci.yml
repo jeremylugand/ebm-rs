@@ -46,23 +46,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: "3.12"
+          activate-environment: true
+          cache-dependency-glob: python/pyproject.toml
       - run: cargo clippy -p ebm-rs-python -- -D warnings
-      - run: pip install -U pip # dependency groups need pip 25.1+
-      - run: pip install ./python --group python/pyproject.toml:test --group python/pyproject.toml:interpret
+      - run: uv pip install ./python --group python/pyproject.toml:test --group python/pyproject.toml:interpret
       - run: pytest python/tests
 
   python-lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: "3.12"
-      - run: pip install -U pip # dependency groups need pip 25.1+
-      - run: pip install --group python/pyproject.toml:lint
+          activate-environment: true
+          cache-dependency-glob: python/pyproject.toml
+      - run: uv pip install --group python/pyproject.toml:lint
       - run: ruff check .
       - run: ruff format --check .
       - name: mypy (strict, config in python/pyproject.toml)

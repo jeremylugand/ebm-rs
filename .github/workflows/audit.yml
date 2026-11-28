@@ -27,17 +27,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: "3.12"
-      - run: pip install -U pip pip-audit # dependency groups need pip 25.1+
-      - name: Runtime dependencies of the ebm-rs package
-        run: pip-audit ./python
-      - name: Fixture and benchmark tools
-        run: pip-audit -r scripts/requirements.txt
-      - name: Development and test tools (the "dev" dependency group)
+          activate-environment: true
+          cache-dependency-glob: python/pyproject.toml
+      # uv resolves each set of dependencies to exact versions; pip-audit then
+      # checks those pinned lists without installing anything.
+      - name: Resolve dependencies
         run: |
-          python -m venv /tmp/dev
-          /tmp/dev/bin/pip install -q -U pip
-          /tmp/dev/bin/pip install -q --group python/pyproject.toml:dev
-          pip-audit --path "$(/tmp/dev/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          uv pip compile -q python/pyproject.toml -o runtime.txt
+          uv pip compile -q --group python/pyproject.toml:dev -o dev.txt
+          uv pip compile -q scripts/requirements.txt -o scripts.txt
+      - name: Runtime dependencies of the ebm-rs package
+        run: uvx pip-audit --disable-pip --no-deps -r runtime.txt
+      - name: Development and test tools (the "dev" dependency group)
+        run: uvx pip-audit --disable-pip --no-deps -r dev.txt
+      - name: Fixture and benchmark tools
+        run: uvx pip-audit --disable-pip --no-deps -r scripts.txt
