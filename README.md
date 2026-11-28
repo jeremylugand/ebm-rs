@@ -45,7 +45,7 @@ from ebm_rs import Ebm
 model = Ebm.load("model.json")
 model.predict_proba(df)  # pandas / polars / pyarrow / numpy
 model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
-model.explain(df)        # per-term contributions, like interpret's eval_terms
+model.explain(df)  # per-term contributions, like interpret's eval_terms
 ```
 
 **From a fitted `interpret` model, in memory.** No file, when both run in the same
