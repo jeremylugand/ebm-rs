@@ -6,7 +6,7 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.1.0]
+## [0.1.0] - 2026-11-28
 
 First release.
 
@@ -20,3 +20,6 @@ First release.
 - Python bindings taking numpy, pandas, polars, pyarrow and any Arrow
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
+
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/jeremylugand/ebm-rs/releases/tag/v0.1.0
