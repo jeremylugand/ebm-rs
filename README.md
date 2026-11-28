@@ -6,46 +6,69 @@
 [![PyPI](https://img.shields.io/pypi/v/ebm-rs.svg)](https://pypi.org/project/ebm-rs/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A Rust inference engine for **Explainable Boosting Machines** (EBMs) trained with
-Microsoft's [InterpretML](https://github.com/interpretml/interpret).
+Fast, multi-core inference for **Explainable Boosting Machines** (EBMs) trained with
+Microsoft's [InterpretML](https://github.com/interpretml/interpret), **for Python**.
 
-You train in Python, export with `interpret`'s own `to_json()`, and load and score in
-Rust. The outputs match `interpret`'s to floating-point rounding; the tests check this
-on several reference models.
+Keep training with `interpret` as you do today, then predict with `ebm_rs`: same
+results to floating-point rounding, with a Rust core and Python bindings.
 
-## How it works
+- **Faster:** one row in 0.5–1.5 µs from Python, 195–290× faster than `interpret`;
+  100,000-row batches 2.7–10.5× faster, using every core.
+- **Same answers:** scores, probabilities, predictions and per-term explanations match
+  `interpret`, checked to 1e-12 on reference models and edge cases.
+- **Your data as is:** pandas, polars, pyarrow, numpy, dicts or single rows.
+- **Light to deploy:** loads `interpret`'s own JSON export; needs only numpy at
+  prediction time, not `interpret` or scikit-learn.
 
-A trained EBM is a set of lookup tables:
+It's also a Rust crate, [`ebm`](#from-rust), for scoring EBMs in Rust services.
 
-```
-score(x)   = intercept + Σ_terms table_t[bin(x_f1), bin(x_f2), …]
-prediction = inverse_link(score)
-```
-
-There are no trees to walk. Each feature is binned, the score for each term is looked
-up, and the scores are summed. Because every term adds its own score, each prediction
-comes with an exact explanation.
-
-## Install
-
-```bash
-cargo add ebm
-```
+## Quick start (Python)
 
 ```bash
 pip install ebm-rs
 ```
 
-## Usage
+There are two ways to get a model.
 
-Export from Python (interpret ≥ 0.7):
+**From a JSON file.** Save the model where you train, load it where you predict.
+`interpret` doesn't need to be installed where you predict.
 
 ```python
-ebm = ExplainableBoostingClassifier().fit(X, y)
-ebm.to_json("model.json")  # detail="minimal" gives a smaller file
+# Where you train
+fitted_ebm.to_json("model.json", detail="minimal")
 ```
 
-Load and score in Rust:
+```python
+# Where you predict
+from ebm_rs import Ebm
+
+model = Ebm.load("model.json")
+model.predict_proba(df)  # pandas / polars / pyarrow / numpy
+model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
+model.explain(df)        # per-term contributions, like interpret's eval_terms
+```
+
+**From a fitted `interpret` model, in memory.** No file, when both run in the same
+process:
+
+```python
+from ebm_rs import Ebm
+
+model = Ebm.from_interpret(fitted_ebm)
+model.predict_proba(df)
+```
+
+See the [Python guide](python/README.md) for every method, the supported input types
+and building from source.
+
+## From Rust
+
+```bash
+cargo add ebm
+```
+
+Export the model from Python (interpret ≥ 0.7) with `ebm.to_json("model.json")`, then
+load and score it in Rust:
 
 ```rust
 use ebm::{Ebm, Prediction, Value};
@@ -97,6 +120,19 @@ Use `decision_function_batch_into` to write into a buffer you reuse.
 The `parallel` feature, on by default, provides the `_par` methods. Turn it off with
 `default-features = false` to drop the rayon dependency.
 
+## How it works
+
+A trained EBM is a set of lookup tables:
+
+```
+score(x)   = intercept + Σ_terms table_t[bin(x_f1), bin(x_f2), …]
+prediction = inverse_link(score)
+```
+
+There are no trees to walk. Each feature is binned, the score for each term is looked
+up, and the scores are summed. Because every term adds its own score, each prediction
+comes with an exact explanation.
+
 ## Supported
 
 | | |
@@ -118,44 +154,18 @@ Binning follows `interpret` exactly:
 Other links (`probit`, `cloglog`, …) are rejected with `Error::UnsupportedLink` when the
 model loads.
 
-## Python
-
-Python bindings live in [`python/`](python/README.md). They take numpy, pandas,
-polars and pyarrow inputs. There are two ways to get a model.
-
-**From a JSON file.** Save the model where you train, load it where you predict.
-`interpret` doesn't need to be installed where you predict.
-
-```python
-# Where you train
-fitted_ebm.to_json("model.json", detail="minimal")
-```
-
-```python
-# Where you predict
-from ebm_rs import Ebm
-
-model = Ebm.load("model.json")
-model.predict_proba(df)  # pandas / polars / pyarrow / numpy
-model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
-```
-
-**From a fitted `interpret` model, in memory.** No file, when both run in the same
-process:
-
-```python
-from ebm_rs import Ebm
-
-model = Ebm.from_interpret(fitted_ebm)
-model.predict_proba(df)
-```
-
-From Python, one row takes 0.5–1.5 µs (195–290× faster than `interpret`), and
-100,000-row batches are 2.7–10.5× faster on all cores.
-
 ## Performance
 
-Compared with `interpret` 0.7.8 on an Apple M5:
+Compared with `interpret` 0.7.8 on an Apple M5.
+
+**From Python:**
+
+- **One row:** `predict_proba_one` takes 0.5–1.5 µs, **195–290× faster** than
+  `interpret`'s `predict_proba` on a 1-row DataFrame.
+- **100,000 rows on all cores:** **2.7–10.5× faster**, depending on the model and the
+  input type (pandas, polars or numpy).
+
+**From Rust:**
 
 | | one core | all 10 cores |
 |---|---|---|
@@ -170,8 +180,9 @@ See [BENCHMARKS.md](BENCHMARKS.md) for the method and scaling charts.
 `tests/fixtures/` holds models trained with `interpret` 0.7.8, together with
 `interpret`'s outputs on sample rows and on edge-case rows: values exactly on cut points
 and one ULP either side, ±inf, NaN, strings that aren't numbers, and unseen categories.
-`cargo test` checks the raw scores, per-term contributions, probabilities and
-predictions against them, to a tolerance of 1e-12.
+`cargo test` and `pytest python/tests` check the raw scores, per-term contributions,
+probabilities and predictions against them, to a tolerance of 1e-12. The Python tests
+feed the same rows through every supported input type.
 
 To regenerate the fixtures, for example after upgrading `interpret`:
 
