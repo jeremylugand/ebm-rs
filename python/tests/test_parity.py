@@ -213,6 +213,91 @@ def test_polars_many_chunks(case):
     case.check(df, slice(0, N_SAMPLE))
 
 
+def typed_rows(case):
+    """Indices of every row (edge cases included) whose values fit typed columns.
+
+    Each column gets the type its ordinary rows have (number or text), and a row is
+    kept only if all its values are of that type or missing. This keeps cut points
+    and the values one ULP either side, +-inf, nulls and unseen categories, and drops
+    rows with text in a numeric column, which a typed DataFrame can't hold.
+    """
+    kinds = case.numeric_or_text(case.rows[:N_SAMPLE])
+    want = {"number": (int, float), "text": (str,)}
+    return [
+        i
+        for i, row in enumerate(case.rows)
+        if all(v is None or isinstance(v, want[k]) for v, k in zip(row, kinds, strict=True))
+    ]
+
+
+def test_polars_edge_rows(case):
+    keep = typed_rows(case)
+    assert len(keep) > N_SAMPLE  # some edge rows are included
+    rows = [case.rows[i] for i in keep]
+    kinds = case.numeric_or_text(case.rows[:N_SAMPLE])
+    df = polars_frame(case, rows)
+    assert any(v in (math.inf, -math.inf) for r in rows for v in r)
+    case.check(df, keep)
+    case.check(polars_frame(case, rows, "categorical"), keep)
+    if "text" in kinds:
+        assert any(r[kinds.index("text")] == "__never_seen__" for r in rows)
+
+
+def test_polars_nan_ints_and_bools(case):
+    pl = pytest.importorskip("polars")
+    keep = typed_rows(case)  # includes rows with missing values in every model
+    rows = [case.rows[i] for i in keep]
+    df = polars_frame(case, rows)
+    floats = [n for n, dt in df.schema.items() if dt == pl.Float64]
+
+    # NaN and null in a float column are both missing.
+    as_nan = df.with_columns(pl.col(floats).fill_null(math.nan))
+    assert as_nan.select(pl.sum_horizontal(pl.col(floats).is_nan().sum())).item() > 0
+    case.check(as_nan, keep)
+
+    # Whole-number columns as integers of several widths, including a nominal
+    # feature whose categories are numbers ("10" matches 10).
+    def is_whole(name):
+        vals = df[name].drop_nulls().to_list()
+        return all(math.isfinite(v) and v == int(v) for v in vals)
+
+    whole = [n for n in floats if is_whole(n)]
+    if "code" in df.columns:  # the synthetic models' numeric nominal feature
+        assert "code" in whole
+    for dtype in [pl.Int64, pl.Int32, pl.UInt16]:
+        case.check(df.with_columns(pl.col(whole).cast(dtype)), keep)
+
+    # A Boolean column scores like the same values as 0.0 / 1.0.
+    m = case.model
+    name = floats[0]
+    flags = pl.Series(name, [i % 3 == 0 if i % 7 else None for i in range(len(rows))])
+    as_bool = df.with_columns(flags)
+    as_float = df.with_columns(flags.cast(pl.Float64))
+    np.testing.assert_array_equal(m.decision_function(as_bool), m.decision_function(as_float))
+
+
+def test_polars_large_batch_multi_threaded(case):
+    """Big enough that parallel=True really spreads over threads (the cut-off is
+    50,000 units of rows x (features + terms))."""
+    pl = pytest.importorskip("polars")
+    rows = case.rows[:N_SAMPLE]
+    repeats = 400  # 60,000 rows
+    part = polars_frame(case, rows)
+    df = pl.concat([part] * repeats, rechunk=False)  # also many Arrow chunks
+    m = case.model
+    tiled = np.tile(np.arange(N_SAMPLE), repeats)
+    serial = m.decision_function(df, parallel=False)
+    parallel = m.decision_function(df, parallel=True)
+    np.testing.assert_array_equal(parallel, serial)  # bit-identical
+    close(parallel, case.scores[tiled])
+    np.testing.assert_array_equal(m.explain(df), m.explain(df, parallel=False))
+    if m.task == "classification":
+        close(m.predict_proba(df), case.proba[tiled])
+        assert (m.predict(df) == case.predict[tiled]).all()
+    else:
+        close(m.predict(df), case.predict[tiled])
+
+
 def test_pyarrow_table_and_batch(case):
     pa = pytest.importorskip("pyarrow")
     rows = case.rows[:N_SAMPLE]
