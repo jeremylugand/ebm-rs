@@ -32,16 +32,16 @@ jobs:
           python-version: "3.12"
           activate-environment: true
           cache-dependency-glob: python/pyproject.toml
-      # uv resolves each set of dependencies to exact versions; pip-audit then
-      # checks those pinned lists without installing anything.
+      # uv resolves each set of dependencies to exact, hashed versions; pip-audit
+      # then checks those pinned lists without installing anything.
       - name: Resolve dependencies
         run: |
-          uv pip compile -q python/pyproject.toml -o runtime.txt
-          uv pip compile -q --group python/pyproject.toml:dev -o dev.txt
-          uv pip compile -q scripts/requirements.txt -o scripts.txt
+          uv pip compile -q --generate-hashes python/pyproject.toml -o runtime.txt
+          uv pip compile -q --generate-hashes --group python/pyproject.toml:dev -o dev.txt
+          uv pip compile -q --generate-hashes scripts/requirements.txt -o scripts.txt
       - name: Runtime dependencies of the ebm-rs package
-        run: uvx pip-audit --disable-pip --no-deps -r runtime.txt
+        run: uvx pip-audit --disable-pip -r runtime.txt
       - name: Development and test tools (the "dev" dependency group)
-        run: uvx pip-audit --disable-pip --no-deps -r dev.txt
+        run: uvx pip-audit --disable-pip -r dev.txt
       - name: Fixture and benchmark tools
-        run: uvx pip-audit --disable-pip --no-deps -r scripts.txt
+        run: uvx pip-audit --disable-pip -r scripts.txt
