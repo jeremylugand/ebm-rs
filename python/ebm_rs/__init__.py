@@ -169,7 +169,7 @@ class Ebm:
             # Value by value, as single rows: numpy would infer one type for all.
             return self._model.score_rows(op, X, parallel)
         if hasattr(X, "__arrow_c_stream__"):
-            return self._model.score_arrow(op, X, parallel)
+            return self._model.score_arrow(op, _without_polars_nulls(X), parallel)
         if hasattr(X, "__arrow_c_array__"):  # a single record batch, from any Arrow library
             import pyarrow as pa
 
@@ -273,6 +273,19 @@ def _array_spec(values: Any) -> _Spec:
     if arr.dtype.kind in "bf":
         return ("numbers", np.ascontiguousarray(arr, dtype=np.float64))
     return ("values", arr.tolist())
+
+
+def _without_polars_nulls(X: Any) -> Any:
+    """A polars frame with its all-null (``Null``-typed) columns cast to Float64.
+
+    polars exports Null columns with a buffer that the Arrow C interface reader
+    rejects; as floats they are all NaN, which is missing, like the nulls."""
+    if not type(X).__module__.startswith("polars") or not hasattr(X, "schema"):
+        return X
+    import polars as pl
+
+    nulls = [name for name, dtype in X.schema.items() if dtype == pl.Null]
+    return X.with_columns(pl.col(nulls).cast(pl.Float64)) if nulls else X
 
 
 def _is_pandas_frame(X: Any) -> bool:

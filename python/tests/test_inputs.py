@@ -150,6 +150,15 @@ def test_arrow_unsupported_types(m: ebm_rs.Ebm) -> None:
         m.decision_function(pa.table({"x": [1.0, 2.0], "c": dates.dictionary_encode()}))
 
 
+def test_polars_all_null_column(m: ebm_rs.Ebm) -> None:
+    """An all-None polars column has dtype Null; it scores as missing."""
+    pl = pytest.importorskip("polars")
+    frame = pl.DataFrame({"x": [None, None], "c": ["a", "b"]})
+    assert frame.schema["x"] == pl.Null
+    np.testing.assert_array_equal(m.decision_function(frame), [10.0, 20.0])
+    np.testing.assert_array_equal(m.decision_function(frame.lazy().collect()), [10.0, 20.0])
+
+
 def test_record_batch_from_any_arrow_library(m: ebm_rs.Ebm) -> None:
     """Objects with only ``__arrow_c_array__`` (no stream), as some libraries give."""
     pa = pytest.importorskip("pyarrow")

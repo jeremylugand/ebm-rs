@@ -18,6 +18,12 @@ All notable changes to this project are listed here. The format follows
 - Python: a nested list inside a list or dict column raises `TypeError` (was
   `ValueError`), still saying each column must be 1-D.
 
+### Fixed
+
+- Python: a polars DataFrame with an all-null column (polars dtype `Null`, such as
+  a one-row request with a missing feature) raised `TypeError` from the Arrow C
+  interface. Such columns now score as missing.
+
 ## [0.2.2] - 2026-11-29
 
 ### Fixed
