@@ -1,0 +1,179 @@
+"""Input conversions and errors of the Python bindings, on a small hand-written model.
+
+The model mirrors the one in tests/models.rs. A row's score is
+``bin(x) + 10 * bin(c)``, where:
+
+- ``x`` is continuous with cuts 1 and 2: bins missing, (<1), [1, 2), (>=2), unknown;
+- ``c`` is nominal with categories ``a``, ``b``/``c`` (one shared bin) and ``10``:
+  bins missing, a, b|c, 10, unknown.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from typing import Any
+
+import numpy as np
+import pytest
+
+import ebm_rs
+
+BASE: dict[str, Any] = {
+    "version": "1.0",
+    "ebm": {
+        "outputs": [{"task": "regression", "link": "identity", "link_param": "nan"}],
+        "intercept": [0.0],
+        "features": [
+            {"name": "x", "type": "continuous", "cuts": [[1.0, 2.0]]},
+            {"name": "c", "type": "nominal", "categories": [["a", ["b", "c"], "10"]]},
+        ],
+        "terms": [
+            {"term_features": ["x"], "scores": [0.0, 1.0, 2.0, 3.0, 4.0]},
+            {"term_features": ["c"], "scores": [0.0, 10.0, 20.0, 30.0, 40.0]},
+        ],
+    },
+}
+
+
+def model(**outputs: Any) -> ebm_rs.Ebm:
+    """The base model; with `outputs`, a classifier with no terms."""
+    j = copy.deepcopy(BASE)
+    if outputs:
+        j["ebm"]["outputs"] = [{"task": "classification", "link": "logit", **outputs}]
+        j["ebm"]["intercept"] = [outputs.pop("intercept", 0.0)]
+        j["ebm"]["outputs"][0].pop("intercept", None)
+        j["ebm"]["terms"] = []
+    return ebm_rs.Ebm.from_json(json.dumps(j))
+
+
+@pytest.fixture
+def m() -> ebm_rs.Ebm:
+    return model()
+
+
+# ---- single-row values ------------------------------------------------------
+
+
+def test_row_value_types(m: ebm_rs.Ebm) -> None:
+    pd = pytest.importorskip("pandas")
+    assert m.decision_function_one([1, "a"]) == 12.0  # Python int
+    assert m.decision_function_one([True, None]) == 2.0  # bool counts as 1
+    assert m.decision_function_one([np.float32(0.5), "b"]) == 21.0  # numpy scalars
+    assert m.decision_function_one([np.int64(5), np.str_("c")]) == 23.0
+    assert m.decision_function_one([np.nan, 10]) == 30.0  # number matched to "10"
+    assert m.decision_function_one([pd.NA, pd.NA]) == 0.0  # pandas missing values
+    assert m.decision_function_one([pd.NaT, "zzz"]) == 40.0
+    assert m.decision_function_one({"x": "1.5", "c": None}) == 2.0
+
+
+def test_object_array_with_pandas_missing(m: ebm_rs.Ebm) -> None:
+    pd = pytest.importorskip("pandas")
+    X = np.array([[pd.NA, "a"], [np.int64(3), pd.NaT], [1.5, 10]], dtype=object)
+    np.testing.assert_array_equal(m.decision_function(X), [10.0, 3.0, 32.0])
+
+
+# ---- class labels -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("classes", "intercept", "want"),
+    [([False, True], 5.0, True), ([0.5, 2.5], -5.0, 0.5), ([3, 7], 5.0, 7)],
+)
+def test_class_label_types(classes: list[Any], intercept: float, want: Any) -> None:
+    m = model(classes=classes, intercept=intercept)
+    got = m.predict_one([None, None])
+    assert got == want
+    assert type(got) is type(want)
+    assert m.classes is not None
+    assert m.classes.tolist() == classes
+    assert m.predict([[None, None]]).tolist() == [want]
+    assert m.link == "logit"
+
+
+def test_link_names() -> None:
+    assert model().link == "identity"
+    j = copy.deepcopy(BASE)
+    j["ebm"]["outputs"][0]["link"] = "log"
+    assert ebm_rs.Ebm.from_json(json.dumps(j)).link == "log"
+    j["ebm"]["outputs"] = [{"task": "classification", "classes": [0, 1, 2], "link": "mlogit"}]
+    j["ebm"]["intercept"] = [0.0, 0.0, 0.0]
+    j["ebm"]["terms"] = []
+    assert ebm_rs.Ebm.from_json(json.dumps(j)).link == "mlogit"
+
+
+# ---- Arrow ----------------------------------------------------------------
+
+
+def test_arrow_numeric_dictionary_and_null_columns(m: ebm_rs.Ebm) -> None:
+    pa = pytest.importorskip("pyarrow")
+    table = pa.table(
+        {
+            "x": pa.nulls(3),
+            "c": pa.array([10, None, 99], pa.int64()).dictionary_encode(),
+        }
+    )
+    np.testing.assert_array_equal(m.decision_function(table), [30.0, 0.0, 40.0])
+
+
+def test_arrow_unsupported_types(m: ebm_rs.Ebm) -> None:
+    pa = pytest.importorskip("pyarrow")
+    dates = pa.array([0, 1], pa.date32())
+    with pytest.raises(ValueError, match="column 'x': unsupported type Date32"):
+        m.decision_function(pa.table({"x": dates, "c": ["a", "b"]}))
+    with pytest.raises(ValueError, match="unsupported dictionary values of type Date32"):
+        m.decision_function(pa.table({"x": [1.0, 2.0], "c": dates.dictionary_encode()}))
+
+
+def test_record_batch_from_any_arrow_library(m: ebm_rs.Ebm) -> None:
+    """Objects with only ``__arrow_c_array__`` (no stream), as some libraries give."""
+    pa = pytest.importorskip("pyarrow")
+    batch = pa.record_batch({"x": [0.5, 2.5], "c": ["a", None]})
+
+    class OnlyArray:
+        def __arrow_c_array__(self, requested_schema: Any = None) -> Any:
+            return batch.__arrow_c_array__(requested_schema)
+
+    np.testing.assert_array_equal(m.decision_function(OnlyArray()), [11.0, 3.0])
+
+
+# ---- errors -------------------------------------------------------------------
+
+
+def test_input_shape_errors(m: ebm_rs.Ebm) -> None:
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame([[1.0, "a", 2.0]], columns=["x", "c", "x"])
+    with pytest.raises(ValueError, match="more than one column named 'x'"):
+        m.decision_function(df)
+    with pytest.raises(ValueError, match="each column must be 1-D"):
+        m.decision_function({"x": [[1.0]], "c": ["a"]})
+    with pytest.raises(KeyError, match="no column named 'c'"):
+        m.decision_function({"x": [1.0]})
+
+
+def test_low_level_errors(m: ebm_rs.Ebm) -> None:
+    """Checks in the compiled module that the Python wrapper normally guards."""
+    raw: Any = m._model  # deliberately bypasses the typed wrapper
+    x = ("numbers", np.array([1.0]))
+    c = ("values", ["a"])
+    assert raw.n_scores == 1
+    assert "regression" in repr(raw)
+    with pytest.raises(ValueError, match="unknown operation 'bogus'"):
+        raw.score_columns("bogus", [x, c])
+    with pytest.raises(ValueError, match="got 1 columns but the model has 2 features"):
+        raw.score_columns("decision_function", [x])
+    with pytest.raises(ValueError, match="unknown column kind 'weird'"):
+        raw.score_columns("decision_function", [x, ("weird", [])])
+    with pytest.raises(TypeError, match="column spec must be a tuple"):
+        raw.score_columns("decision_function", [x, ["values", ["a"]]])
+
+
+def test_nan_and_inf_scores_survive_the_round_trip() -> None:
+    j = copy.deepcopy(BASE)
+    j["ebm"]["terms"][0]["scores"] = ["nan", "+inf", "-inf", 3, 4]
+    m = ebm_rs.Ebm.from_json(json.dumps(j))
+    out = m.decision_function([[0.5, None], [1.5, None], [None, None]])
+    assert out[0] == math.inf
+    assert out[1] == -math.inf
+    assert math.isnan(out[2])

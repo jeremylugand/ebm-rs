@@ -59,8 +59,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Fail below these line-coverage floors. Raise them as tests are added.
-      RUST_MIN_LINES: 85 # Rust core + Python bindings, from cargo and pytest runs
-      PYTHON_MIN_LINES: 93 # the pure-Python wrapper in python/ebm_rs
+      RUST_MIN_LINES: 98 # Rust core + Python bindings, from cargo and pytest runs
+      PYTHON_MIN_LINES: 99 # the pure-Python wrapper in python/ebm_rs
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

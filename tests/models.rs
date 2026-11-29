@@ -1,0 +1,316 @@
+//! Behaviour on small hand-written models: binning paths, special floats,
+//! class label types, metadata and the errors raised for malformed JSON.
+//!
+//! Scores are chosen so that a row's score spells out which bins it fell in.
+
+use ebm::{ClassLabel, Column, Ebm, Error, FeatureKind, Link, Prediction, Value};
+use serde_json::{Value as Json, json};
+
+/// A regression model with two features and one term each:
+/// - `x`, continuous, cuts 1 and 2: bins missing, (<1), [1, 2), (>=2), unknown;
+///   the term scores bin `i` as `i`.
+/// - `c`, nominal, categories `a`, `b`/`c` (one shared bin) and `10`: bins
+///   missing, a, b|c, 10, unknown; the term scores bin `i` as `10 * i`.
+///
+/// So a row's score is `bin(x) + 10 * bin(c)`.
+fn base() -> Json {
+    json!({
+        "version": "1.0",
+        "ebm": {
+            "outputs": [{"task": "regression", "link": "identity", "link_param": "nan"}],
+            "intercept": [0.0],
+            "features": [
+                {"name": "x", "type": "continuous", "cuts": [[1.0, 2.0]]},
+                {"name": "c", "type": "nominal", "categories": [["a", ["b", "c"], "10"]]}
+            ],
+            "terms": [
+                {"term_features": ["x"], "scores": [0.0, 1.0, 2.0, 3.0, 4.0]},
+                {"term_features": ["c"], "scores": [0.0, 10.0, 20.0, 30.0, 40.0]}
+            ]
+        }
+    })
+}
+
+fn load(model: &Json) -> Ebm {
+    Ebm::from_json_str(&model.to_string()).unwrap()
+}
+
+fn score(m: &Ebm, row: &[Value<'_>]) -> f64 {
+    m.decision_function(row).unwrap()[0]
+}
+
+#[test]
+fn categories_listed_together_share_a_bin() {
+    let m = load(&base());
+    assert_eq!(score(&m, &[Value::Missing, Value::Text("a")]), 10.0);
+    assert_eq!(score(&m, &[Value::Missing, Value::Text("b")]), 20.0);
+    assert_eq!(score(&m, &[Value::Missing, Value::Text("c")]), 20.0);
+    assert_eq!(score(&m, &[Value::Missing, Value::Text("10")]), 30.0);
+    assert_eq!(score(&m, &[Value::Missing, Value::Text("zzz")]), 40.0);
+}
+
+#[test]
+fn numbers_column_on_a_categorical_feature() {
+    let m = load(&base());
+    let x = [f64::NAN; 4];
+    let c = [10.0, f64::NAN, 99.0, 10.5];
+    let got = m
+        .decision_function_batch(&[Column::Numbers(&x), Column::Numbers(&c)])
+        .unwrap();
+    // 10 -> "10", NaN -> missing, numbers that are not a category -> unknown.
+    assert_eq!(got, [30.0, 0.0, 40.0, 40.0]);
+    // Same bins as the single-row API.
+    for (i, &v) in c.iter().enumerate() {
+        assert_eq!(score(&m, &[Value::Missing, Value::Number(v)]), got[i]);
+    }
+}
+
+#[test]
+fn texts_column_on_a_continuous_feature() {
+    let m = load(&base());
+    let x = [Some("1.5"), None, Some("abc"), Some("2"), Some(" 0.5 ")];
+    let c = [None; 5];
+    let got = m
+        .decision_function_batch(&[Column::Texts(&x), Column::Texts(&c)])
+        .unwrap();
+    // Parsed as numbers; missing -> missing bin; unparseable -> unknown bin.
+    assert_eq!(got, [2.0, 0.0, 4.0, 3.0, 1.0]);
+}
+
+#[test]
+fn batch_into_a_caller_buffer() {
+    let m = load(&base());
+    let x = [0.5, 1.5, 2.5];
+    let c = [Some("a"), Some("b"), None];
+    let mut out = [f64::NAN; 3];
+    m.decision_function_batch_into(&[Column::Numbers(&x), Column::Texts(&c)], &mut out)
+        .unwrap();
+    assert_eq!(out, [11.0, 22.0, 3.0]);
+}
+
+#[test]
+fn column_and_value_conversions() {
+    let numbers: &[f64] = &[];
+    let texts: &[Option<&str>] = &[Some("a")];
+    let values: &[Value<'_>] = &[Value::Missing, Value::Number(1.0)];
+    assert!(Column::from(numbers).is_empty());
+    assert_eq!(Column::from(texts).len(), 1);
+    assert!(!Column::from(values).is_empty());
+
+    assert_eq!(Value::from(1.5), Value::Number(1.5));
+    assert_eq!(Value::from(-2_i64), Value::Number(-2.0));
+    assert_eq!(Value::from("a"), Value::Text("a"));
+    assert_eq!(Value::from(None::<f64>), Value::Missing);
+    assert_eq!(Value::from(Some("b")), Value::Text("b"));
+}
+
+#[test]
+fn metadata_getters() {
+    let m = load(&base());
+    assert_eq!(m.link(), Link::Identity);
+    assert_eq!(m.intercept(), [0.0]);
+    assert_eq!(m.n_features(), 2);
+    assert_eq!(m.n_scores(), 1);
+    assert_eq!(m.feature_kind(0), Some(FeatureKind::Continuous));
+    assert_eq!(m.feature_kind(1), Some(FeatureKind::Nominal));
+    assert_eq!(m.feature_kind(2), None);
+    assert_eq!(m.feature_index("c"), Some(1));
+    assert_eq!(m.feature_index("nope"), None);
+    assert_eq!(m.term_names().collect::<Vec<_>>(), ["x", "c"]);
+}
+
+#[test]
+fn special_floats_written_as_text() {
+    let mut j = base();
+    j["ebm"]["intercept"] = json!(["+inf"]);
+    j["ebm"]["terms"][0]["scores"] = json!(["nan", "inf", "-inf", 3, "+inf"]);
+    let m = load(&j);
+    assert_eq!(m.intercept(), [f64::INFINITY]);
+    // +inf intercept plus a finite score stays +inf.
+    assert_eq!(
+        score(&m, &[Value::Number(2.5), Value::Missing]),
+        f64::INFINITY
+    );
+    // A NaN score gives NaN, and so does +inf intercept plus a -inf score.
+    assert!(score(&m, &[Value::Missing, Value::Missing]).is_nan());
+    assert!(score(&m, &[Value::Number(1.5), Value::Missing]).is_nan());
+
+    // Integer intercepts, positive and negative, are read as floats.
+    for (raw, want) in [(json!([3]), 3.0), (json!([-3]), -3.0)] {
+        let mut j = base();
+        j["ebm"]["intercept"] = raw;
+        assert_eq!(load(&j).intercept(), [want]);
+    }
+}
+
+#[test]
+fn bool_and_float_class_labels() {
+    let classifier = |classes: Json, intercept: f64| {
+        let mut j = base();
+        j["ebm"]["outputs"] =
+            json!([{"task": "classification", "classes": classes, "link": "logit"}]);
+        j["ebm"]["intercept"] = json!([intercept]);
+        j["ebm"]["terms"] = json!([]);
+        load(&j)
+    };
+    let row = [Value::Missing, Value::Missing];
+
+    let m = classifier(json!([false, true]), 5.0);
+    let p = m.predict(&row).unwrap();
+    assert_eq!(p, Prediction::Class(&ClassLabel::Bool(true)));
+
+    let m = classifier(json!([0.5, 2.5]), -5.0);
+    let p = m.predict(&row).unwrap();
+    assert_eq!(p, Prediction::Class(&ClassLabel::Float(0.5)));
+
+    let labels = [
+        ClassLabel::Bool(false),
+        ClassLabel::Int(-3),
+        ClassLabel::Float(2.5),
+        ClassLabel::Str("cat".into()),
+    ];
+    let shown: Vec<String> = labels.iter().map(ToString::to_string).collect();
+    assert_eq!(shown, ["false", "-3", "2.5", "cat"]);
+}
+
+#[test]
+fn model_with_no_terms() {
+    let mut j = base();
+    j["ebm"]["intercept"] = json!([1.25]);
+    j["ebm"]["terms"] = json!([]);
+    let m = load(&j);
+    let x = [1.0, 2.0];
+    let c = [Some("a"), None];
+    let cols = [Column::Numbers(&x), Column::Texts(&c)];
+    assert_eq!(m.decision_function_batch(&cols).unwrap(), [1.25, 1.25]);
+    assert!(m.explain_batch(&cols).unwrap().is_empty());
+    let e = m.explain(&[Value::Missing, Value::Missing]).unwrap();
+    assert_eq!(e.intercept, [1.25]);
+    assert!(e.contributions.is_empty());
+}
+
+#[test]
+fn batch_predict_proba_needs_a_classifier() {
+    let m = load(&base());
+    let x = [1.0];
+    let c = [Some("a")];
+    let err = m
+        .predict_proba_batch(&[Column::Numbers(&x), Column::Texts(&c)])
+        .unwrap_err();
+    assert!(matches!(err, Error::NotClassifier));
+}
+
+/// Rows of models with more bin slots than the stack buffer holds are binned
+/// into a heap buffer instead; the results must not change.
+#[test]
+fn model_with_many_features() {
+    let n = 300;
+    let features: Vec<Json> = (0..n)
+        .map(|i| json!({"name": format!("f{i}"), "type": "continuous", "cuts": [[0.0]]}))
+        .collect();
+    // bins: missing, (<0), (>=0), unknown
+    let terms: Vec<Json> = (0..n)
+        .map(|i| json!({"term_features": [format!("f{i}")], "scores": [0.0, 1.0, 2.0, 3.0]}))
+        .collect();
+    let mut j = base();
+    j["ebm"]["features"] = json!(features);
+    j["ebm"]["terms"] = json!(terms);
+    let m = load(&j);
+
+    let mut row = vec![Value::Number(1.0); n];
+    row[0] = Value::Missing;
+    row[1] = Value::Number(-1.0);
+    row[2] = Value::Text("abc");
+    // 297 features in bin 2, plus bins 0, 1 and 3 for the first three.
+    assert_eq!(score(&m, &row), 297.0 * 2.0 + 4.0);
+    let e = m.explain(&row).unwrap();
+    assert_eq!(e.contributions[..3], [vec![0.0], vec![1.0], vec![3.0]]);
+}
+
+#[test]
+fn malformed_models_are_rejected() {
+    type Edit = fn(&mut Json);
+    let cases: &[(&str, Edit)] = &[
+        ("unsupported JSON version '2.0'", |j| {
+            j["version"] = json!("2.0")
+        }),
+        ("expected 1 output, found 2", |j| {
+            let o = j["ebm"]["outputs"][0].clone();
+            j["ebm"]["outputs"] = json!([o.clone(), o]);
+        }),
+        ("unsupported link function 'probit'", |j| {
+            j["ebm"]["outputs"][0]["link"] = json!("probit")
+        }),
+        ("classification model has no classes", |j| {
+            j["ebm"]["outputs"][0]["task"] = json!("classification")
+        }),
+        ("3 classes but 1 intercept values", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [0, 1, 2], "link": "mlogit"}]);
+        }),
+        ("link 'mlogit' is not valid for a 2-class model", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [0, 1], "link": "mlogit"}]);
+        }),
+        ("invalid regression model", |j| {
+            j["ebm"]["outputs"][0]["link"] = json!("logit")
+        }),
+        ("unsupported task 'ranking'", |j| {
+            j["ebm"]["outputs"][0]["task"] = json!("ranking")
+        }),
+        ("feature 'x': unsupported type 'text'", |j| {
+            j["ebm"]["features"][0]["type"] = json!("text")
+        }),
+        ("feature 'x' has no cuts", |j| {
+            j["ebm"]["features"][0] = json!({"name": "x", "type": "continuous"})
+        }),
+        ("feature 'x': cuts are not increasing", |j| {
+            j["ebm"]["features"][0]["cuts"] = json!([[2.0, 1.0]])
+        }),
+        ("feature 'c' has no categories", |j| {
+            j["ebm"]["features"][1] = json!({"name": "c", "type": "ordinal"})
+        }),
+        ("feature 'x' has no binning levels", |j| {
+            j["ebm"]["features"][0]["cuts"] = json!([])
+        }),
+        ("term with no features", |j| {
+            j["ebm"]["terms"][0]["term_features"] = json!([])
+        }),
+        ("term 'nope' uses unknown feature 'nope'", |j| {
+            j["ebm"]["terms"][0]["term_features"] = json!(["nope"])
+        }),
+        ("term 'x': expected 5 entries along an axis, found 2", |j| {
+            j["ebm"]["terms"][0]["scores"] = json!([0.0, 1.0])
+        }),
+        ("term 'x': scores are nested too shallowly", |j| {
+            j["ebm"]["terms"][0]["scores"] = json!(1.0)
+        }),
+        ("term 'x': expected a score, found true", |j| {
+            j["ebm"]["terms"][0]["scores"] = json!([true, 1, 2, 3, 4])
+        }),
+        ("unexpected float string 'abc'", |j| {
+            j["ebm"]["intercept"] = json!(["abc"])
+        }),
+        ("a number or one of \"nan\", \"+inf\", \"-inf\"", |j| {
+            j["ebm"]["intercept"] = json!([true])
+        }),
+    ];
+    for (want, edit) in cases {
+        let mut j = base();
+        edit(&mut j);
+        let err = Ebm::from_json_str(&j.to_string()).unwrap_err().to_string();
+        assert!(
+            err.contains(want),
+            "expected an error containing {want:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_input() {
+    let err = Ebm::from_json_str("{").unwrap_err();
+    assert!(matches!(err, Error::Json(_)), "{err}");
+    let err = Ebm::from_path("does/not/exist.json").unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err}");
+    assert!(err.to_string().starts_with("failed to read model file"));
+}
