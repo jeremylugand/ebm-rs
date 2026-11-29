@@ -74,6 +74,18 @@ def test_object_array_with_pandas_missing(m: ebm_rs.Ebm) -> None:
     np.testing.assert_array_equal(m.decision_function(X), [10.0, 3.0, 32.0])
 
 
+def test_lists_mixing_numbers_and_text(m: ebm_rs.Ebm) -> None:
+    """numpy would turn these into strings ("10.0", "True"); they must stay numbers."""
+    rows: list[list[Any]] = [[0.5, 10.0], [True, "a"], [2.5, 10]]
+    want = [31.0, 12.0, 33.0]
+    assert [m.decision_function_one(r) for r in rows] == want
+    np.testing.assert_array_equal(m.decision_function(rows), want)
+    np.testing.assert_array_equal(m.decision_function(tuple(tuple(r) for r in rows)), want)
+    np.testing.assert_array_equal(
+        m.decision_function({"x": [0.5, True, 2.5], "c": [10.0, "a", 10]}), want
+    )
+
+
 # ---- class labels -------------------------------------------------------------
 
 

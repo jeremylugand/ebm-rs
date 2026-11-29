@@ -172,7 +172,7 @@ class Ebm:
             return self._model.score_arrow(op, pa.table(X), parallel)
         if type(X).__name__ == "LazyFrame":
             raise TypeError("call .collect() on the polars LazyFrame first")
-        return self._model.score_columns(op, self._numpy_specs(np.asarray(X)), parallel)
+        return self._model.score_columns(op, self._numpy_specs(_as_array(X)), parallel)
 
     def _numpy_specs(self, X: np.ndarray) -> list[_Spec]:
         if X.ndim != 2:
@@ -223,8 +223,18 @@ class Ebm:
         return specs
 
 
-def _array_spec(values: Any) -> _Spec:
+def _as_array(values: Any) -> np.ndarray:
+    """``np.asarray``, except that Python sequences mixing numbers and text keep
+    their values as objects. Plain ``np.asarray`` turns ``[10.0, "red"]`` into
+    the strings ``["10.0", "red"]``, which would bin differently."""
     arr = np.asarray(values)
+    if arr.dtype.kind in "US" and not isinstance(values, np.ndarray):
+        arr = np.asarray(values, dtype=object)
+    return arr
+
+
+def _array_spec(values: Any) -> _Spec:
+    arr = _as_array(values)
     if arr.ndim != 1:
         raise ValueError("each column must be 1-D")
     if arr.dtype.kind in "biuf":
