@@ -125,7 +125,7 @@ def column(kind: str, n: int, rng: np.random.Generator) -> list[Any]:
     if kind == "text":
         return list(rng.choice(["a", "b", "c", "dd", "e e", "Ω"], n))
     if kind == "big_int_codes":
-        codes = [10**16, 10**17 + 3, 2**62, -(10**18), 2**63 + 11, 2**64 - 1, 5]
+        codes = [2**53 + 1, 10**16, 10**17 + 3, 2**62, -(10**18), 2**63 + 11, 2**64 - 1, 5]
         return [codes[i] for i in rng.integers(0, len(codes), n)]
     if kind == "int_codes":
         return list(rng.choice([1, 2, 10, 20, 300], n).astype(float))
@@ -255,14 +255,72 @@ def test_random_models_match_interpret(spec: Spec) -> None:
         close(m.predict(Xt), ref.predict(Xt), "predict", spec)
     got = m.decision_function(Xt)
     close(got, want, "decision_function", spec)
-    # Plain Python rows (a list of lists) give the same scores.
-    close(m.decision_function(Xt.to_numpy().tolist()), want, "decision_function on lists", spec)
+    check_input_types(m, ref, Xt, want, spec)
 
     # Single-threaded batches give bit-identical results.
     np.testing.assert_array_equal(m.decision_function(Xt, parallel=False), got)
     # Single rows match batches.
     for i in range(0, len(Xt), max(1, len(Xt) // 20)):
         close(m.decision_function_one(Xt.iloc[i].tolist()), want[i], f"row {i}", spec)
+
+
+def scores(ref: Any, X: Any) -> np.ndarray:
+    """interpret's raw scores (regressors have no decision_function)."""
+    if hasattr(ref, "decision_function"):
+        return np.asarray(ref.decision_function(X))
+    return np.asarray(ref.intercept_ + np.asarray(ref.eval_terms(X)).sum(axis=1))
+
+
+def check_input_types(m: Any, ref: Any, Xt: pd.DataFrame, want: np.ndarray, spec: Spec) -> None:
+    """The same data through every input type gives interpret's scores.
+
+    Python objects (lists, dicts, object arrays) are compared with interpret on an
+    object DataFrame. A single None anywhere makes numpy keep a whole list as
+    objects, which would hide numpy's own conversions, so lists are also scored
+    without the rows that have missing values, and as one-row batches."""
+    rows = Xt.to_numpy().tolist()
+    columns = list(Xt.columns)
+
+    def as_dict(rs: list[list[Any]]) -> dict[str, list[Any]]:
+        return {c: [r[j] for r in rs] for j, c in enumerate(columns)}
+
+    close(m.decision_function(rows), want, "list of rows", spec)
+    close(m.decision_function(as_dict(rows)), want, "dict of lists", spec)
+    obj = np.empty((len(rows), len(columns)), dtype=object)
+    obj[:] = rows
+    close(m.decision_function(obj), want, "object array", spec)
+
+    complete = [i for i, r in enumerate(rows) if not any(v is None for v in r)]
+    if complete:
+        sub = [rows[i] for i in complete]
+        close(m.decision_function(sub), want[complete], "list of complete rows", spec)
+        close(m.decision_function(as_dict(sub)), want[complete], "dict of complete rows", spec)
+    for i in range(0, len(rows), max(1, len(rows) // 25)):
+        close(m.decision_function([rows[i]]), want[i : i + 1], f"one-row list {i}", spec)
+        close(m.decision_function(as_dict([rows[i]])), want[i : i + 1], f"one-row dict {i}", spec)
+
+    # Typed columns: compared with interpret on the same typed frame.
+    typed = Xt.infer_objects()
+    if all(dt.kind == "O" for dt in typed.dtypes):
+        return
+    want_typed = scores(ref, typed)
+    close(m.decision_function(typed), want_typed, "typed frame", spec)
+    pl = pytest.importorskip("polars")
+    pa = pytest.importorskip("pyarrow")
+    for name, convert in [("polars", pl.from_pandas), ("arrow", pa.Table.from_pandas)]:
+        frame = converted(convert, typed)
+        if frame is not None:  # mixed object columns don't convert
+            close(m.decision_function(frame), want_typed, name, spec)
+
+
+def converted(convert: Any, frame: pd.DataFrame) -> Any:
+    """`convert(frame)`, or None if the frame doesn't convert."""
+    try:
+        return convert(frame)
+    except (TypeError, ValueError, OverflowError, ImportError) as e:
+        if "pyarrow" in str(e) and isinstance(e, ImportError):
+            raise
+        return None
 
 
 def test_numbers_match_categories_like_interpret() -> None:

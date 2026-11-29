@@ -62,7 +62,15 @@ Robustness checks:
 
 - `python/tests/test_robustness.py` feeds arbitrary Python values to the bindings
   in every container type: they must score or raise an ordinary Python error, never
-  panic, and agree across containers. It also scores from 16 threads at once.
+  panic, and agree across containers. It also scores from 16 threads at once. Paths
+  are compared on a model whose categories spell integers and floats around every
+  precision boundary (2^53, 10^16, 2^63, 2^64), so a path that changes a value's
+  type or precision changes the score; checking paths against each other only finds
+  bugs on a model where a different bin gives a different result.
+- The random-model test also scores each model through every input type (lists,
+  one-row batches, dicts, numpy, typed pandas, polars, Arrow) against `interpret`.
+- The release workflow runs all of these, including the comparisons with
+  `interpret`, on every built wheel, and fails if any test is skipped.
 - `fuzz/` holds [cargo-fuzz](https://rust-fuzz.github.io/book/) targets for the
   loader, binning and scoring consistency. CI fuzzes each for 60 seconds; the weekly
   workflow for 20 minutes. See [fuzz/README.md](fuzz/README.md).

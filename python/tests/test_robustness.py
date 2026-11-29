@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import threading
@@ -220,3 +221,104 @@ def test_huge_and_tiny_numbers() -> None:
     assert math.isfinite(hi)
     assert MODEL.decision_function_one([-math.inf, "red", -math.inf, 10, "S"]) == lo
     assert MODEL.decision_function_one([math.inf, "red", math.inf, 10, "S"]) == hi
+
+
+# A model whose categories spell integers and floats around every boundary where
+# numpy, Python and interpret could disagree, with a different score per bin, so
+# any input path that changes a value's type or precision changes the score.
+SENSITIVE_CATEGORIES = [
+    "9007199254740992",  # 2^53
+    "9007199254740993",  # 2^53 + 1, not a float
+    "10000000000000000",  # 10^16 as an integer
+    "1e+16",  # 10^16 as a float
+    "9223372036854775807",  # 2^63 - 1
+    "9223372036854775808",  # 2^63
+    "18446744073709551615",  # 2^64 - 1
+    "-9223372036854775808",
+    "2",
+    "2.5",
+    "1",
+    "0",
+    "inf",
+    "-inf",
+    "a",
+]
+SENSITIVE = ebm_rs.Ebm.from_json(
+    json.dumps(
+        {
+            "version": "1.0",
+            "ebm": {
+                "outputs": [{"task": "regression", "link": "identity"}],
+                "intercept": [0.0],
+                "features": [
+                    {"name": "x", "type": "continuous", "cuts": [[0.5, 2.0**53, 1e16]]},
+                    {"name": "c", "type": "nominal", "categories": [SENSITIVE_CATEGORIES]},
+                ],
+                "terms": [
+                    {"term_features": ["x"], "scores": [float(i) for i in range(6)]},
+                    {
+                        "term_features": ["c"],
+                        "scores": [100.0 * i for i in range(len(SENSITIVE_CATEGORIES) + 2)],
+                    },
+                ],
+            },
+        }
+    )
+)
+
+boundaries = [2**53, 10**16, 2**63, 2**64]
+numbers = st.one_of(
+    st.floats(),
+    st.integers(-(2**65), 2**65),
+    st.sampled_from(boundaries).flatmap(lambda b: st.integers(b - 3, b + 3)),
+    st.sampled_from(boundaries).flatmap(lambda b: st.integers(-b - 3, -b + 3)),
+    st.sampled_from([float(b) for b in boundaries] + [1e16, 2.5, 2.0, 0.0, -0.0]),
+    st.booleans(),
+).flatmap(
+    # Also as numpy scalars, where the value fits.
+    lambda v: st.sampled_from([v, *_numpy_forms(v)])
+)
+
+
+def _numpy_forms(v: Any) -> list[Any]:
+    forms: list[Any] = []
+    if isinstance(v, bool):
+        return [np.bool_(v)]
+    if isinstance(v, int):
+        if -(2**63) <= v < 2**63:
+            forms.append(np.int64(v))
+        if 0 <= v < 2**64:
+            forms.append(np.uint64(v))
+    if isinstance(v, float):
+        forms += [np.float64(v), np.float32(v)] if abs(v) < 3e38 or not math.isfinite(v) else []
+    return forms
+
+
+def check_paths_agree(m: Any, rows: list[list[Any]]) -> None:
+    """Every container, and every row as a one-row batch, scores like row by row."""
+    want = [m.decision_function_one(r) for r in rows]
+    obj = np.empty((len(rows), 2), dtype=object)
+    obj[:] = rows
+    containers: dict[str, Any] = {
+        "rows": rows,
+        "object array": obj,
+        "object frame": pd.DataFrame(rows, columns=["x", "c"], dtype=object),
+        "dict of lists": {"x": [r[0] for r in rows], "c": [r[1] for r in rows]},
+    }
+    for name, X in containers.items():
+        assert same(m.decision_function(X), want), name
+    for r, w in zip(rows, want, strict=True):
+        assert same(m.decision_function([r]), [w]), f"one-row list {r!r}"
+        assert same(m.decision_function({"x": [r[0]], "c": [r[1]]}), [w]), f"one-row dict {r!r}"
+
+
+@given(st.lists(st.lists(numbers, min_size=2, max_size=2), min_size=1, max_size=6))
+def test_numeric_rows_agree_on_a_sensitive_model(rows: list[list[Any]]) -> None:
+    check_paths_agree(SENSITIVE, rows)
+
+
+@given(st.lists(st.lists(scalars, min_size=2, max_size=2), min_size=1, max_size=6))
+def test_mixed_rows_agree_on_a_sensitive_model(rows: list[list[Any]]) -> None:
+    rows_out = [outcome(lambda r=r: SENSITIVE.decision_function_one(r)) for r in rows]
+    if all(k == "ok" for k, _ in rows_out):
+        check_paths_agree(SENSITIVE, rows)
