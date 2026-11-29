@@ -63,6 +63,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
+      # The prebuilt cargo-fuzz is a musl binary and would default to a musl
+      # target, which has no sanitizer support; targets name the GNU one.
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
@@ -76,7 +78,7 @@ jobs:
         run: mkdir -p fuzz/corpus/load_json && cp tests/fixtures/*.model.json fuzz/corpus/load_json/
       - name: Fuzz for 20 minutes
         working-directory: fuzz
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=1200 -max_len=65536
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=1200 -max_len=65536
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
