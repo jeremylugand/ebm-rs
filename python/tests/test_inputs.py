@@ -176,6 +176,22 @@ def test_input_shape_errors(m: ebm_rs.Ebm) -> None:
         m.decision_function({"x": [1.0]})
 
 
+def test_lists_mixing_floats_and_large_integers() -> None:
+    """numpy turns [0.5, 10**16] into floats; the integer must stay exact."""
+    j = copy.deepcopy(BASE)
+    j["ebm"]["features"][1]["categories"] = [["10000000000000000", "1e+16", "1152921504606846976"]]
+    m = ebm_rs.Ebm.from_json(json.dumps(j))
+    # Between 10^16 and 2^63, where numpy's conversion to float64 still fits.
+    rows = [[0.5, 10**16], [0.5, 1e16], [2.5, 2**60]]
+    want = [11.0, 21.0, 33.0]
+    assert [m.decision_function_one(r) for r in rows] == want
+    np.testing.assert_array_equal(m.decision_function(rows), want)
+    columns = {"x": [r[0] for r in rows], "c": [r[1] for r in rows]}
+    np.testing.assert_array_equal(m.decision_function(columns), want)
+    # Past 2^63.
+    np.testing.assert_array_equal(m.decision_function([[1.5, 2**63 + 1]]), [42.0])
+
+
 def test_integer_columns(m: ebm_rs.Ebm) -> None:
     """Integer columns stay exact; the category "10" is matched by its digits."""
     pd = pytest.importorskip("pandas")

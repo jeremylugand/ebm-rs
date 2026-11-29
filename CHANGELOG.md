@@ -6,6 +6,12 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Python: a list of rows (or a dict of lists) mixing floats with integers of 10^16
+  and more was converted to floats by numpy, so those integers still missed their
+  category. 0.2.0 only caught integers of 2^63 and more.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

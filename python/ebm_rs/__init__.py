@@ -246,12 +246,13 @@ class Ebm:
 def _as_array(values: Any) -> np.ndarray:
     """``np.asarray``, except that Python sequences keep their values as objects
     where numpy would change them: it turns ``[10.0, "red"]`` into the strings
-    ``["10.0", "red"]``, and ``[2**63 + 11, 1]`` into rounded floats."""
+    ``["10.0", "red"]``, and ``[0.5, 10**16]`` into floats, which would bin
+    differently from 10^16 (where the int and float spellings differ)."""
     arr = np.asarray(values)
     if isinstance(values, np.ndarray):
         return arr
     if arr.dtype.kind in "US" or (
-        arr.dtype.kind == "f" and arr.size and np.nanmax(np.abs(arr), initial=0) >= 2.0**63
+        arr.dtype.kind == "f" and arr.size and np.nanmax(np.abs(arr), initial=0) >= 1e16
     ):
         arr = np.asarray(values, dtype=object)
     return arr
