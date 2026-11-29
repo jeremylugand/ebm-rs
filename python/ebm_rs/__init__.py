@@ -228,46 +228,36 @@ class Ebm:
             elif dtype.kind in "bf":
                 arr = s.to_numpy(dtype=np.float64, na_value=np.nan)
                 specs.append(("numbers", np.ascontiguousarray(arr)))
-            else:
-                # Text or mixed: factorize in pandas' C code, so each distinct
-                # value crosses into Rust once instead of once per row.
+            elif pd.api.types.infer_dtype(s, skipna=True) in ("string", "empty"):
+                # Text: factorize in pandas' C code, so each distinct value
+                # crosses into Rust once instead of once per row.
                 codes, uniques = pd.factorize(s, use_na_sentinel=True)
-                uniques = list(uniques)
-                if any(map(_is_large_number, uniques)):
-                    # factorize merges equal values of different types, such as
-                    # 10**16 and 1e16, which interpret spells differently.
-                    specs.append(("values", s.tolist()))
-                    continue
                 codes = np.ascontiguousarray(codes, dtype=np.int32)
-                specs.append(("codes", codes, uniques))
+                specs.append(("codes", codes, list(uniques)))
+            else:
+                # Numbers (maybe mixed with text): value by value. factorize
+                # merges values that compare equal in Python but that interpret
+                # bins apart, such as 10**16 and 1e16, or np.float32(0) and 1e-85.
+                specs.append(("values", s.tolist()))
         return specs
 
 
 def _as_array(values: Any) -> np.ndarray:
     """``np.asarray``, except that Python sequences keep their values as objects
     where numpy would change them: it turns ``[10.0, "red"]`` into the strings
-    ``["10.0", "red"]``, and ``[0.5, 10**16]`` into floats, which would bin
-    differently from 10^16 (where the int and float spellings differ)."""
+    ``["10.0", "red"]``, and ``[0.5, 2**53 + 1]`` into floats, which can't hold
+    integers of 2^53 and more exactly."""
     arr = np.asarray(values)
     if isinstance(values, np.ndarray):
         return arr
     if arr.dtype.kind in "US" or (
-        arr.dtype.kind == "f" and arr.size and np.nanmax(np.abs(arr), initial=0) >= 1e16
+        arr.dtype.kind == "f" and arr.size and np.nanmax(np.abs(arr), initial=0) >= 2.0**53
     ):
         arr = np.asarray(values, dtype=object)
     return arr
 
 
 _I64_MAX = np.iinfo(np.int64).max
-
-
-def _is_large_number(v: Any) -> bool:
-    """A number of 10^16 or more, whose integer and float spellings differ."""
-    return (
-        isinstance(v, (int, float, np.integer, np.floating))
-        and not isinstance(v, (bool, np.bool_))
-        and abs(v) >= 1e16
-    )
 
 
 def _integer_spec(arr: np.ndarray) -> _Spec:

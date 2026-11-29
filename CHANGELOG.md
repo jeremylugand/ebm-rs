@@ -6,6 +6,17 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Python: a list of rows (or a dict of lists) mixing floats with integers between
+  2^53 and 10^16 still lost those integers' exact value: numpy converts the list
+  to float64, which rounds them (`2**53 + 1` became `2**53`). 0.2.1 only caught
+  integers of 10^16 and more.
+- Python: pandas object columns holding numbers are now scored value by value
+  instead of through `pd.factorize`, which merges values that compare equal in
+  Python but that `interpret` bins apart (`10**16` and `1e16`, or `np.float32(0)`
+  and a float too small for float32). Columns of text still use `pd.factorize`.
+
 ## [0.2.1] - 2026-11-29
 
 ### Fixed

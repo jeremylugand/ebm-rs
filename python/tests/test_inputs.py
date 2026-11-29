@@ -179,17 +179,46 @@ def test_input_shape_errors(m: ebm_rs.Ebm) -> None:
 def test_lists_mixing_floats_and_large_integers() -> None:
     """numpy turns [0.5, 10**16] into floats; the integer must stay exact."""
     j = copy.deepcopy(BASE)
-    j["ebm"]["features"][1]["categories"] = [["10000000000000000", "1e+16", "1152921504606846976"]]
+    j["ebm"]["features"][1]["categories"] = [
+        [
+            "10000000000000000",
+            "1e+16",
+            "1152921504606846976",
+            "9007199254740992",
+            "9007199254740993",
+        ]
+    ]
+    j["ebm"]["terms"][1]["scores"] = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
     m = ebm_rs.Ebm.from_json(json.dumps(j))
-    # Between 10^16 and 2^63, where numpy's conversion to float64 still fits.
-    rows = [[0.5, 10**16], [0.5, 1e16], [2.5, 2**60]]
-    want = [11.0, 21.0, 33.0]
+    # From 2^53 (where floats stop being exact) to 2^63 (where numpy stops
+    # converting to float64).
+    rows = [[0.5, 10**16], [0.5, 1e16], [2.5, 2**60], [0.5, 2**53 + 1], [1.5, 2**63 + 1]]
+    want = [11.0, 21.0, 33.0, 51.0, 62.0]
     assert [m.decision_function_one(r) for r in rows] == want
+    # Each row on its own too: one large value in a batch would keep the whole
+    # list as objects and hide the conversion of the others.
+    for r, w in zip(rows, want, strict=True):
+        np.testing.assert_array_equal(m.decision_function([r]), [w], err_msg=str(r))
+        np.testing.assert_array_equal(m.decision_function({"x": [r[0]], "c": [r[1]]}), [w])
     np.testing.assert_array_equal(m.decision_function(rows), want)
-    columns = {"x": [r[0] for r in rows], "c": [r[1] for r in rows]}
-    np.testing.assert_array_equal(m.decision_function(columns), want)
-    # Past 2^63.
-    np.testing.assert_array_equal(m.decision_function([[1.5, 2**63 + 1]]), [42.0])
+
+
+def test_object_columns_keep_values_python_considers_equal() -> None:
+    """pandas would merge values that compare equal in Python (10**16 == 1e16, and
+    np.float32(0) == -5e-85 under numpy's float32 comparison) but bin apart."""
+    pd = pytest.importorskip("pandas")
+    j = copy.deepcopy(BASE)
+    j["ebm"]["features"][1]["categories"] = [["10000000000000000", "1e+16", "0"]]
+    m = ebm_rs.Ebm.from_json(json.dumps(j))
+    # One frame per pair: a value that takes the exact path for the whole column
+    # would hide a merge in the other pair.
+    # The float32 merge also needs a hash collision: this value (found by
+    # Hypothesis) has one with np.float32(0) in pandas' hash table.
+    tiny = -4.969795291171208e-85
+    for pair, want in [([10**16, 1e16], [11.0, 21.0]), ([np.float32(0.0), tiny], [31.0, 41.0])]:
+        frame = pd.DataFrame({"x": [0.5, 0.5], "c": pair}, dtype=object)
+        assert [m.decision_function_one(r) for r in frame.to_numpy().tolist()] == want
+        np.testing.assert_array_equal(m.decision_function(frame), want, err_msg=str(pair))
 
 
 def test_integer_columns(m: ebm_rs.Ebm) -> None:
