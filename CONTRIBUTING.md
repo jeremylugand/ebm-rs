@@ -67,6 +67,11 @@ Robustness checks:
   precision boundary (2^53, 10^16, 2^63, 2^64), so a path that changes a value's
   type or precision changes the score; checking paths against each other only finds
   bugs on a model where a different bin gives a different result.
+- A property test checks that a row scores the same alone and in any batch (next
+  to missing values, text or huge numbers, at any position, shuffled, across the
+  512-row chunks and on the multi-threaded path), in every input type. An EBM
+  scores each row on its own, so any difference is a bug; most input bugs so far
+  broke this, and checking it needs no expected values.
 - The random-model test also scores each model through every input type (lists,
   one-row batches, dicts, numpy, typed pandas, polars, Arrow) against `interpret`.
 - The release workflow runs all of these, including the comparisons with

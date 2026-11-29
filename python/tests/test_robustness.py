@@ -322,3 +322,102 @@ def test_mixed_rows_agree_on_a_sensitive_model(rows: list[list[Any]]) -> None:
     rows_out = [outcome(lambda r=r: SENSITIVE.decision_function_one(r)) for r in rows]
     if all(k == "ok" for k, _ in rows_out):
         check_paths_agree(SENSITIVE, rows)
+
+
+# ---- a row's score doesn't depend on the other rows ---------------------------
+#
+# An EBM scores each row on its own, so a row must score the same alone and in
+# any batch: next to missing values, text or huge numbers, at any position,
+# shuffled, past chunk boundaries (512 rows) and on the multi-threaded path. Most
+# input bugs so far broke exactly this (a None elsewhere changed how numpy
+# converted a whole list), and it needs no expected values to check.
+
+ROW_MODELS = {"sensitive": SENSITIVE, "binary": MODEL, "multiclass": MULTI}
+any_value = st.one_of(numbers, scalars)
+
+
+@st.composite
+def row_in_batch(draw: st.DrawFn) -> tuple[str, list[Any], list[list[Any]], int, int, int]:
+    name = draw(st.sampled_from(sorted(ROW_MODELS)))
+    n = len(ROW_MODELS[name].feature_names)
+    row = st.lists(any_value, min_size=n, max_size=n)
+    target = draw(row)
+    others = draw(st.lists(row, max_size=20))
+    size = draw(st.sampled_from([0, 0, 0, 0, 0, 0, 700, 13_000]))
+    position = draw(st.integers(0, max(0, size or len(others))))
+    seed = draw(st.integers(0, 2**32 - 1))
+    return name, target, others, size, position, seed
+
+
+def _scores_alone(m: Any, row: list[Any]) -> bool:
+    return outcome(lambda: m.decision_function_one(row))[0] == "ok"
+
+
+@given(row_in_batch())
+def test_a_rows_score_does_not_depend_on_other_rows(
+    case: tuple[str, list[Any], list[list[Any]], int, int, int],
+) -> None:
+    name, target, others, size, position, seed = case
+    m = ROW_MODELS[name]
+    columns = m.feature_names
+    if not _scores_alone(m, target):
+        return
+    others = [r for r in others if _scores_alone(m, r)] or [target]
+    if size:
+        others = [others[i % len(others)] for i in range(size)]
+    position = min(position, len(others))
+    batch = [*others[:position], target, *others[position:]]
+    alone = m.decision_function([target])
+    assert same(alone, [m.decision_function_one(target)])
+
+    obj = np.empty((len(batch), len(columns)), dtype=object)
+    obj[:] = batch
+    containers: dict[str, Any] = {
+        "list of rows": batch,
+        "dict of lists": {c: [r[j] for r in batch] for j, c in enumerate(columns)},
+        "object array": obj,
+        "object frame": pd.DataFrame(batch, columns=columns, dtype=object),
+    }
+    for kind, X in containers.items():
+        for parallel in (False, True):
+            got = m.decision_function(X, parallel=parallel)
+            assert same(got[position], alone[0]), f"{kind} (parallel={parallel}), row {position}"
+
+    # Shuffling the batch only reorders the scores.
+    full = m.decision_function(batch)
+    order = np.random.default_rng(seed).permutation(len(batch))
+    shuffled = m.decision_function([batch[i] for i in order])
+    assert same(shuffled[np.argsort(order)], full), "shuffled batch"
+
+    # The same for classifiers' probabilities and explanations.
+    if m.task == "classification":
+        assert same(m.predict_proba(batch)[position], m.predict_proba([target])[0])
+        assert same(m.explain(batch)[position], m.explain([target])[0])
+
+    # Typed frames: their library picks each column's type from all its rows,
+    # as it would for interpret too; with the types fixed, one row sliced out
+    # must score as it does inside the frame.
+    typed = pd.DataFrame(batch, columns=columns, dtype=object).infer_objects()
+    if all(dt.kind == "O" for dt in typed.dtypes):
+        return
+    want = m.decision_function(typed)[position]
+    assert same(m.decision_function(typed.iloc[[position]]), [want]), "typed frame slice"
+    pl = pytest.importorskip("polars")
+    pa = pytest.importorskip("pyarrow")
+    for kind, frame in [
+        ("polars", _converted(pl.from_pandas, typed)),
+        ("arrow", _converted(lambda t: pa.Table.from_pandas(t, preserve_index=False), typed)),
+    ]:
+        if frame is not None:
+            got = m.decision_function(frame)
+            assert same(got[position], want), f"{kind} frame"
+            one = m.decision_function(frame.slice(position, 1))
+            assert same(one, [want]), f"{kind} slice"
+
+
+def _converted(convert: Any, frame: Any) -> Any:
+    """`convert(frame)`, or None if the frame doesn't convert."""
+    try:
+        return convert(frame)
+    except (TypeError, ValueError, OverflowError):
+        return None
