@@ -3,8 +3,8 @@ name: Weekly checks
 # Longer robustness checks than CI can afford on every push. GitHub emails the
 # repository owner when a scheduled run fails.
 #
-# - random-models: 10,000 freshly drawn random models compared with the newest
-#   interpret release (python/tests/test_random_models.py).
+# - random-models: 10,000 freshly drawn random models, and the pairwise input
+#   tests, compared with the newest interpret release.
 # - robustness: 20,000 random inputs to the Python bindings, which must score
 #   or raise a normal Python error, never panic (python/tests/test_robustness.py).
 # - fuzz: each cargo-fuzz target for 20 minutes, continuing from last week's
@@ -37,7 +37,7 @@ jobs:
           cache-dependency-glob: python/pyproject.toml
       - run: uv pip install ./python --group python/pyproject.toml:test --group python/pyproject.toml:interpret --upgrade
       - run: python -c "import interpret; print('interpret', interpret.__version__)"
-      - run: pytest python/tests/test_random_models.py --hypothesis-show-statistics
+      - run: pytest python/tests/test_random_models.py python/tests/test_pairwise.py --hypothesis-show-statistics
         env:
           HYPOTHESIS_PROFILE: thorough
 

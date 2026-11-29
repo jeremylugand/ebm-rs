@@ -74,6 +74,11 @@ Robustness checks:
   broke this, and checking it needs no expected values.
 - The random-model test also scores each model through every input type (lists,
   one-row batches, dicts, numpy, typed pandas, polars, Arrow) against `interpret`.
+- `python/tests/test_pairwise.py` tests every pair of conditions that can change
+  how a value is read (value, representation, container, other rows, feature type,
+  model) together, and every triple of the most sensitive ones, against
+  `interpret`: a few thousand generated cases (`pairwise.py`) that take seconds.
+  Bugs come from conditions combined; each one alone was usually already tested.
 - Oracle coverage: `EBM_ORACLE_COVERAGE=.oracle.cov pytest python/tests`, then
   `python scripts/oracle_coverage.py .oracle.cov --details`, measures which of
   `interpret`'s prediction-time input code our comparisons reach, and lists every
