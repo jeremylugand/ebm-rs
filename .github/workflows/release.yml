@@ -20,8 +20,9 @@ jobs:
           crate=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           binding=$(grep -m1 '^version' python/Cargo.toml | cut -d'"' -f2)
           py=$(grep -m1 '^version' python/pyproject.toml | cut -d'"' -f2)
-          echo "ebm $crate, ebm-rs-python $binding, ebm-rs (PyPI) $py"
-          test "$crate" = "$binding" && test "$crate" = "$py"
+          dunder=$(grep -m1 '^__version__' python/ebm_rs/__init__.py | cut -d'"' -f2)
+          echo "ebm $crate, ebm-rs-python $binding, ebm-rs (PyPI) $py, ebm_rs.__version__ $dunder"
+          test "$crate" = "$binding" && test "$crate" = "$py" && test "$crate" = "$dunder"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then test "v$crate" = "$GITHUB_REF_NAME"; fi
 
   wheels:

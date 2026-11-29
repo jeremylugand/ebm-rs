@@ -22,13 +22,14 @@ an sdist, then publishes to PyPI and crates.io and creates a GitHub release.
 
 ## Each release
 
-1. Set the same version in `Cargo.toml`, `python/Cargo.toml` and
-   `python/pyproject.toml`; the workflow checks they agree with the tag.
+1. Set the same version in `Cargo.toml`, `python/Cargo.toml`, `python/pyproject.toml`
+   and `__version__` in `python/ebm_rs/__init__.py`; the workflow checks they agree
+   with each other and with the tag.
 2. Move the `Unreleased` notes in `CHANGELOG.md` under the new version.
 3. Commit, then tag and push:
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0
+git tag -s v0.2.0 -m v0.2.0 && git push origin v0.2.0
 ```
 
 To check the builds without publishing, run the `Release` workflow by hand from the
