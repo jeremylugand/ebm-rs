@@ -166,10 +166,10 @@ class Ebm:
             return self._model.score_columns(op, self._mapping_specs(X), parallel)
         if hasattr(X, "__arrow_c_stream__"):
             return self._model.score_arrow(op, X, parallel)
-        if hasattr(X, "__arrow_c_array__"):  # e.g. pyarrow.RecordBatch
+        if hasattr(X, "__arrow_c_array__"):  # a single record batch, from any Arrow library
             import pyarrow as pa
 
-            return self._model.score_arrow(op, pa.Table.from_batches([X]), parallel)
+            return self._model.score_arrow(op, pa.table(X), parallel)
         if type(X).__name__ == "LazyFrame":
             raise TypeError("call .collect() on the polars LazyFrame first")
         return self._model.score_columns(op, self._numpy_specs(np.asarray(X)), parallel)

@@ -6,6 +6,11 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Python: scoring an object that only implements `__arrow_c_array__` (a single
+  record batch from an Arrow library other than pyarrow) raised `TypeError`.
+
 ## [0.1.0] - 2026-11-28
 
 First release.
