@@ -57,8 +57,9 @@ jobs:
         run: |
           uv pip install numpy --group python/pyproject.toml:test --group python/pyproject.toml:interpret
           uv pip install ebm-rs --no-index --no-deps --find-links dist
-          python -c "import interpret; print('interpret', interpret.__version__)"
-          pytest python/tests -rs | tee pytest.log
+          # uv run --active: on macOS the maturin step puts another Python first on PATH.
+          uv run --active --no-project python -c "import interpret; print('interpret', interpret.__version__)"
+          uv run --active --no-project pytest python/tests -rs | tee pytest.log
           if grep -q "SKIPPED" pytest.log; then
             echo "::error::some tests were skipped; every check must run before a release"
             exit 1
