@@ -159,6 +159,7 @@ class Ebm:
     # ---- input dispatch ---------------------------------------------------
 
     def _score(self, op: _Op, X: Any, parallel: bool) -> np.ndarray:
+        X = _plain_array(X)
         if _is_pandas_frame(X):
             return self._model.score_columns(op, self._pandas_specs(X), parallel)
         if isinstance(X, np.ndarray):
@@ -167,7 +168,12 @@ class Ebm:
             return self._model.score_columns(op, self._mapping_specs(X), parallel)
         if isinstance(X, (list, tuple)):
             # Value by value, as single rows: numpy would infer one type for all.
-            return self._model.score_rows(op, X, parallel)
+            try:
+                return self._model.score_rows(op, X, parallel)
+            except ValueError as e:
+                if not str(e).startswith("expected a list of rows"):
+                    raise
+            return self._model.score_rows(op, self._rows_as_lists(X), parallel)
         if hasattr(X, "__arrow_c_stream__"):
             return self._model.score_arrow(op, _without_polars_nulls(X), parallel)
         if hasattr(X, "__arrow_c_array__"):  # a single record batch, from any Arrow library
@@ -178,9 +184,29 @@ class Ebm:
             raise TypeError("call .collect() on the polars LazyFrame first")
         if hasattr(X, "__array__"):  # array-likes with their own dtype
             return self._model.score_columns(op, self._numpy_specs(np.asarray(X)), parallel)
-        return self._model.score_rows(op, list(X), parallel)
+        return self._score(op, list(X), parallel)
+
+    def _rows_as_lists(self, X: list[Any] | tuple[Any, ...]) -> list[Any]:
+        """Rows that aren't lists or tuples, read by position as interpret does:
+        numpy and masked arrays (masked entries missing), pandas Series (their
+        labels are ignored, as in interpret) and one-row DataFrames. A flat
+        sequence of values is one row, or with a one-feature model one value
+        per row, following interpret's rule for 1-D input."""
+        n = len(self.feature_names)
+        is_row = [_is_row(r) for r in X]
+        if not any(is_row):
+            if n == 1:
+                return [[v] for v in X]
+            if len(X) >= n:
+                return [list(X)]  # a wrong length is reported when scoring
+            raise ValueError(f"X is a single row of {len(X)} values but the model has {n} features")
+        if not all(is_row):
+            raise ValueError("X mixes rows and single values; expected a list of rows")
+        return [_row_values(r) for r in X]
 
     def _numpy_specs(self, X: np.ndarray) -> list[_Spec]:
+        if X.ndim == 1 and X.size:  # interpret's rule for 1-D input
+            X = X.reshape(-1, 1) if len(self.feature_names) == 1 else X.reshape(1, -1)
         if X.ndim != 2:
             raise ValueError(
                 f"expected a 2-D array (rows x features), got {X.ndim}-D; "
@@ -222,6 +248,10 @@ class Ebm:
             if isinstance(s, pd.DataFrame):
                 raise ValueError(f"input has more than one column named {name!r}")
             dtype = s.dtype
+            if dtype.kind in "mM":
+                raise TypeError(
+                    f"column {name!r}: unsupported pandas dtype {dtype} (interpret refuses it too)"
+                )
             if isinstance(dtype, pd.CategoricalDtype):
                 codes = np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32)
                 specs.append(("codes", codes, s.cat.categories.tolist()))
@@ -264,8 +294,39 @@ def _integer_spec(arr: np.ndarray) -> _Spec:
     return ("integers", np.ascontiguousarray(arr, dtype=np.int64), None)
 
 
+def _is_row(r: Any) -> bool:
+    if isinstance(r, (list, tuple, np.ndarray)):
+        return True
+    return type(r).__name__ in ("Series", "DataFrame") and hasattr(r, "to_numpy")
+
+
+def _row_values(r: Any) -> Any:
+    """One row's values in order; numpy scalars are kept as they are."""
+    if isinstance(r, (list, tuple)):
+        return r
+    if isinstance(r, np.ma.MaskedArray):
+        r = np.ma.filled(r.astype(object), None)
+    elif not isinstance(r, np.ndarray):
+        r = r.to_numpy(object)  # pandas: by position, labels ignored
+    if sum(d > 1 for d in r.shape) > 1:
+        raise ValueError(f"a row must be 1-D, but has shape {r.shape}")
+    return list(r.ravel())
+
+
+def _plain_array(X: Any) -> Any:
+    """scipy sparse matrices as dense arrays (implicit zeros are 0, as in
+    interpret), and masked arrays with their masked entries as missing values."""
+    if type(X).__module__.startswith("scipy.sparse") and hasattr(X, "toarray"):
+        return X.toarray()
+    if isinstance(X, np.ma.MaskedArray):
+        if not np.ma.getmaskarray(X).any():
+            return X.data
+        return np.ma.filled(X.astype(object), None)
+    return X
+
+
 def _array_spec(values: Any) -> _Spec:
-    arr = np.asarray(values)
+    arr = np.asarray(_plain_array(values))
     if arr.ndim != 1:
         raise ValueError("each column must be 1-D")
     if arr.dtype.kind in "iu":

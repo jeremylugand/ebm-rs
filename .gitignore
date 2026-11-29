@@ -14,3 +14,6 @@ __pycache__/
 /fuzz/corpus
 /fuzz/artifacts
 /fuzz/coverage
+
+# Oracle coverage data (scripts/oracle_coverage.py)
+.oracle.cov

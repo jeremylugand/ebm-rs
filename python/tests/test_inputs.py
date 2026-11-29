@@ -159,6 +159,37 @@ def test_polars_all_null_column(m: ebm_rs.Ebm) -> None:
     np.testing.assert_array_equal(m.decision_function(frame.lazy().collect()), [10.0, 20.0])
 
 
+def test_arrow_binary_columns(m: ebm_rs.Ebm) -> None:
+    """Binary columns are ASCII text, as Python bytes are (and as in interpret)."""
+    pa = pytest.importorskip("pyarrow")
+    pl = pytest.importorskip("polars")
+    want = m.decision_function([[0.5, "a"], [2.5, "b"]])
+    for binary in (pa.binary(), pa.large_binary(), pa.binary_view()):
+        table = pa.table(
+            {"x": pa.array([b"0.5", b"2.5"], binary), "c": pa.array([b"a", b"b"], binary)}
+        )
+        np.testing.assert_array_equal(m.decision_function(table), want, err_msg=str(binary))
+    codes = pa.array([b"a", b"b"], pa.binary()).dictionary_encode()
+    np.testing.assert_array_equal(
+        m.decision_function(pa.table({"x": [0.5, 2.5], "c": codes})), want
+    )
+    np.testing.assert_array_equal(
+        m.decision_function(pl.DataFrame({"x": [0.5, 2.5], "c": [b"a", b"b"]})), want
+    )
+    with pytest.raises(ValueError, match="binary values must be ASCII"):
+        m.decision_function(pa.table({"x": [0.5], "c": pa.array(["é".encode()], pa.binary())}))
+    with pytest.raises(ValueError, match="bytes values must be ASCII"):
+        m.decision_function([[0.5, "é".encode()]])
+
+
+def test_rows_that_are_not_lists(m: ebm_rs.Ebm) -> None:
+    pd = pytest.importorskip("pandas")
+    rows = [np.array([0.5, "a"], dtype=object), pd.Series([2.5, "b"]), [1.5, "c"]]
+    np.testing.assert_array_equal(m.decision_function(rows), [11.0, 23.0, 22.0])
+    with pytest.raises(ValueError, match="a row must be 1-D"):
+        m.decision_function([np.zeros((2, 2)), np.zeros((2, 2))])
+
+
 def test_record_batch_from_any_arrow_library(m: ebm_rs.Ebm) -> None:
     """Objects with only ``__arrow_c_array__`` (no stream), as some libraries give."""
     pa = pytest.importorskip("pyarrow")
@@ -185,10 +216,15 @@ def test_input_shape_errors(m: ebm_rs.Ebm) -> None:
         m.decision_function({"x": [[1.0]], "c": ["a"]})
     with pytest.raises(TypeError, match="flat sequence"):
         m.decision_function([[[1.0], "a"]])
-    with pytest.raises(ValueError, match="list of rows"):
-        m.decision_function(["ab", "cd"])
-    with pytest.raises(ValueError, match="list of rows"):
-        m.decision_function([1.0, 2.0])
+    # A flat sequence is one row (interpret's rule for 1-D input)...
+    np.testing.assert_array_equal(
+        m.decision_function(["ab", "cd"]), m.decision_function([["ab", "cd"]])
+    )
+    np.testing.assert_array_equal(m.decision_function([0.5, "b"]), [21.0])
+    with pytest.raises(ValueError, match="single row of 1 values"):
+        m.decision_function([1.0])
+    with pytest.raises(ValueError, match="mixes rows and single values"):
+        m.decision_function([[0.5, "a"], 2.0])
     with pytest.raises(ValueError, match="3 columns but the model has 2"):
         m.decision_function([[1.0, "a"], [1.0, "a", 3]])
     with pytest.raises(KeyError, match="no column named 'c'"):

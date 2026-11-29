@@ -272,45 +272,63 @@ def scores(ref: Any, X: Any) -> np.ndarray:
 
 
 def check_input_types(m: Any, ref: Any, Xt: pd.DataFrame, want: np.ndarray, spec: Spec) -> None:
-    """The same data through every input type gives interpret's scores.
+    """Every input type gives interpret's scores, with interpret given the same input.
 
-    Python objects (lists, dicts, object arrays) are compared with interpret on an
-    object DataFrame. A single None anywhere makes numpy keep a whole list as
-    objects, which would hide numpy's own conversions, so lists are also scored
-    without the rows that have missing values, and as one-row batches."""
+    Lists, dicts and object arrays, then frames with inferred, nullable and
+    categorical dtypes (also as polars and Arrow, which interpret doesn't take,
+    so they are compared with interpret on the pandas frame they came from), and
+    typed numpy arrays. A single None anywhere would keep a whole list as Python
+    objects, so lists are also scored without the rows with missing values, and
+    as one-row batches."""
     rows = Xt.to_numpy().tolist()
     columns = list(Xt.columns)
 
     def as_dict(rs: list[list[Any]]) -> dict[str, list[Any]]:
         return {c: [r[j] for r in rs] for j, c in enumerate(columns)}
 
-    close(m.decision_function(rows), want, "list of rows", spec)
-    close(m.decision_function(as_dict(rows)), want, "dict of lists", spec)
+    def compare(X: Any, what: str, ref_X: Any = None) -> None:
+        """ebm-rs on X against interpret on ref_X (X itself by default)."""
+        try:
+            expected = scores(ref, X if ref_X is None else ref_X)
+        except Exception:  # an input interpret refuses isn't compared
+            return
+        close(m.decision_function(X), expected, what, spec)
+
     obj = np.empty((len(rows), len(columns)), dtype=object)
     obj[:] = rows
-    close(m.decision_function(obj), want, "object array", spec)
+    compare(rows, "list of rows")
+    compare(as_dict(rows), "dict of lists")
+    compare(obj, "object array")
+    close(scores(ref, rows), want, "interpret: list of rows vs object frame", spec)
 
-    complete = [i for i, r in enumerate(rows) if not any(v is None for v in r)]
+    complete = [r for r in rows if not any(v is None for v in r)]
     if complete:
-        sub = [rows[i] for i in complete]
-        close(m.decision_function(sub), want[complete], "list of complete rows", spec)
-        close(m.decision_function(as_dict(sub)), want[complete], "dict of complete rows", spec)
+        compare(complete, "list of complete rows")
+        compare(as_dict(complete), "dict of complete rows")
     for i in range(0, len(rows), max(1, len(rows) // 25)):
-        close(m.decision_function([rows[i]]), want[i : i + 1], f"one-row list {i}", spec)
-        close(m.decision_function(as_dict([rows[i]])), want[i : i + 1], f"one-row dict {i}", spec)
+        compare([rows[i]], f"one-row list {i}")
+        compare(as_dict([rows[i]]), f"one-row dict {i}")
 
-    # Typed columns: compared with interpret on the same typed frame.
-    typed = Xt.infer_objects()
-    if all(dt.kind == "O" for dt in typed.dtypes):
-        return
-    want_typed = scores(ref, typed)
-    close(m.decision_function(typed), want_typed, "typed frame", spec)
     pl = pytest.importorskip("polars")
     pa = pytest.importorskip("pyarrow")
-    for name, convert in [("polars", pl.from_pandas), ("arrow", pa.Table.from_pandas)]:
-        frame = converted(convert, typed)
-        if frame is not None:  # mixed object columns don't convert
-            close(m.decision_function(frame), want_typed, name, spec)
+    inferred = Xt.infer_objects()
+    frames = {
+        "inferred dtypes": inferred,
+        "nullable dtypes": Xt.convert_dtypes(),
+        "category dtypes": inferred.astype(
+            {c: "category" for c in columns if inferred[c].dtype.kind == "O"}
+        ),
+    }
+    for name, frame in frames.items():
+        if all(dt.kind == "O" for dt in frame.dtypes):
+            continue
+        compare(frame, f"frame with {name}")
+        for lib, convert in [("polars", pl.from_pandas), ("arrow", pa.Table.from_pandas)]:
+            converted_frame = converted(convert, frame)
+            if converted_frame is not None:  # mixed object columns don't convert
+                compare(converted_frame, f"{lib} from {name}", ref_X=frame)
+    if all(dt.kind in "biuf" for dt in inferred.dtypes):
+        compare(inferred.to_numpy(), "typed numpy array")
 
 
 def converted(convert: Any, frame: pd.DataFrame) -> Any:
@@ -400,3 +418,270 @@ def test_large_integer_codes_in_every_container() -> None:
             np.testing.assert_array_equal(
                 m.explain(Xt)[:, 0], want_na, err_msg=f"{name} with nulls"
             )
+
+
+def test_input_rules_match_interpret() -> None:
+    """Inputs that exercise interpret's rarer input rules, found by measuring which
+    of its prediction-time code our other comparisons never reach (see
+    scripts/oracle_coverage.py): each gives interpret's result, or both raise."""
+    import datetime
+    import enum
+    import uuid
+    from decimal import Decimal
+    from fractions import Fraction
+
+    pl = pytest.importorskip("polars")
+    pa = pytest.importorskip("pyarrow")
+    sp = pytest.importorskip("scipy.sparse")
+
+    cats = ["1", "0", "2", "2.5", "2.50", "2.0", "1/2", "a", "b", "True", "-3"]
+    cats += ["2024-01-02", "2024-01-02 00:00:00", "0.10000000149011612"]
+    cats += ["00000000-0000-0000-0000-000000000001", "1 days"]
+    rng = np.random.default_rng(0)
+    n = 4000
+    X = pd.DataFrame({"x": rng.normal(0, 3, n), "c": rng.choice(cats, n)})
+    y = rng.normal(size=n) + X["c"].map({c: i for i, c in enumerate(cats)}) * 0.3 + X["x"] * 0.2
+    ref = ExplainableBoostingRegressor(
+        feature_types=["continuous", "nominal"],
+        interactions=0,
+        n_jobs=1,
+        outer_bags=1,
+        max_rounds=300,
+    ).fit(X, y)
+    m = ebm_rs.Ebm.from_interpret(ref)
+
+    def check(name: str, X_in: Any, ref_in: Any = None) -> None:
+        try:
+            want: Any = scores(ref, X_in if ref_in is None else ref_in)
+        except Exception:  # interpret refuses it: ebm-rs must refuse it too
+            with pytest.raises((TypeError, ValueError, OverflowError)):
+                m.decision_function(X_in)
+            return
+        got = m.decision_function(X_in)
+        np.testing.assert_allclose(got, want, rtol=TOL, atol=TOL, err_msg=name)
+
+    class Text:
+        def __str__(self) -> str:
+            return "a"
+
+    class Plain:
+        pass
+
+    class Choice(enum.Enum):
+        A = "a"
+
+    objects: list[Any] = [
+        Decimal("2.50"),
+        Decimal("2"),
+        Decimal("2.0"),
+        Decimal("NaN"),
+        Decimal("-0"),
+        Fraction(1, 2),
+        datetime.datetime(2024, 1, 2),
+        datetime.date(2024, 1, 2),
+        pd.Timestamp("2024-01-02"),
+        uuid.UUID(int=1),
+        Text(),
+        Plain(),
+        Choice.A,
+        b"a",
+        b"1.5",
+        np.bytes_(b"2.5"),
+        complex(1, 2),
+        np.datetime64("2024-01-02"),
+        np.timedelta64(1, "D"),
+        np.str_("a"),
+        True,
+        np.bool_(False),
+        np.float32(0.1),
+        np.float16(2.5),
+        np.int8(-3),
+        np.uint64(2**64 - 1),
+        10**400,
+        -(10**18),
+    ]
+    for v in objects:
+        for col in ("c", "x"):
+            row = {"x": 0.5, "c": "a", col: v}
+            check(f"{col}={v!r}", pd.DataFrame([row], dtype=object))
+            check(f"{col}={v!r} as object array", np.array([[row["x"], row["c"]]], dtype=object))
+
+    for size in (5, 800):  # interpret switches implementation above 500 rows
+        xs = np.resize([0.5, 1.5, -2.0, 3.25, np.nan], size)
+        cs = np.resize(["1", "2", "a", "2.5", "zz"], size)
+        check(f"[{size}] str array", np.column_stack([xs.astype(str), cs]))
+        check(f"[{size}] bytes array", np.column_stack([xs.astype(str), cs]).astype("S"))
+        # No bools or float32 here: in a continuous object column that also holds
+        # text, interpret converts them to text ("True" -> unknown, "0.1"), unlike
+        # in other columns; ebm-rs reads each value the same way everywhere.
+        mixed_x = np.resize([0.5, "1.5", b"2", None, 7, Decimal("2.5")], size)
+        mixed_c = np.resize([1, "a", 2.0, np.float32(0.1), None, Decimal("2.50")], size)
+        check(
+            f"[{size}] mixed object array",
+            np.array(list(zip(mixed_x, mixed_c, strict=True)), dtype=object),
+        )
+        for dtype in ("bool", "int8", "int64", "uint64", "float16", "float32", "float64"):
+            values = np.column_stack([np.resize([0, 1, 2, -3, 1], size)] * 2)
+            check(f"[{size}] {dtype} array", values.astype(dtype))
+        mask = np.column_stack(
+            [np.resize([True, False, False], size), np.resize([False, True], size)]
+        )
+        floats = np.column_stack(
+            [np.resize([0.5, 1.5, 2.5], size), np.resize([1.0, 2.0, 0.0], size)]
+        )
+        check(f"[{size}] masked float array", np.ma.array(floats, mask=mask))
+        for dtype in ("bool", "int8", "int64", "uint64", "float16", "float32"):
+            check(f"[{size}] masked {dtype} array", np.ma.array(floats.astype(dtype), mask=mask))
+        strings = np.column_stack([xs.astype(str), cs])
+        check(f"[{size}] masked str array", np.ma.array(strings, mask=mask))
+        check(f"[{size}] masked object array", np.ma.array(strings.astype(object), mask=mask))
+        check(f"[{size}] masked array, nothing masked", np.ma.array(floats))
+        whole = np.column_stack([np.ones(size, bool), np.zeros(size, bool)])
+        for dtype in ("float64", "float32", "int64", "bool", "str", "object"):
+            values = (strings if dtype in ("str", "object") else floats).astype(dtype)
+            check(f"[{size}] {dtype} array, column 0 all masked", np.ma.array(values, mask=whole))
+            check(
+                f"[{size}] {dtype} array, column 1 all masked",
+                np.ma.array(values, mask=whole[:, ::-1]),
+            )
+        with_nan = floats.copy()
+        with_nan[::4, 0] = np.nan
+        check(f"[{size}] masked array with NaN", np.ma.array(with_nan, mask=mask))
+        check(
+            f"[{size}] masked float32 with NaN", np.ma.array(with_nan.astype("float32"), mask=mask)
+        )
+        check(
+            f"[{size}] object array, no missing",
+            np.column_stack([xs.astype(str), cs]).astype(object)[~np.isnan(xs)],
+        )
+        check(f"[{size}] complex array", floats.astype(complex))
+        frames = {
+            "nullable": pd.DataFrame(
+                {
+                    "x": pd.array(np.resize([1, None, 3], size), "Int64"),
+                    "c": pd.array(np.resize(["a", None, "1"], size), "string"),
+                }
+            ),
+            "boolean": pd.DataFrame(
+                {
+                    "x": pd.array(np.resize([0.5, None], size), "Float64"),
+                    "c": pd.array(np.resize([True, False, None], size), "boolean"),
+                }
+            ),
+            "categories": pd.DataFrame(
+                {
+                    "x": np.resize([0.5, 1.5], size),
+                    "c": pd.Categorical(np.resize(cats, size), categories=cats),
+                }
+            ),
+            "int categories": pd.DataFrame(
+                {
+                    "x": np.resize([0.5, 1.5], size),
+                    "c": pd.Categorical(np.resize([1, 2, -3, 7], size)),
+                }
+            ),
+            "float categories": pd.DataFrame(
+                {
+                    "x": np.resize([0.5, 1.5], size),
+                    "c": pd.Categorical(np.resize([1.0, 2.5, 0.1], size)),
+                }
+            ),
+            "datetime": pd.DataFrame(
+                {
+                    "x": np.resize([0.5, 1.5], size),
+                    "c": pd.to_datetime(np.resize(["2024-01-02", "2024-03-04"], size)),
+                }
+            ),
+        }
+        for name, frame in frames.items():
+            check(f"[{size}] {name} frame", frame)
+            for lib, convert in [("polars", pl.from_pandas), ("arrow", pa.Table.from_pandas)]:
+                converted_frame = converted(convert, frame)
+                if converted_frame is not None:
+                    check(f"[{size}] {name} {lib}", converted_frame, ref_in=frame)
+    dense = np.array([[0.5, 0.0], [0.0, 1.5], [np.nan, 2.0]])
+    check("sparse matrix", sp.csr_matrix(dense))
+
+    # pandas dtypes on the "other" feature type: text and categories on the
+    # continuous feature, numeric and boolean columns on the categorical one.
+    for size in (5, 800):
+        texts = np.resize(["0.5", " 1.5 ", "abc", None, "1e3", "-2"], size)
+        nums = np.resize([0.0, 1.0, 2.0, 2.5, -3.0, np.nan], size)
+        floats = pd.Series(nums)
+        x_cols: dict[str, Any] = {
+            "string": pd.array(texts, "string"),
+            "category of text": pd.Categorical(texts),
+            "category of floats": pd.Categorical(np.resize([0.5, 1.5, -2.0], size)),
+        }
+        for name, x_col in x_cols.items():
+            check(f"[{size}] x as {name}", pd.DataFrame({"x": x_col, "c": "a"}))
+        c_cols: dict[str, Any] = {
+            "float64": floats,
+            "float32": floats.astype("float32"),
+            "int64": pd.Series(np.resize([0, 1, 2, -3], size)),
+            "bool": pd.Series(np.resize([True, False], size)),
+            "Float64": floats.astype("Float64"),
+            "Int64": pd.array(np.resize([0, 1, None, -3], size), "Int64"),
+            "boolean": pd.array(np.resize([True, None, False], size), "boolean"),
+        }
+        for name, c_col in c_cols.items():
+            check(f"[{size}] c as {name}", pd.DataFrame({"x": 0.5, "c": c_col}))
+
+    # Containers of rows: rows as numpy, masked, pandas Series (interpret reads
+    # them by position, ignoring their labels) or one-row DataFrames, and 1-D
+    # input (one row, or one value per row for a one-feature model).
+    rows: list[list[Any]] = [[0.5, "a"], [1.5, Decimal("2.50")], [-2.0, None], [3.25, 7]]
+    shapes: dict[str, Any] = {
+        "numpy rows": [np.array(r, dtype=object) for r in rows],
+        "masked rows": [
+            np.ma.array(np.array(r, dtype=object), mask=[i == 0, i == 1])
+            for i, r in enumerate(rows)
+        ],
+        "Series rows": [pd.Series(r, dtype=object) for r in rows],
+        "labelled Series rows": [pd.Series(r, index=["x", "c"], dtype=object) for r in rows],
+        "reversed Series rows": [pd.Series(r[::-1], index=["c", "x"], dtype=object) for r in rows],
+        "one-row DataFrames": [pd.DataFrame([r], columns=["x", "c"], dtype=object) for r in rows],
+        "tuple of tuples": tuple(tuple(r) for r in rows),
+        "1-D object array": np.array(rows[0], dtype=object),
+        "flat list": list(rows[1]),
+    }
+    for name, X_in in shapes.items():
+        check(name, X_in)
+    check("generator", (r for r in rows), ref_in=rows)
+    ref_1 = ExplainableBoostingRegressor(
+        interactions=0, n_jobs=1, outer_bags=1, max_rounds=100
+    ).fit(X[["x"]], y)
+    m_1 = ebm_rs.Ebm.from_interpret(ref_1)
+    for name, X_in in {
+        "1-D floats": np.array([0.5, -2.0, 3.25]),
+        "flat list": [0.5, "1.5", None],
+    }.items():
+        np.testing.assert_allclose(
+            m_1.decision_function(X_in), scores(ref_1, X_in), rtol=TOL, atol=TOL, err_msg=name
+        )
+
+    # An ordinal feature given categories: exact, reordered, partial and extra.
+    levels = ["lo", "mid", "hi"]
+    Xo = pd.DataFrame({"o": rng.choice(levels, n)})
+    yo = Xo["o"].map({"lo": 0, "mid": 1, "hi": 2}) + rng.normal(size=n)
+    ref_o = ExplainableBoostingRegressor(
+        feature_types=[levels], interactions=0, n_jobs=1, outer_bags=1, max_rounds=200
+    ).fit(Xo, yo)
+    m_o = ebm_rs.Ebm.from_interpret(ref_o)
+    ordinal_values = ["lo", "hi", "mid", None, "zz"]
+    for name, cats_o in {
+        "exact": levels,
+        "reordered": ["hi", "lo", "mid"],
+        "partial": ["lo", "hi"],
+        "extra": [*levels, "zz"],
+    }.items():
+        for ordered in (False, True):
+            ordinal_col = pd.Categorical(
+                [v if v in cats_o else None for v in ordinal_values],
+                categories=cats_o,
+                ordered=ordered,
+            )
+            frame = pd.DataFrame({"o": ordinal_col})
+            want = scores(ref_o, frame)
+            got = m_o.decision_function(frame)
+            np.testing.assert_allclose(got, want, rtol=TOL, atol=TOL, err_msg=f"ordinal {name}")

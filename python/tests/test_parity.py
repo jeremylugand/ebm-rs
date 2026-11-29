@@ -369,12 +369,20 @@ def test_errors():
         m.predict_one({"color": "red"})
     with pytest.raises(ValueError, match="5 features"):
         m.predict_proba(np.zeros((2, 3)))
+    # 1-D input is one row when the model has several features, as in interpret.
+    close(m.predict_proba(np.zeros(5)), m.predict_proba(np.zeros((1, 5))))
+    with pytest.raises(ValueError, match="5 features"):
+        m.predict_proba(np.zeros(3))
     with pytest.raises(ValueError, match="2-D"):
-        m.predict_proba(np.zeros(5))
+        m.predict_proba(np.zeros((2, 2, 2)))
     with pytest.raises(ValueError, match="5 features"):
         m.predict_one([1.0, "red"])
+    # An object without its own __str__ is refused on a categorical feature, as
+    # interpret does; on a continuous one it's unparseable, so in the unknown bin.
     with pytest.raises(TypeError, match="unsupported value"):
-        m.predict_one([object(), "red", 1.0, 10, "S"])
+        m.predict_one([40.0, object(), 1.0, 10, "S"])
+    unknown = m.decision_function_one([40.0, "red", "not a number", 10, "S"])
+    assert m.decision_function_one([40.0, "red", object(), 10, "S"]) == unknown
     with pytest.raises(ValueError, match="classification"):
         Case("regression").model.predict_proba([[40.0, "red", 1.0, 10, "S"]])
     with pytest.raises(ValueError, match="invalid JSON"):

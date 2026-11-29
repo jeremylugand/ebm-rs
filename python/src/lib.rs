@@ -24,7 +24,9 @@ use ebm::{ClassLabel, Column, Ebm, FeatureKind, Link, Prediction, Task, Value};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{
+    PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySequence, PySet, PyString, PyTuple,
+};
 use pyo3_arrow::PyTable;
 
 fn value_error(e: impl std::fmt::Display) -> PyErr {
@@ -63,66 +65,131 @@ enum Output {
     Classes(Vec<i64>),
 }
 
-/// Convert one Python value. Strings are borrowed from the Python object, so
-/// `obj` must outlive the returned value.
-fn to_value<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<Value<'a>> {
+/// A Python value read for one feature: a plain value (borrowing the Python
+/// string, if any), or text made from an object, owned.
+enum Read<'a> {
+    Value(Value<'a>),
+    Text(String),
+}
+
+impl Read<'_> {
+    fn value(&self) -> Value<'_> {
+        match self {
+            Read::Value(v) => *v,
+            Read::Text(s) => Value::Text(s),
+        }
+    }
+}
+
+/// Read one Python value for a feature the way interpret does:
+/// * `None`, `pd.NA`, `pd.NaT` are missing; strings are text; Python and numpy
+///   floats are numbers; Python and numpy ints (and bools) are exact integers.
+/// * bytes are ASCII text, as numpy's conversion to str requires.
+/// * Any other object is, for a categorical feature, its `str()` (interpret
+///   refuses containers and objects without their own `__str__`), and for a
+///   continuous feature `float(obj)`, or else its `str()` parsed as a number.
+///   So `Decimal("2.50")` is the category "2.50" but the number 2.5.
+/// * Containers (lists, tuples, dicts, sets, ...) are refused for any feature.
+fn read_value<'a>(obj: &'a Bound<'_, PyAny>, categorical: bool) -> PyResult<Read<'a>> {
+    let plain = |v| Ok(Read::Value(v));
     if obj.is_none() {
-        return Ok(Value::Missing);
+        return plain(Value::Missing);
     }
     if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(Value::Text(s.to_str()?));
+        return plain(Value::Text(s.to_str()?));
     }
     if let Ok(f) = obj.cast::<PyFloat>() {
-        return Ok(Value::Number(f.value()));
+        return plain(Value::Number(f.value()));
     }
-    // Integers stay exact (bool is an int: True is 1). Beyond i128, a float.
+    // Integers stay exact (bool is an int: True is 1). Beyond i128: their
+    // digits for a categorical feature, else a float (OverflowError past ~1e308,
+    // as in interpret).
     if obj.cast::<PyInt>().is_ok() {
-        return Ok(match obj.extract::<i128>() {
-            Ok(n) => Value::Integer(n),
-            Err(_) => Value::Number(obj.extract::<f64>()?),
-        });
+        return match obj.extract::<i128>() {
+            Ok(n) => plain(Value::Integer(n)),
+            Err(_) if categorical => Ok(Read::Text(obj.str()?.to_str()?.to_owned())),
+            Err(_) => plain(Value::Number(obj.extract::<f64>()?)),
+        };
     }
-    // numpy integer scalars, then other number-likes (numpy floats, ...).
-    if is_numpy_integer(obj)
-        && let Ok(n) = obj.extract::<i128>()
-    {
-        return Ok(Value::Integer(n));
-    }
-    if let Ok(x) = obj.extract::<f64>() {
-        return Ok(Value::Number(x));
-    }
-    // pandas.NA and pandas.NaT.
     let ty = obj.get_type();
     let name = ty.name()?;
-    if name == "NAType" || name == "NaTType" {
-        return Ok(Value::Missing);
+    let name = name.to_str()?;
+    let numpy = ty
+        .module()
+        .is_ok_and(|m| m.to_str().is_ok_and(|m| m == "numpy"));
+    if numpy
+        && (name.starts_with("int") || name.starts_with("uint"))
+        && let Ok(n) = obj.extract::<i128>()
+    {
+        return plain(Value::Integer(n));
     }
-    if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+    if numpy
+        && ["float", "half", "single", "double", "longdouble", "bool"]
+            .iter()
+            .any(|p| name.starts_with(p))
+    {
+        return plain(Value::Number(obj.extract::<f64>()?));
+    }
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return match std::str::from_utf8(b.as_bytes()) {
+            Ok(text) if text.is_ascii() => Ok(Read::Text(text.to_owned())),
+            _ => Err(PyValueError::new_err(
+                "bytes values must be ASCII (as in interpret, which converts them with numpy)",
+            )),
+        };
+    }
+    if name == "NAType" || name == "NaTType" {
+        return plain(Value::Missing);
+    }
+    if obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyTuple>()
+        || obj.is_instance_of::<PyDict>()
+        || obj.is_instance_of::<PySet>()
+        || obj.is_instance_of::<PyFrozenSet>()
+        || ["range", "bytearray", "memoryview"].contains(&name)
+    {
         return Err(PyTypeError::new_err(format!(
             "unsupported value of type '{name}': expected a number, a string or None \
              (each column must be 1-D, and each row a flat sequence)"
         )));
     }
-    Err(PyTypeError::new_err(format!(
-        "unsupported value of type '{name}': expected a number, a string or None"
-    )))
+    if categorical {
+        // interpret converts these numpy scalars with str() before refusing
+        // containers (numpy scalars define __getitem__).
+        if numpy && (name == "datetime64" || name == "timedelta64") {
+            return Ok(Read::Text(obj.str()?.to_str()?.to_owned()));
+        }
+        let refused = name == "complex"
+            || name == "ellipsis"
+            || ty.hasattr("__iter__")?
+            || ty.hasattr("__getitem__")?
+            || ty.hasattr("__contains__")?
+            || ty
+                .getattr("__str__")?
+                .is(&obj.py().get_type::<PyAny>().getattr("__str__")?);
+        if refused {
+            return Err(PyTypeError::new_err(format!(
+                "unsupported value of type '{name}' for a categorical feature: \
+                 interpret refuses containers and objects without their own __str__"
+            )));
+        }
+        return Ok(Read::Text(obj.str()?.to_str()?.to_owned()));
+    }
+    if numpy && name == "timedelta64" {
+        return Err(PyTypeError::new_err(
+            "a numpy timedelta64 can't be a continuous value (interpret refuses it too)",
+        ));
+    }
+    if let Ok(x) = obj.extract::<f64>() {
+        return plain(Value::Number(x));
+    }
+    Ok(Read::Text(obj.str()?.to_str()?.to_owned()))
 }
 
 fn not_rows() -> PyErr {
     PyValueError::new_err(
         "expected a list of rows (rows x features); use the *_one methods for a single row",
     )
-}
-
-/// Whether `obj` is a numpy integer scalar (`np.int64`, `np.uint8`, ...).
-fn is_numpy_integer(obj: &Bound<'_, PyAny>) -> bool {
-    let ty = obj.get_type();
-    ty.module()
-        .is_ok_and(|m| m.to_str().is_ok_and(|m| m == "numpy"))
-        && ty.name().is_ok_and(|n| {
-            n.to_str()
-                .is_ok_and(|n| n.starts_with("int") || n.starts_with("uint"))
-        })
 }
 
 /// The scored model, shared by every Python thread.
@@ -151,7 +218,37 @@ impl Model {
         prepared: &[Prepared<'_>],
         parallel: bool,
     ) -> PyResult<Py<PyAny>> {
-        let columns: Vec<Column> = prepared.iter().map(Prepared::as_column).collect();
+        // Values borrow the text owned by their Read, so collect them first.
+        let values: Vec<Vec<Value<'_>>> = prepared
+            .iter()
+            .map(|p| match p {
+                Prepared::Codes(_, reads) | Prepared::Objects(ObjectColumn::Values(reads)) => {
+                    reads.iter().map(Read::value).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        let columns: Vec<Column> = prepared
+            .iter()
+            .zip(&values)
+            .map(|(p, values)| match p {
+                Prepared::Numbers(v) => Column::Numbers(v),
+                Prepared::Integers(v, missing) => Column::Integers {
+                    values: v,
+                    missing: *missing,
+                },
+                Prepared::Codes(codes, _) => Column::Codes {
+                    codes,
+                    categories: values,
+                },
+                Prepared::Objects(ObjectColumn::Numbers(v)) => Column::Numbers(v),
+                Prepared::Objects(ObjectColumn::Integers(v, missing)) => Column::Integers {
+                    values: v,
+                    missing: missing.as_deref(),
+                },
+                Prepared::Objects(ObjectColumn::Values(_)) => Column::Values(values),
+            })
+            .collect();
         let n = columns.first().map_or(0, Column::len);
         let out = py
             .detach(|| self.run(op, &columns, parallel))
@@ -205,8 +302,20 @@ impl Model {
         f: impl FnOnce(&[Value<'_>]) -> PyResult<T>,
     ) -> PyResult<T> {
         let items = self.row(row)?;
-        let values = items.iter().map(to_value).collect::<PyResult<Vec<_>>>()?;
+        let reads = items
+            .iter()
+            .enumerate()
+            .map(|(j, o)| read_value(o, self.categorical(j)))
+            .collect::<PyResult<Vec<_>>>()?;
+        let values: Vec<Value<'_>> = reads.iter().map(Read::value).collect();
         f(&values)
+    }
+
+    /// Whether feature `j` is nominal or ordinal.
+    fn categorical(&self, j: usize) -> bool {
+        self.inner
+            .feature_kind(j)
+            .is_some_and(|k| k != FeatureKind::Continuous)
     }
 
     fn scores_to_py(&self, py: Python<'_>, scores: &[f64]) -> PyResult<Py<PyAny>> {
@@ -299,27 +408,8 @@ impl Model {
 enum Prepared<'a> {
     Numbers(&'a [f64]),
     Integers(&'a [i64], Option<&'a [bool]>),
-    Codes(&'a [i32], Vec<Value<'a>>),
+    Codes(&'a [i32], Vec<Read<'a>>),
     Objects(ObjectColumn<'a>),
-}
-
-impl Prepared<'_> {
-    fn as_column(&self) -> Column<'_> {
-        match self {
-            Prepared::Numbers(v) => Column::Numbers(v),
-            Prepared::Integers(values, missing) => Column::Integers {
-                values,
-                missing: *missing,
-            },
-            Prepared::Codes(codes, categories) => Column::Codes { codes, categories },
-            Prepared::Objects(ObjectColumn::Numbers(v)) => Column::Numbers(v),
-            Prepared::Objects(ObjectColumn::Integers(values, missing)) => Column::Integers {
-                values,
-                missing: missing.as_deref(),
-            },
-            Prepared::Objects(ObjectColumn::Values(v)) => Column::Values(v),
-        }
-    }
 }
 
 /// A column of Python objects, converted value by value. When every value is
@@ -329,10 +419,13 @@ impl Prepared<'_> {
 enum ObjectColumn<'a> {
     Numbers(Vec<f64>),
     Integers(Vec<i64>, Option<Vec<bool>>),
-    Values(Vec<Value<'a>>),
+    Values(Vec<Read<'a>>),
 }
 
-fn object_column<'a>(items: &'a [Bound<'_, PyAny>]) -> PyResult<ObjectColumn<'a>> {
+fn object_column<'a>(
+    items: &'a [Bound<'_, PyAny>],
+    categorical: bool,
+) -> PyResult<ObjectColumn<'a>> {
     if items
         .iter()
         .all(|o| o.is_none() || o.cast::<PyFloat>().is_ok())
@@ -366,7 +459,10 @@ fn object_column<'a>(items: &'a [Bound<'_, PyAny>]) -> PyResult<ObjectColumn<'a>
         }
     }
     Ok(ObjectColumn::Values(
-        items.iter().map(to_value).collect::<PyResult<_>>()?,
+        items
+            .iter()
+            .map(|o| read_value(o, categorical))
+            .collect::<PyResult<_>>()?,
     ))
 }
 
@@ -436,11 +532,23 @@ impl ArrowCol<'_> {
     }
 }
 
-fn arrow_strings(arr: &dyn Array) -> Option<Vec<Option<&str>>> {
+/// Text and binary Arrow arrays as text; binary values must be ASCII, as for
+/// Python bytes. `None` if the array holds neither.
+fn arrow_strings(arr: &dyn Array) -> Option<Result<Vec<Option<&str>>, String>> {
+    fn ascii(b: Option<&[u8]>) -> Result<Option<&str>, String> {
+        b.map(|b| match std::str::from_utf8(b) {
+            Ok(s) if s.is_ascii() => Ok(s),
+            _ => Err("binary values must be ASCII, as for Python bytes".to_string()),
+        })
+        .transpose()
+    }
     Some(match arr.data_type() {
-        DataType::Utf8 => arr.as_string::<i32>().iter().collect(),
-        DataType::LargeUtf8 => arr.as_string::<i64>().iter().collect(),
-        DataType::Utf8View => arr.as_string_view().iter().collect(),
+        DataType::Utf8 => Ok(arr.as_string::<i32>().iter().collect()),
+        DataType::LargeUtf8 => Ok(arr.as_string::<i64>().iter().collect()),
+        DataType::Utf8View => Ok(arr.as_string_view().iter().collect()),
+        DataType::Binary => arr.as_binary::<i32>().iter().map(ascii).collect(),
+        DataType::LargeBinary => arr.as_binary::<i64>().iter().map(ascii).collect(),
+        DataType::BinaryView => arr.as_binary_view().iter().map(ascii).collect(),
         _ => return None,
     })
 }
@@ -490,7 +598,9 @@ fn arrow_integer_values(arr: &dyn Array) -> Result<Vec<Value<'static>>, String> 
 fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, String> {
     let arr = arr.as_ref();
     if let Some(texts) = arrow_strings(arr) {
-        return Ok(ArrowCol::Texts(texts));
+        return Ok(ArrowCol::Texts(
+            texts.map_err(|e| format!("column '{name}': {e}"))?,
+        ));
     }
     match arr.data_type() {
         DataType::Dictionary(_, value_type) => {
@@ -504,6 +614,7 @@ fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, Stri
             let values = dict.values().as_ref();
             let categories = if let Some(texts) = arrow_strings(values) {
                 texts
+                    .map_err(|e| format!("column '{name}': {e}"))?
                     .into_iter()
                     .map(|t| t.map_or(Value::Missing, Value::Text))
                     .collect()
@@ -705,7 +816,9 @@ impl Model {
 
         let prepared = specs
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(j, s)| {
+                let categorical = self.categorical(j);
                 Ok(match s {
                     Spec::Numbers(a) => Prepared::Numbers(a.as_slice().map_err(value_error)?),
                     Spec::Integers(a, mask) => Prepared::Integers(
@@ -716,9 +829,11 @@ impl Model {
                     ),
                     Spec::Codes(codes, cats) => Prepared::Codes(
                         codes.as_slice().map_err(value_error)?,
-                        cats.iter().map(to_value).collect::<PyResult<_>>()?,
+                        cats.iter()
+                            .map(|o| read_value(o, categorical))
+                            .collect::<PyResult<_>>()?,
                     ),
-                    Spec::Values(items) => Prepared::Objects(object_column(items)?),
+                    Spec::Values(items) => Prepared::Objects(object_column(items, categorical)?),
                 })
             })
             .collect::<PyResult<Vec<_>>>()?;
@@ -769,7 +884,8 @@ impl Model {
         }
         let prepared = columns
             .iter()
-            .map(|c| object_column(c).map(Prepared::Objects))
+            .enumerate()
+            .map(|(j, c)| object_column(c, self.categorical(j)).map(Prepared::Objects))
             .collect::<PyResult<Vec<_>>>()?;
         self.score_prepared(py, op, &prepared, parallel)
     }

@@ -34,7 +34,7 @@ Changelog = "https://github.com/jeremylugand/ebm-rs/blob/main/CHANGELOG.md"
 # For working on ebm-rs only; not published with the package.
 # Install with `pip install --group python/pyproject.toml:dev` (pip 25.1+)
 # or `uv pip install --group python/pyproject.toml:dev`.
-test = ["pytest", "hypothesis", "pandas", "polars", "pyarrow"]
+test = ["pytest", "hypothesis", "pandas", "polars", "pyarrow", "scipy"]
 interpret = ["interpret-core"] # for the tests against interpret; skipped without it
 lint = ["ruff", "mypy", "pandas-stubs", "numpy", "pytest", "hypothesis", "polars"]
 coverage = [

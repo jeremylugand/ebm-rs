@@ -74,6 +74,13 @@ Robustness checks:
   broke this, and checking it needs no expected values.
 - The random-model test also scores each model through every input type (lists,
   one-row batches, dicts, numpy, typed pandas, polars, Arrow) against `interpret`.
+- Oracle coverage: `EBM_ORACLE_COVERAGE=.oracle.cov pytest python/tests`, then
+  `python scripts/oracle_coverage.py .oracle.cov --details`, measures which of
+  `interpret`'s prediction-time input code our comparisons reach, and lists every
+  line never run: each is a rule of `interpret`'s never compared with ebm-rs. The
+  weekly workflow fails if this drops below a floor (new `interpret` rules, or tests
+  that stopped reaching some). `test_input_rules_match_interpret` holds the cases
+  added from it.
 - The release workflow runs all of these, including the comparisons with
   `interpret`, on every built wheel, and fails if any test is skipped.
 - `fuzz/` holds [cargo-fuzz](https://rust-fuzz.github.io/book/) targets for the

@@ -68,6 +68,16 @@ Integers stay exact (Python and numpy ints, and integer columns of every input t
 so on a categorical feature an ID-like code such as `12345678901234567` finds its
 category the way it does in `interpret`, even past the range where floats are exact.
 
+### Known differences with interpret
+
+ebm-rs reads each value the same way whatever the other rows hold. `interpret`
+doesn't quite: in a continuous column of a numpy object array that also contains
+text, it converts every value to text first, so `True` becomes `"True"` (unknown
+bin, instead of 1) and `np.float32(0.1)` becomes `"0.1"` (instead of its exact
+value). ebm-rs reads them as 1 and as the exact value. Lists, tuples, dicts and sets
+are refused as values for any feature; `interpret` refuses them on categorical
+features and scores them as unknown on continuous ones.
+
 ## Speed
 
 Batch methods release the GIL. With `parallel=True` (the default) they use every core

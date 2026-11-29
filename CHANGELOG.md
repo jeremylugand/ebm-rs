@@ -17,9 +17,31 @@ All notable changes to this project are listed here. The format follows
   pandas object columns (100k rows, Apple M5). Typed inputs are unchanged.
 - Python: a nested list inside a list or dict column raises `TypeError` (was
   `ValueError`), still saying each column must be 1-D.
+- Python: values that are neither numbers nor strings are read the way
+  `interpret` reads them, depending on the feature: on a categorical feature, an
+  object's text (`str(x)`); on a continuous one, `float(x)`, or else its text parsed
+  as a number. So an object that isn't a number scores as unknown on a continuous
+  feature (it raised `TypeError`), as in `interpret`.
+- Python: 1-D input (a 1-D array or a flat list) is one row, or one value per row
+  for a model with one feature, as in `interpret` (it raised `ValueError`).
 
 ### Fixed
 
+Found by measuring which of `interpret`'s prediction-time input rules our
+comparisons never exercised, then comparing each:
+
+- Python: numpy masked arrays ignored their mask: masked entries were scored as
+  their underlying values. They are now missing.
+- Python: `Decimal` and `Fraction` values on a categorical feature were converted
+  to floats (`Decimal("2.50")` matched the category `"2.5"`); they now match their
+  text (`"2.50"`, `"1/2"`), as in `interpret`.
+- Python: bytes (Python, numpy, and Arrow/polars binary columns), `datetime`,
+  `date`, `pd.Timestamp`, `UUID`, numpy `datetime64`/`timedelta64` and other objects
+  with their own `__str__` raised `TypeError`; they are read as in `interpret`.
+  Integers too large for 128 bits match their digits on a categorical feature.
+- Python: scipy sparse matrices, and lists whose rows are numpy arrays, masked
+  arrays, pandas Series (by position, as in `interpret`) or one-row DataFrames,
+  raised errors; they are now read as in `interpret`.
 - Python: a polars DataFrame with an all-null column (polars dtype `Null`, such as
   a one-row request with a missing feature) raised `TypeError` from the Arrow C
   interface. Such columns now score as missing.

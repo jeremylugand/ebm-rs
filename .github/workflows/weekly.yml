@@ -10,6 +10,10 @@ name: Weekly checks
 # - fuzz: each cargo-fuzz target for 20 minutes, continuing from last week's
 #   corpus. A crashing input is uploaded as an artifact.
 # - mutants: cargo-mutants on the core crate; every mutant must be caught.
+# - oracle-coverage: which of interpret's prediction-time input code our
+#   comparisons reach (scripts/oracle_coverage.py), with the newest interpret.
+#   A drop below the floor means new interpret rules, or tests that stopped
+#   reaching some; the report lists every rule never compared.
 
 on:
   schedule:
@@ -52,6 +56,30 @@ jobs:
       - run: pytest python/tests/test_robustness.py --hypothesis-show-statistics
         env:
           HYPOTHESIS_PROFILE: thorough
+
+  oracle-coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          cache-dependency-glob: python/pyproject.toml
+      - run: uv pip install ./python coverage --group python/pyproject.toml:test --group python/pyproject.toml:interpret --upgrade
+      - name: Record which of interpret's prediction code our comparisons reach
+        run: EBM_ORACLE_COVERAGE=.oracle.cov pytest python/tests -q
+      - name: Report, and fail below the floor
+        run: |
+          python scripts/oracle_coverage.py .oracle.cov --details > oracle-coverage.txt || true
+          python scripts/oracle_coverage.py .oracle.cov --fail-under 40
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: oracle-coverage
+          path: oracle-coverage.txt
 
   fuzz:
     runs-on: ubuntu-latest

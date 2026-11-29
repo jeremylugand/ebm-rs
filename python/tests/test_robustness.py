@@ -408,16 +408,28 @@ def test_a_rows_score_does_not_depend_on_other_rows(
         ("polars", _converted(pl.from_pandas, typed)),
         ("arrow", _converted(lambda t: pa.Table.from_pandas(t, preserve_index=False), typed)),
     ]:
-        if frame is not None:
+        if frame is not None and _keeps_types(typed, frame):
             got = m.decision_function(frame)
             assert same(got[position], want), f"{kind} frame"
             one = m.decision_function(frame.slice(position, 1))
             assert same(one, [want]), f"{kind} slice"
 
 
+def _keeps_types(typed: Any, frame: Any) -> bool:
+    """Whether converting to Arrow/polars kept text as text: both make a column
+    mixing str and bytes binary, encoding the text, which changes the values."""
+    for name in typed.columns:
+        dtype = str(
+            frame.schema.field(name).type if hasattr(frame.schema, "field") else frame.schema[name]
+        )
+        if "binary" in dtype.lower() and any(isinstance(v, str) for v in typed[name]):
+            return False
+    return True
+
+
 def _converted(convert: Any, frame: Any) -> Any:
     """`convert(frame)`, or None if the frame doesn't convert."""
     try:
         return convert(frame)
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError, NotImplementedError):
         return None
