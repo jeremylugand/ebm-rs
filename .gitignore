@@ -8,3 +8,9 @@ __pycache__/
 # Coverage output
 .coverage
 *.profraw
+
+# cargo-fuzz output
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage

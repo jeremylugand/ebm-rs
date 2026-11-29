@@ -50,13 +50,25 @@ cargo test && cargo test --no-default-features
 `python/tests/test_random_models.py` trains random models with `interpret` (random
 tasks, feature types, binning, interactions and class labels) and checks that ebm-rs
 gives the same outputs, including on binning edge cases. CI runs a fixed set of 200
-models on every push, and a weekly workflow (`random-models.yml`) runs 10,000 fresh
+models on every push, and a weekly workflow (`weekly.yml`) runs 10,000 fresh
 ones against the newest `interpret`. On failure, Hypothesis prints the smallest
 failing model and a `@reproduce_failure` line to replay it. To run more locally:
 
 ```bash
 HYPOTHESIS_PROFILE=thorough .venv/bin/pytest python/tests/test_random_models.py
 ```
+
+Robustness checks:
+
+- `python/tests/test_robustness.py` feeds arbitrary Python values to the bindings
+  in every container type: they must score or raise an ordinary Python error, never
+  panic, and agree across containers. It also scores from 16 threads at once.
+- `fuzz/` holds [cargo-fuzz](https://rust-fuzz.github.io/book/) targets for the
+  loader, binning and scoring consistency. CI fuzzes each for 60 seconds; the weekly
+  workflow for 20 minutes. See [fuzz/README.md](fuzz/README.md).
+- Mutation testing with [cargo-mutants](https://mutants.rs) runs weekly and must
+  catch every mutant (`cargo mutants -p ebm`; skipped functions are listed with
+  reasons in `.cargo/mutants.toml`).
 
 CI also measures line coverage and fails if it drops below the floors set in the
 `coverage` job of [`.github/workflows/ci.yml`](.github/workflows/ci.yml). To see it

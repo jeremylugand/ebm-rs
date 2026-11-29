@@ -1,10 +1,15 @@
-name: Random models
+name: Weekly checks
 
-# Weekly, compare ebm-rs with interpret on 10,000 freshly drawn random models
-# (python/tests/test_random_models.py), using the newest interpret release.
-# Every push already runs a fixed set of 200 in CI; this explores further and
-# catches changes in new interpret releases. A failure prints the smallest
-# failing model and a line to reproduce it.
+# Longer robustness checks than CI can afford on every push. GitHub emails the
+# repository owner when a scheduled run fails.
+#
+# - random-models: 10,000 freshly drawn random models compared with the newest
+#   interpret release (python/tests/test_random_models.py).
+# - robustness: 20,000 random inputs to the Python bindings, which must score
+#   or raise a normal Python error, never panic (python/tests/test_robustness.py).
+# - fuzz: each cargo-fuzz target for 20 minutes, continuing from last week's
+#   corpus. A crashing input is uploaded as an artifact.
+# - mutants: cargo-mutants on the core crate; every mutant must be caught.
 
 on:
   schedule:
@@ -15,7 +20,7 @@ permissions:
   contents: read
 
 jobs:
-  thorough:
+  random-models:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -31,3 +36,65 @@ jobs:
       - run: pytest python/tests/test_random_models.py --hypothesis-show-statistics
         env:
           HYPOTHESIS_PROFILE: thorough
+
+  robustness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          cache-dependency-glob: python/pyproject.toml
+      - run: uv pip install ./python --group python/pyproject.toml:test
+      - run: pytest python/tests/test_robustness.py --hypothesis-show-statistics
+        env:
+          HYPOTHESIS_PROFILE: thorough
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [load_json, binning, consistency]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: actions/cache@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Seed the loader corpus with the fixture models
+        if: matrix.target == 'load_json'
+        run: mkdir -p fuzz/corpus/load_json && cp tests/fixtures/*.model.json fuzz/corpus/load_json/
+      - name: Fuzz for 20 minutes
+        working-directory: fuzz
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=1200 -max_len=65536
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/
+
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      - run: cargo mutants -p ebm --jobs 2 --timeout 300
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants.out
+          path: mutants.out/

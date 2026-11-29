@@ -33,6 +33,7 @@ required-features = ["parallel"]
 
 [workspace]
 members = [".", "python"]
+exclude = ["fuzz"]
 
 [profile.release]
 strip = true

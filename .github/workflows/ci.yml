@@ -87,6 +87,28 @@ jobs:
           cargo llvm-cov report --workspace --fail-under-lines "$RUST_MIN_LINES" || status=1
           exit $status
 
+  fuzz:
+    name: fuzz (60 s per target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - run: mkdir -p fuzz/corpus/load_json && cp tests/fixtures/*.model.json fuzz/corpus/load_json/
+      - name: Fuzz each target
+        working-directory: fuzz
+        run: |
+          for target in load_json binning consistency; do
+            cargo fuzz run "$target" -- -max_total_time=60 -max_len=65536
+          done
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-crash
+          path: fuzz/artifacts/
+
   python-lint:
     runs-on: ubuntu-latest
     steps:
