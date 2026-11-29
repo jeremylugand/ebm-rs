@@ -36,7 +36,7 @@ Changelog = "https://github.com/jeremylugand/ebm-rs/blob/main/CHANGELOG.md"
 # or `uv pip install --group python/pyproject.toml:dev`.
 test = ["pytest", "hypothesis", "pandas", "polars", "pyarrow", "scipy"]
 interpret = ["interpret-core"] # for the tests against interpret; skipped without it
-lint = ["ruff", "mypy", "pandas-stubs", "numpy", "pytest", "hypothesis", "polars"]
+lint = ["ruff", "mypy", "pandas-stubs", "numpy", "pytest", "hypothesis", "polars", "coverage"]
 coverage = [
     "maturin",
     "pytest-cov",
