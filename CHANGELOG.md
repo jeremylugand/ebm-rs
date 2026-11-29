@@ -6,6 +6,8 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
 ### Fixed
 
 - Python: a list of rows (or a dict of lists) mixing floats with integers of 10^16
@@ -63,6 +65,7 @@ First release.
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
 
-[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jeremylugand/ebm-rs/releases/tag/v0.1.0
