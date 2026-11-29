@@ -37,3 +37,6 @@ exclude = ["fuzz"]
 
 [profile.release]
 strip = true
+# One codegen unit: the hot binning loop's speed otherwise depends on how the
+# crate happens to be split into units (measured: up to 20% either way).
+codegen-units = 1
