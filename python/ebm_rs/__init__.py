@@ -165,6 +165,9 @@ class Ebm:
             return self._model.score_columns(op, self._numpy_specs(X), parallel)
         if isinstance(X, Mapping):
             return self._model.score_columns(op, self._mapping_specs(X), parallel)
+        if isinstance(X, (list, tuple)):
+            # Value by value, as single rows: numpy would infer one type for all.
+            return self._model.score_rows(op, X, parallel)
         if hasattr(X, "__arrow_c_stream__"):
             return self._model.score_arrow(op, X, parallel)
         if hasattr(X, "__arrow_c_array__"):  # a single record batch, from any Arrow library
@@ -173,7 +176,9 @@ class Ebm:
             return self._model.score_arrow(op, pa.table(X), parallel)
         if type(X).__name__ == "LazyFrame":
             raise TypeError("call .collect() on the polars LazyFrame first")
-        return self._model.score_columns(op, self._numpy_specs(_as_array(X)), parallel)
+        if hasattr(X, "__array__"):  # array-likes with their own dtype
+            return self._model.score_columns(op, self._numpy_specs(np.asarray(X)), parallel)
+        return self._model.score_rows(op, list(X), parallel)
 
     def _numpy_specs(self, X: np.ndarray) -> list[_Spec]:
         if X.ndim != 2:
@@ -197,7 +202,13 @@ class Ebm:
         for name in self.feature_names:
             if name not in X:
                 raise KeyError(f"input has no column named {name!r}")
-            specs.append(_array_spec(X[name]))
+            col = X[name]
+            # Arrays keep their typed fast paths; anything else goes value by
+            # value, since numpy would infer one type for all of a list's values.
+            if isinstance(col, np.ndarray) or hasattr(col, "__array__"):
+                specs.append(_array_spec(col))
+            else:
+                specs.append(("values", list(col)))
         return specs
 
     def _pandas_specs(self, df: Any) -> list[_Spec]:
@@ -242,21 +253,6 @@ class Ebm:
         return specs
 
 
-def _as_array(values: Any) -> np.ndarray:
-    """``np.asarray``, except that Python sequences keep their values as objects
-    where numpy would change them: it turns ``[10.0, "red"]`` into the strings
-    ``["10.0", "red"]``, and ``[0.5, 2**53 + 1]`` into floats, which can't hold
-    integers of 2^53 and more exactly."""
-    arr = np.asarray(values)
-    if isinstance(values, np.ndarray):
-        return arr
-    if arr.dtype.kind in "US" or (
-        arr.dtype.kind == "f" and arr.size and np.nanmax(np.abs(arr), initial=0) >= 2.0**53
-    ):
-        arr = np.asarray(values, dtype=object)
-    return arr
-
-
 _I64_MAX = np.iinfo(np.int64).max
 
 
@@ -269,7 +265,7 @@ def _integer_spec(arr: np.ndarray) -> _Spec:
 
 
 def _array_spec(values: Any) -> _Spec:
-    arr = _as_array(values)
+    arr = np.asarray(values)
     if arr.ndim != 1:
         raise ValueError("each column must be 1-D")
     if arr.dtype.kind in "iu":

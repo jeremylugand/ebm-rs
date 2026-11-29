@@ -24,7 +24,7 @@ use ebm::{ClassLabel, Column, Ebm, FeatureKind, Link, Prediction, Task, Value};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple};
 use pyo3_arrow::PyTable;
 
 fn value_error(e: impl std::fmt::Display) -> PyErr {
@@ -97,9 +97,21 @@ fn to_value<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<Value<'a>> {
     if name == "NAType" || name == "NaTType" {
         return Ok(Value::Missing);
     }
+    if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+        return Err(PyTypeError::new_err(format!(
+            "unsupported value of type '{name}': expected a number, a string or None \
+             (each column must be 1-D, and each row a flat sequence)"
+        )));
+    }
     Err(PyTypeError::new_err(format!(
         "unsupported value of type '{name}': expected a number, a string or None"
     )))
+}
+
+fn not_rows() -> PyErr {
+    PyValueError::new_err(
+        "expected a list of rows (rows x features); use the *_one methods for a single row",
+    )
 }
 
 /// Whether `obj` is a numpy integer scalar (`np.int64`, `np.uint8`, ...).
@@ -131,6 +143,22 @@ fn class_to_py(py: Python<'_>, c: &ClassLabel) -> PyResult<Py<PyAny>> {
 }
 
 impl Model {
+    /// Score prepared columns without the GIL and shape the result.
+    fn score_prepared(
+        &self,
+        py: Python<'_>,
+        op: Op,
+        prepared: &[Prepared<'_>],
+        parallel: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let columns: Vec<Column> = prepared.iter().map(Prepared::as_column).collect();
+        let n = columns.first().map_or(0, Column::len);
+        let out = py
+            .detach(|| self.run(op, &columns, parallel))
+            .map_err(value_error)?;
+        self.to_numpy(py, op, out, n)
+    }
+
     fn new(py: Python<'_>, ebm: Ebm) -> PyResult<Self> {
         let classes = match ebm.task() {
             Task::Classification { classes } => classes
@@ -265,6 +293,81 @@ impl Model {
             Output::Classes(v) => v.into_pyarray(py).reshape(shape)?.into_any().unbind(),
         })
     }
+}
+
+/// A column borrowed as plain Rust data, so scoring can run without the GIL.
+enum Prepared<'a> {
+    Numbers(&'a [f64]),
+    Integers(&'a [i64], Option<&'a [bool]>),
+    Codes(&'a [i32], Vec<Value<'a>>),
+    Objects(ObjectColumn<'a>),
+}
+
+impl Prepared<'_> {
+    fn as_column(&self) -> Column<'_> {
+        match self {
+            Prepared::Numbers(v) => Column::Numbers(v),
+            Prepared::Integers(values, missing) => Column::Integers {
+                values,
+                missing: *missing,
+            },
+            Prepared::Codes(codes, categories) => Column::Codes { codes, categories },
+            Prepared::Objects(ObjectColumn::Numbers(v)) => Column::Numbers(v),
+            Prepared::Objects(ObjectColumn::Integers(values, missing)) => Column::Integers {
+                values,
+                missing: missing.as_deref(),
+            },
+            Prepared::Objects(ObjectColumn::Values(v)) => Column::Values(v),
+        }
+    }
+}
+
+/// A column of Python objects, converted value by value. When every value is
+/// a float (or every value an int that fits i64), missing values aside, it
+/// becomes a typed column so it bins with the fast loops; each value keeps its
+/// own type either way, so the result is the same as binning value by value.
+enum ObjectColumn<'a> {
+    Numbers(Vec<f64>),
+    Integers(Vec<i64>, Option<Vec<bool>>),
+    Values(Vec<Value<'a>>),
+}
+
+fn object_column<'a>(items: &'a [Bound<'_, PyAny>]) -> PyResult<ObjectColumn<'a>> {
+    if items
+        .iter()
+        .all(|o| o.is_none() || o.cast::<PyFloat>().is_ok())
+    {
+        let floats = items
+            .iter()
+            .map(|o| o.cast::<PyFloat>().map_or(f64::NAN, |f| f.value()))
+            .collect();
+        return Ok(ObjectColumn::Numbers(floats));
+    }
+    if items
+        .iter()
+        .all(|o| o.is_none() || o.cast::<PyInt>().is_ok())
+    {
+        let ints: Option<Vec<i64>> = items
+            .iter()
+            .map(|o| {
+                if o.is_none() {
+                    Some(0)
+                } else {
+                    o.extract::<i64>().ok()
+                }
+            })
+            .collect();
+        if let Some(ints) = ints {
+            let missing = items
+                .iter()
+                .any(|o| o.is_none())
+                .then(|| items.iter().map(|o| o.is_none()).collect());
+            return Ok(ObjectColumn::Integers(ints, missing));
+        }
+    }
+    Ok(ObjectColumn::Values(
+        items.iter().map(to_value).collect::<PyResult<_>>()?,
+    ))
 }
 
 /// A column spec from the Python layer, before borrowing it as a `Column`.
@@ -600,13 +703,6 @@ impl Model {
             .map(|s| parse_spec(&s))
             .collect::<PyResult<Vec<_>>>()?;
 
-        // Borrow everything as plain Rust data, so scoring can run without the GIL.
-        enum Prepared<'a> {
-            Numbers(&'a [f64]),
-            Integers(&'a [i64], Option<&'a [bool]>),
-            Codes(&'a [i32], Vec<Value<'a>>),
-            Values(Vec<Value<'a>>),
-        }
         let prepared = specs
             .iter()
             .map(|s| {
@@ -622,29 +718,60 @@ impl Model {
                         codes.as_slice().map_err(value_error)?,
                         cats.iter().map(to_value).collect::<PyResult<_>>()?,
                     ),
-                    Spec::Values(items) => {
-                        Prepared::Values(items.iter().map(to_value).collect::<PyResult<_>>()?)
-                    }
+                    Spec::Values(items) => Prepared::Objects(object_column(items)?),
                 })
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let columns: Vec<Column> = prepared
-            .iter()
-            .map(|p| match p {
-                Prepared::Numbers(v) => Column::Numbers(v),
-                Prepared::Integers(values, missing) => Column::Integers {
-                    values,
-                    missing: *missing,
-                },
-                Prepared::Codes(codes, categories) => Column::Codes { codes, categories },
-                Prepared::Values(v) => Column::Values(v),
-            })
+        self.score_prepared(py, op, &prepared, parallel)
+    }
+
+    /// Score a list (or tuple) of rows, each a sequence of values in feature
+    /// order. Values are read straight into columns and binned value by value,
+    /// exactly as single rows are: no type is inferred from other rows.
+    #[pyo3(signature = (op, rows, parallel = true))]
+    fn score_rows(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        rows: &Bound<'_, PyAny>,
+        parallel: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let op = Op::parse(op)?;
+        let n_features = self.inner.n_features();
+        let rows = rows
+            .cast::<PySequence>()
+            .map_err(|_| PyTypeError::new_err("rows must be a list or tuple of rows"))?;
+        let n_rows = rows.len()?;
+        let mut columns: Vec<Vec<Bound<'_, PyAny>>> = (0..n_features)
+            .map(|_| Vec::with_capacity(n_rows))
             .collect();
-        let n = columns.first().map_or(0, Column::len);
-        let out = py
-            .detach(|| self.run(op, &columns, parallel))
-            .map_err(value_error)?;
-        self.to_numpy(py, op, out, n)
+        for i in 0..n_rows {
+            let row = rows.get_item(i)?;
+            if row.is_instance_of::<PyString>() || row.is_instance_of::<PyBytes>() {
+                return Err(not_rows());
+            }
+            let row = row.cast_into::<PySequence>().map_err(|_| not_rows())?;
+            let len = row.len()?;
+            if len != n_features {
+                return Err(PyValueError::new_err(format!(
+                    "X has {len} columns but the model has {n_features} features"
+                )));
+            }
+            if let Ok(list) = row.cast::<PyList>() {
+                for (col, v) in columns.iter_mut().zip(list.iter()) {
+                    col.push(v);
+                }
+            } else {
+                for (j, col) in columns.iter_mut().enumerate() {
+                    col.push(row.get_item(j)?);
+                }
+            }
+        }
+        let prepared = columns
+            .iter()
+            .map(|c| object_column(c).map(Prepared::Objects))
+            .collect::<PyResult<Vec<_>>>()?;
+        self.score_prepared(py, op, &prepared, parallel)
     }
 
     /// Score anything with `__arrow_c_stream__` (polars, pyarrow, DuckDB, ...).

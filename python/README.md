@@ -59,7 +59,7 @@ model.explain_one([42, "blue", 3])  # {"age": ..., "color": ..., "age & color": 
 | pandas `DataFrame` | by name | numeric, nullable (`Int64`, `Float64`), `category`, `string` and object columns |
 | polars `DataFrame` | by name | including `Categorical` and `Enum`; call `.collect()` on a `LazyFrame` first |
 | pyarrow `Table` / `RecordBatch`, DuckDB results, anything with `__arrow_c_stream__` | by name | read without copying |
-| numpy 2-D array or nested list | by position, in `model.feature_names` order | float arrays are fastest; object arrays allow mixed types |
+| numpy 2-D array or list of rows | by position, in `model.feature_names` order | typed arrays are fastest; lists and object arrays are read value by value, like single rows |
 | `dict` of 1-D arrays | by name | |
 
 Extra columns are ignored. Missing values can be `None`, `NaN`, `pd.NA` or nulls.

@@ -171,7 +171,17 @@ def test_input_shape_errors(m: ebm_rs.Ebm) -> None:
     with pytest.raises(ValueError, match="more than one column named 'x'"):
         m.decision_function(df)
     with pytest.raises(ValueError, match="each column must be 1-D"):
+        m.decision_function({"x": np.array([[1.0]]), "c": ["a"]})
+    with pytest.raises(TypeError, match="each column must be 1-D"):
         m.decision_function({"x": [[1.0]], "c": ["a"]})
+    with pytest.raises(TypeError, match="flat sequence"):
+        m.decision_function([[[1.0], "a"]])
+    with pytest.raises(ValueError, match="list of rows"):
+        m.decision_function(["ab", "cd"])
+    with pytest.raises(ValueError, match="list of rows"):
+        m.decision_function([1.0, 2.0])
+    with pytest.raises(ValueError, match="3 columns but the model has 2"):
+        m.decision_function([[1.0, "a"], [1.0, "a", 3]])
     with pytest.raises(KeyError, match="no column named 'c'"):
         m.decision_function({"x": [1.0]})
 
@@ -240,6 +250,21 @@ def test_integer_columns(m: ebm_rs.Ebm) -> None:
             "decision_function",
             [("integers", np.array([0, 1, 2], np.int64), np.array([False, True])), codes],
         )
+
+
+def test_other_sequences_and_array_likes(m: ebm_rs.Ebm) -> None:
+    """Any iterable of rows is read value by value; array-likes use their dtype."""
+
+    class ArrayLike:
+        def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+            return np.array([[0.5, 10.0], [2.5, 99.0]])
+
+    np.testing.assert_array_equal(m.decision_function(ArrayLike()), [31.0, 43.0])
+    rows = ([0.5, 10], [2.5, "a"])
+    np.testing.assert_array_equal(m.decision_function(iter(rows)), [31.0, 13.0])
+    np.testing.assert_array_equal(m.decision_function(r for r in rows), [31.0, 13.0])
+    with pytest.raises(TypeError, match="list or tuple of rows"):
+        m._model.score_rows("decision_function", 5)  # type: ignore[arg-type]
 
 
 def test_low_level_errors(m: ebm_rs.Ebm) -> None:

@@ -6,6 +6,18 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Python: lists of rows, dicts of lists and other plain sequences are read value
+  by value, exactly like single rows, instead of through `np.asarray`, which
+  infers one type for a whole list (turning numbers into strings, or integers into
+  rounded floats, depending on the other rows). This removes the class of bugs
+  fixed in 0.2.0 to 0.2.2 rather than patching each case, and is faster: 37–75%
+  for lists of rows, 26–63% for dicts of lists, 12–34% for numpy object arrays and
+  pandas object columns (100k rows, Apple M5). Typed inputs are unchanged.
+- Python: a nested list inside a list or dict column raises `TypeError` (was
+  `ValueError`), still saying each column must be 1-D.
+
 ## [0.2.2] - 2026-11-29
 
 ### Fixed
