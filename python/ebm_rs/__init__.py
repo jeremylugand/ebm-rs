@@ -241,6 +241,7 @@ class Ebm:
         import pandas as pd
 
         specs: list[_Spec] = []
+        kinds = dict(zip(self.feature_names, self.feature_types, strict=True))
         for name in self.feature_names:
             if name not in df.columns:
                 raise KeyError(f"input has no column named {name!r}")
@@ -254,12 +255,18 @@ class Ebm:
                 )
             if isinstance(dtype, pd.CategoricalDtype):
                 codes = np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32)
-                specs.append(("codes", codes, s.cat.categories.tolist()))
+                categories = s.cat.categories
+                if kinds[name] == "continuous":
+                    # interpret reads a categorical column on a continuous feature
+                    # through its categories' text (numpy's), so True is "True"
+                    # (unknown) and float32 0.1 is "0.1".
+                    categories = np.asarray(categories.to_numpy()).astype(np.str_)
+                specs.append(("codes", codes, categories.tolist()))
             elif dtype.kind in "iu":
                 # Exact integers; nullable dtypes (Int64, UInt8, ...) carry a mask.
                 missing = s.isna().to_numpy()
                 if missing.any():
-                    if dtype.kind == "u" and s.max() > _I64_MAX:
+                    if dtype.kind == "u" and not missing.all() and s.max() > _I64_MAX:
                         specs.append(("values", s.tolist()))
                     else:
                         values = s.to_numpy(dtype=np.int64, na_value=0)

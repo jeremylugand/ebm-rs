@@ -6,6 +6,24 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+Found by the new pairwise tests:
+
+- Python: a pandas nullable `UInt64` column with only missing values (such as a
+  one-row request with a missing value) raised `TypeError: boolean value of NA is
+  ambiguous`.
+- Python: a pandas `category` column on a continuous feature is read through its
+  categories' text, as `interpret` does: a category `True` is unknown (it was 1),
+  and a float32 category `0.1` is 0.1.
+
+### Documentation
+
+- A second known difference with `interpret`'s row-dependent reading: on a
+  categorical feature it reads a bool as `"True"`/`"False"` when every other value
+  in the column is text, bytes or an int (`"1"`/`"0"` otherwise); ebm-rs always
+  reads `"1"`/`"0"`.
+
 ## [0.2.3] - 2026-11-29
 
 ### Changed
