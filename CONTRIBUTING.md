@@ -47,6 +47,17 @@ cargo test && cargo test --no-default-features
 .venv/bin/ruff check . && .venv/bin/ruff format --check . && (cd python && ../.venv/bin/mypy)
 ```
 
+`python/tests/test_random_models.py` trains random models with `interpret` (random
+tasks, feature types, binning, interactions and class labels) and checks that ebm-rs
+gives the same outputs, including on binning edge cases. CI runs a fixed set of 200
+models on every push, and a weekly workflow (`random-models.yml`) runs 10,000 fresh
+ones against the newest `interpret`. On failure, Hypothesis prints the smallest
+failing model and a `@reproduce_failure` line to replay it. To run more locally:
+
+```bash
+HYPOTHESIS_PROFILE=thorough .venv/bin/pytest python/tests/test_random_models.py
+```
+
 CI also measures line coverage and fails if it drops below the floors set in the
 `coverage` job of [`.github/workflows/ci.yml`](.github/workflows/ci.yml). To see it
 locally (needs `cargo install cargo-llvm-cov` and
