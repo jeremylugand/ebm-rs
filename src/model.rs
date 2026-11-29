@@ -239,7 +239,9 @@ impl Cuts {
         this
     }
 
-    /// Grid bucket for `lo <= x`, clamped to the last bucket.
+    /// Grid bucket for `lo <= x`, clamped to the last bucket. Only affects
+    /// speed: the grid is built with the same function, so any monotonic
+    /// bucketing gives the same counts.
     #[inline]
     fn bucket(&self, x: f64, buckets: usize) -> usize {
         // `as usize` saturates, and the clamp keeps it monotonic.
@@ -265,12 +267,19 @@ impl Cuts {
         let b = self.bucket(x, self.grid.len() - 1);
         let (start, end) = (self.grid[b], self.grid[b + 1]);
         let window = &self.cuts[start as usize..end as usize];
-        let within = if end - start <= Self::MAX_SCAN {
+        let within = if Self::scan_linearly(window) {
             window.iter().filter(|&&c| c <= x).count()
         } else {
             window.partition_point(|&c| c <= x)
         };
         start as usize + within
+    }
+
+    /// Whether to scan a bucket's cuts one by one rather than binary-search
+    /// them. Only affects speed: both give the same count.
+    #[inline]
+    fn scan_linearly(window: &[f64]) -> bool {
+        window.len() <= Self::MAX_SCAN as usize
     }
 }
 
@@ -278,6 +287,30 @@ impl Cuts {
 #[inline]
 pub(crate) fn number_key(x: f64) -> u64 {
     if x == 0.0 { 0 } else { x.to_bits() }
+}
+
+/// A float as interpret turns it into a category name: Python's `str(x)`
+/// (shortest round-trip digits; scientific notation below 1e-4 and from 1e16),
+/// with `-0.0` written as `0` and a trailing `.0` removed, so `2.0` gives "2",
+/// `1e16` gives "1e+16" and `inf` gives "inf".
+pub(crate) fn interpret_float_str(x: f64) -> String {
+    if x == f64::INFINITY {
+        return "inf".into();
+    }
+    if x == f64::NEG_INFINITY {
+        return "-inf".into();
+    }
+    let x = x + 0.0; // -0.0 -> 0.0
+    let sci = format!("{x:e}"); // shortest digits, e.g. "1.5e-7"
+    let (mantissa, exp) = sci.split_once('e').expect("LowerExp has an exponent");
+    let exp: i32 = exp.parse().expect("LowerExp exponent is an integer");
+    if (-4..16).contains(&exp) {
+        // Fixed notation; Rust's Display already omits a trailing ".0".
+        format!("{x}")
+    } else {
+        let sign = if exp >= 16 { '+' } else { '-' };
+        format!("{mantissa}e{sign}{:02}", exp.abs())
+    }
 }
 
 fn parse_float(s: &str) -> Option<f64> {
@@ -646,14 +679,13 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
                         lookup.insert(name.clone(), i + 1);
                     }
                 }
-                // Numbers are matched to categories by their shortest string
-                // form, the way interpret stores numeric categories.
+                // A number matches the category spelled the way interpret
+                // writes it (see `interpret_float_str`).
                 let numeric = lookup
                     .iter()
                     .filter_map(|(name, &bin)| {
                         let x: f64 = name.parse().ok()?;
-                        let canonical = if x == 0.0 { 0.0 } else { x };
-                        (x.is_finite() && canonical.to_string() == *name)
+                        (!x.is_nan() && interpret_float_str(x) == *name)
                             .then(|| (number_key(x), bin))
                     })
                     .collect();
@@ -782,6 +814,36 @@ fn argmax(xs: &[f64]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// Expected strings from numpy: `(np.array(v) + 0.0).astype(str)`, with a
+    /// trailing ".0" stripped, as interpret does.
+    #[test]
+    fn floats_spelled_like_interpret() {
+        let cases: &[(f64, &str)] = &[
+            (2.0, "2"),
+            (-2.0, "-2"),
+            (1.5, "1.5"),
+            (0.0, "0"),
+            (-0.0, "0"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (123456789012.0, "123456789012"),
+            (1e15, "1000000000000000"),
+            (1e16, "1e+16"),
+            (1.5e16, "1.5e+16"),
+            (-2.5e300, "-2.5e+300"),
+            (0.0001, "0.0001"),
+            (0.00012, "0.00012"),
+            (1e-5, "1e-05"),
+            (1.25e-7, "1.25e-07"),
+            (5e-324, "5e-324"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+        ];
+        for &(x, want) in cases {
+            assert_eq!(super::interpret_float_str(x), want, "{x:e}");
+        }
+    }
+
     use super::Cuts;
 
     /// Small deterministic generator, so the test needs no dependencies.

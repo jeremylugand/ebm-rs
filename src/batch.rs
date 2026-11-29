@@ -248,9 +248,7 @@ impl Ebm {
         };
         let step = CHUNK * width;
         #[cfg(feature = "parallel")]
-        let rows = out.len() / width.max(1);
-        #[cfg(feature = "parallel")]
-        if parallel && rows * (self.used_slots.len() + self.terms.len()) >= PAR_MIN_WORK {
+        if self.use_threads(parallel, out.len(), width) {
             use rayon::prelude::*;
             out.par_chunks_mut(step)
                 .enumerate()
@@ -264,6 +262,15 @@ impl Ebm {
         for (i, chunk) in out.chunks_mut(step).enumerate() {
             f(i * CHUNK, &mut scratch, chunk);
         }
+    }
+
+    /// Whether a parallel batch (`len` outputs, `width` per row) is big enough
+    /// to be worth spreading over threads. Only affects speed: both paths give
+    /// identical results.
+    #[cfg(feature = "parallel")]
+    fn use_threads(&self, parallel: bool, len: usize, width: usize) -> bool {
+        let rows = len / width.max(1);
+        parallel && rows * (self.used_slots.len() + self.terms.len()) >= PAR_MIN_WORK
     }
 
     fn decision_function_impl(

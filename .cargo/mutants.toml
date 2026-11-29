@@ -1,0 +1,11 @@
+# cargo-mutants configuration (https://mutants.rs). Run: cargo mutants -p ebm
+#
+# Skipped: functions that only choose between equivalent strategies, so a
+# mutant there changes speed but never a result, and no test can catch it.
+# Each documents this at its definition; tests and fuzzing check that the
+# strategies agree (parallel vs sequential, grid lookup vs binary search).
+exclude_re = [
+    "Ebm::use_threads",   # parallel or sequential batch
+    "Cuts::bucket",       # any monotonic bucketing gives the same counts
+    "Cuts::scan_linearly", # linear scan or binary search within a bucket
+]

@@ -314,3 +314,86 @@ fn unreadable_input() {
     assert!(matches!(err, Error::Io(_)), "{err}");
     assert!(err.to_string().starts_with("failed to read model file"));
 }
+
+/// Ties go to the first class, as `np.argmax` does in interpret.
+#[test]
+fn ties_pick_the_first_class() {
+    let classifier = |classes: Json, link: &str, intercept: Json| {
+        let mut j = base();
+        j["ebm"]["outputs"] = json!([{"task": "classification", "classes": classes, "link": link}]);
+        j["ebm"]["intercept"] = intercept;
+        j["ebm"]["terms"] = json!([]);
+        load(&j)
+    };
+    let row = [Value::Missing, Value::Missing];
+
+    let m = classifier(json!(["no", "yes"]), "logit", json!([0.0]));
+    assert_eq!(
+        m.predict(&row).unwrap(),
+        Prediction::Class(&ClassLabel::Str("no".into()))
+    );
+    assert_eq!(m.predict_proba(&row).unwrap(), [0.5, 0.5]);
+
+    let m = classifier(json!(["a", "b", "c"]), "mlogit", json!([1.0, 1.0, 0.0]));
+    assert_eq!(
+        m.predict(&row).unwrap(),
+        Prediction::Class(&ClassLabel::Str("a".into()))
+    );
+    let m = classifier(json!(["a", "b", "c"]), "mlogit", json!([0.0, 2.0, 2.0]));
+    assert_eq!(
+        m.predict(&row).unwrap(),
+        Prediction::Class(&ClassLabel::Str("b".into()))
+    );
+}
+
+/// Huge scores give probabilities of exactly 0 and 1, never NaN.
+#[test]
+fn extreme_scores_give_finite_probabilities() {
+    let classifier = |classes: Json, link: &str, intercept: Json| {
+        let mut j = base();
+        j["ebm"]["outputs"] = json!([{"task": "classification", "classes": classes, "link": link}]);
+        j["ebm"]["intercept"] = intercept;
+        j["ebm"]["terms"] = json!([]);
+        load(&j)
+    };
+    let row = [Value::Missing, Value::Missing];
+    for (score, want) in [
+        (1000.0, [0.0, 1.0]),
+        (-1000.0, [1.0, 0.0]),
+        (40.0, [0.0, 1.0]),
+    ] {
+        let m = classifier(json!([0, 1]), "logit", json!([score]));
+        let p = m.predict_proba(&row).unwrap();
+        assert!(
+            (p[0] - want[0]).abs() < 1e-15 && (p[1] - want[1]).abs() < 1e-15,
+            "{score}: {p:?}"
+        );
+    }
+
+    let m = classifier(json!([0, 1, 2]), "mlogit", json!([1000.0, 999.0, -1000.0]));
+    let p = m.predict_proba(&row).unwrap();
+    let e = (-1.0f64).exp();
+    let want = [1.0 / (1.0 + e), e / (1.0 + e), 0.0];
+    for (g, w) in p.iter().zip(want) {
+        assert!((g - w).abs() < 1e-15, "{p:?}");
+    }
+}
+
+/// Numbers match numeric categories spelled the way interpret writes them.
+#[test]
+fn numbers_match_categories_as_interpret_spells_them() {
+    let mut j = base();
+    j["ebm"]["features"][1]["categories"] =
+        json!([["inf", "1e+16", "2", "1.50", "10000000000000000", "-0"]]);
+    j["ebm"]["terms"][1]["scores"] = json!([0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0]);
+    let m = load(&j);
+    let c = |x: f64| score(&m, &[Value::Missing, Value::Number(x)]);
+    assert_eq!(c(f64::INFINITY), 10.0);
+    assert_eq!(c(1e16), 20.0);
+    assert_eq!(c(2.0), 30.0);
+    // "1.50", "10000000000000000" and "-0" are not how interpret spells any number.
+    assert_eq!(c(1.5), 70.0);
+    assert_eq!(c(-0.0), 70.0);
+    assert_eq!(c(f64::NEG_INFINITY), 70.0);
+    assert_eq!(c(f64::NAN), 0.0);
+}

@@ -8,6 +8,12 @@ All notable changes to this project are listed here. The format follows
 
 ### Fixed
 
+- Python: a list of rows (or a dict of lists) mixing numbers and text was converted
+  to strings by numpy before scoring, so values such as `10.0` (for a category `10`)
+  or `True` landed in the wrong bin and the scores differed from `interpret`'s.
+- A number on a categorical feature now matches the category `interpret` would
+  spell it as, for infinities and numbers written in scientific notation too:
+  `inf` matches `"inf"` and `1e16` matches `"1e+16"`. They went to the unknown bin.
 - Python: scoring an object that only implements `__arrow_c_array__` (a single
   record batch from an Arrow library other than pyarrow) raised `TypeError`.
 

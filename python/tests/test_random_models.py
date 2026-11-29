@@ -249,9 +249,31 @@ def test_random_models_match_interpret(spec: Spec) -> None:
         close(m.predict(Xt), ref.predict(Xt), "predict", spec)
     got = m.decision_function(Xt)
     close(got, want, "decision_function", spec)
+    # Plain Python rows (a list of lists) give the same scores.
+    close(m.decision_function(Xt.to_numpy().tolist()), want, "decision_function on lists", spec)
 
     # Single-threaded batches give bit-identical results.
     np.testing.assert_array_equal(m.decision_function(Xt, parallel=False), got)
     # Single rows match batches.
     for i in range(0, len(Xt), max(1, len(Xt) // 20)):
         close(m.decision_function_one(Xt.iloc[i].tolist()), want[i], f"row {i}", spec)
+
+
+def test_numbers_match_categories_like_interpret() -> None:
+    """A number on a categorical feature matches the category interpret would spell
+    it as: Python's str(), minus a trailing ".0" ("2", "1e+16", "inf", ...)."""
+    names = ["inf", "-inf", "1e+16", "1e-05", "0.30000000000000004", "2", "1", "0", "-0"]
+    names += ["1.50", "1e16", "10000000000000000", "a"]
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame({"c": rng.choice(names, 2000)})
+    y = rng.integers(0, 2, 2000)
+    ref = ExplainableBoostingClassifier(
+        feature_types=["nominal"], interactions=0, max_rounds=200, outer_bags=1, n_jobs=1
+    ).fit(X, y)
+    m = ebm_rs.Ebm.from_interpret(ref)
+    values: list[Any] = [np.inf, -np.inf, 1e16, 1e-5, 0.1 + 0.2, 2.0, 2, -0.0, 0.0, 1.5, 1e300]
+    values += [True, False, np.nan, None, *names]
+    Xt = pd.DataFrame({"c": values}, dtype=object)
+    want = ref.eval_terms(Xt)[:, 0]
+    np.testing.assert_array_equal(m.explain(Xt)[:, 0], want)
+    assert len(set(want.tolist())) > 5  # the values really hit different bins
