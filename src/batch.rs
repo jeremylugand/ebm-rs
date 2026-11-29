@@ -24,11 +24,21 @@ const PAR_MIN_WORK: usize = 50_000;
 /// Use the most specific variant you can: `Numbers` and `Texts` are binned
 /// with tighter loops than `Values`.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum Column<'a> {
     /// Numbers; NaN means missing.
     Numbers(&'a [f64]),
     /// Text; `None` means missing.
     Texts(&'a [Option<&'a str>]),
+    /// Integers, kept exact: binned like [`Value::Integer`]. Row `i` is
+    /// missing when `missing` is given and `missing[i]` is true, as for a
+    /// nullable integer column (pandas `Int64`, Arrow with nulls).
+    Integers {
+        /// One integer per row (ignored where the row is missing).
+        values: &'a [i64],
+        /// Optional per-row missing flags, the same length as `values`.
+        missing: Option<&'a [bool]>,
+    },
     /// Any mix of values, binned exactly like the single-row API.
     Values(&'a [Value<'a>]),
     /// Dictionary-encoded values, as in pandas `Categorical`, polars
@@ -50,6 +60,7 @@ impl Column<'_> {
         match self {
             Column::Numbers(v) => v.len(),
             Column::Texts(v) => v.len(),
+            Column::Integers { values, .. } => values.len(),
             Column::Values(v) => v.len(),
             Column::Codes { codes, .. } => codes.len(),
         }
@@ -67,6 +78,15 @@ impl<'a> From<&'a [f64]> for Column<'a> {
     }
 }
 
+impl<'a> From<&'a [i64]> for Column<'a> {
+    fn from(values: &'a [i64]) -> Self {
+        Column::Integers {
+            values,
+            missing: None,
+        }
+    }
+}
+
 impl<'a> From<&'a [Option<&'a str>]> for Column<'a> {
     fn from(v: &'a [Option<&'a str>]) -> Self {
         Column::Texts(v)
@@ -76,6 +96,37 @@ impl<'a> From<&'a [Option<&'a str>]> for Column<'a> {
 impl<'a> From<&'a [Value<'a>]> for Column<'a> {
     fn from(v: &'a [Value<'a>]) -> Self {
         Column::Values(v)
+    }
+}
+
+/// Bin a slice of an integer column (`missing`, if given, is the same slice
+/// of its missing flags). Kept out of `bin_column` so its hot float loop
+/// optimizes as before.
+#[inline(never)]
+fn bin_integers(binning: &Binning, values: &[i64], missing: Option<&[bool]>, out: &mut [u32]) {
+    let is_missing = |i: usize| missing.is_some_and(|m| m[i]);
+    match binning {
+        Binning::Continuous { cuts } => {
+            for (i, (o, &n)) in out.iter_mut().zip(values).enumerate() {
+                *o = if is_missing(i) {
+                    0
+                } else {
+                    Binning::bin_continuous(cuts, n as f64) as u32
+                };
+            }
+        }
+        Binning::Categorical {
+            integers, n_bins, ..
+        } => {
+            let unknown = (n_bins - 1) as u32;
+            for (i, (o, &n)) in out.iter_mut().zip(values).enumerate() {
+                *o = if is_missing(i) {
+                    0
+                } else {
+                    integers.get(&i128::from(n)).map_or(unknown, |&b| b as u32)
+                };
+            }
+        }
     }
 }
 
@@ -128,6 +179,9 @@ fn bin_column(
                     Some(s) => lookup.get(*s).map_or(unknown, |&b| b as u32),
                 };
             }
+        }
+        (b, Column::Integers { values, missing }) => {
+            bin_integers(b, &values[start..end], missing.map(|m| &m[start..end]), out);
         }
         (b, Column::Texts(ss)) => {
             for (o, s) in out.iter_mut().zip(&ss[start..end]) {
@@ -188,6 +242,20 @@ impl Ebm {
                 expected: n,
                 got: columns[bad].len(),
             });
+        }
+        for (column, c) in columns.iter().enumerate() {
+            if let Column::Integers {
+                values,
+                missing: Some(mask),
+            } = c
+                && mask.len() != values.len()
+            {
+                return Err(Error::MaskLength {
+                    column,
+                    values: values.len(),
+                    mask: mask.len(),
+                });
+            }
         }
         Ok(n)
     }

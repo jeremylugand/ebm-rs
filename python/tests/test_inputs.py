@@ -127,6 +127,18 @@ def test_arrow_numeric_dictionary_and_null_columns(m: ebm_rs.Ebm) -> None:
         }
     )
     np.testing.assert_array_equal(m.decision_function(table), [30.0, 0.0, 40.0])
+    # Float dictionary values are matched like floats: 10.0 is "10", 10.5 unknown.
+    floats = pa.table(
+        {"x": [0.5, 1.5, 2.5], "c": pa.array([10.0, None, 10.5], pa.float64()).dictionary_encode()}
+    )
+    np.testing.assert_array_equal(m.decision_function(floats), [31.0, 2.0, 43.0])
+
+
+def test_dict_of_numpy_arrays(m: ebm_rs.Ebm) -> None:
+    columns = {"x": np.array([0.5, 2.5]), "c": np.array([10, 99], dtype=np.int64)}
+    np.testing.assert_array_equal(m.decision_function(columns), [31.0, 43.0])
+    texts = {"x": np.array(["0.5", "2.5"]), "c": np.array(["a", "b"])}
+    np.testing.assert_array_equal(m.decision_function(texts), [11.0, 23.0])
 
 
 def test_arrow_unsupported_types(m: ebm_rs.Ebm) -> None:
@@ -162,6 +174,27 @@ def test_input_shape_errors(m: ebm_rs.Ebm) -> None:
         m.decision_function({"x": [[1.0]], "c": ["a"]})
     with pytest.raises(KeyError, match="no column named 'c'"):
         m.decision_function({"x": [1.0]})
+
+
+def test_integer_columns(m: ebm_rs.Ebm) -> None:
+    """Integer columns stay exact; the category "10" is matched by its digits."""
+    pd = pytest.importorskip("pandas")
+    want = [31.0, 2.0, 40.0]
+    X = np.array([[0, 10], [1, 11], [7, -10]], dtype=np.int64)
+    np.testing.assert_array_equal(m.decision_function(X), [31.0, 42.0, 43.0])
+    frame = pd.DataFrame(
+        {"x": pd.array([0, 1, None], "Int64"), "c": pd.array([10, None, 3], "Int64")}
+    )
+    np.testing.assert_array_equal(m.decision_function(frame), [31.0, 2.0, 40.0])
+    raw: Any = m._model
+    ints = ("integers", np.array([0, 1, 2], np.int64), np.array([False, False, True]))
+    codes = ("integers", np.array([10, 0, 3], np.int64), np.array([False, True, False]))
+    np.testing.assert_array_equal(raw.score_columns("decision_function", [ints, codes]), want)
+    with pytest.raises(ValueError, match="missing mask of length 2"):
+        raw.score_columns(
+            "decision_function",
+            [("integers", np.array([0, 1, 2], np.int64), np.array([False, True])), codes],
+        )
 
 
 def test_low_level_errors(m: ebm_rs.Ebm) -> None:

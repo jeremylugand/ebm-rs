@@ -32,6 +32,7 @@ enum Output {
 enum Cell {
     Missing,
     Number(f64),
+    Integer(i64),
     /// An index into the feature's categories (possibly past the end).
     Category(u8),
     Text(u8),
@@ -167,6 +168,7 @@ fuzz_target!(|input: Input| {
                 .map(|j| match r.get(j).copied().unwrap_or(Cell::Missing) {
                     Cell::Missing => Value::Missing,
                     Cell::Number(x) => Value::Number(x),
+                    Cell::Integer(n) => Value::from(n),
                     Cell::Category(i) => cats_of[j]
                         .get(i as usize)
                         .map_or(Value::Text("never seen"), |s| Value::Text(s)),
@@ -209,12 +211,25 @@ fuzz_target!(|input: Input| {
             .collect();
         dicts.push((codes, uniq));
     }
+    let integers: Vec<(Vec<i64>, Vec<bool>)> = columns
+        .iter()
+        .map(|c| {
+            c.iter()
+                .map(|v| match v {
+                    Value::Integer(n) => (i64::try_from(*n).unwrap(), false),
+                    _ => (0, true),
+                })
+                .unzip()
+        })
+        .collect();
     let typed: Vec<Column<'_>> = (0..n_features)
         .map(|j| {
             let col = &columns[j];
-            if col.iter().all(|v| !matches!(v, Value::Text(_))) {
+            if col.iter().all(|v| matches!(v, Value::Integer(_) | Value::Missing)) {
+                Column::Integers { values: &integers[j].0, missing: Some(&integers[j].1) }
+            } else if col.iter().all(|v| matches!(v, Value::Number(_) | Value::Missing)) {
                 Column::Numbers(&numbers[j])
-            } else if col.iter().all(|v| !matches!(v, Value::Number(_))) {
+            } else if col.iter().all(|v| matches!(v, Value::Text(_) | Value::Missing)) {
                 Column::Texts(&texts[j])
             } else {
                 Column::Codes { codes: &dicts[j].0, categories: &dicts[j].1 }

@@ -10,16 +10,23 @@ use crate::json::{CategoryEntry, ClassLabel, JsonF64, RawFeature, RawFile, RawTe
 /// Values are binned the same way `interpret` bins them:
 /// * `Missing` (or a NaN number) goes to the missing bin.
 /// * For a continuous feature, a `Text` value is parsed as a float; if it
-///   doesn't parse, it goes to the unknown bin.
-/// * For a categorical feature, a `Number` is turned into its shortest string
-///   form (`2.0` becomes `"2"`, `2.5` stays `"2.5"`) and looked up like text.
+///   doesn't parse, it goes to the unknown bin. An `Integer` is converted to
+///   the nearest float.
+/// * For a categorical feature, a `Number` is looked up by the text
+///   `interpret` would turn it into (`2.0` becomes `"2"`, `1e16` becomes
+///   `"1e+16"`), and an `Integer` by its exact digits (`10000000000000000`).
+///   Use `Integer` for integer data such as IDs and codes: integers of 10^16
+///   and more are spelled differently as floats, and would miss their category.
 ///   Categories the model never saw go to the unknown bin.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum Value<'a> {
     /// A missing value (`None`, `NaN`, null).
     Missing,
-    /// A number.
+    /// A floating-point number.
     Number(f64),
+    /// An integer, kept exact (wide enough for any `i64` or `u64`).
+    Integer(i128),
     /// A string.
     Text(&'a str),
 }
@@ -30,11 +37,16 @@ impl From<f64> for Value<'_> {
     }
 }
 
-impl From<i64> for Value<'_> {
-    fn from(v: i64) -> Self {
-        Value::Number(v as f64)
-    }
+macro_rules! integer_values {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Value<'_> {
+            fn from(v: $t) -> Self {
+                Value::Integer(v.into())
+            }
+        }
+    )*};
 }
+integer_values!(i8, i16, i32, i64, i128, u8, u16, u32, u64);
 
 impl<'a> From<&'a str> for Value<'a> {
     fn from(v: &'a str) -> Self {
@@ -123,9 +135,12 @@ pub(crate) enum Binning {
     },
     Categorical {
         lookup: HashMap<String, usize>,
-        /// Categories that are the shortest string form of a number, keyed by
-        /// that number's bits, so numeric input needs no string formatting.
+        /// Categories spelled the way interpret writes a float, keyed by that
+        /// float's bits, so numeric input needs no string formatting.
         numeric: HashMap<u64, usize>,
+        /// Categories spelled the way interpret writes an integer (its exact
+        /// digits), keyed by that integer.
+        integers: HashMap<i128, usize>,
         n_bins: usize,
     },
 }
@@ -145,6 +160,7 @@ impl Binning {
                 let x = match value {
                     Value::Missing => return 0,
                     Value::Number(x) => x,
+                    Value::Integer(n) => n as f64,
                     Value::Text(s) => match parse_float(s) {
                         Some(x) => x,
                         None => return self.n_bins() - 1,
@@ -155,6 +171,7 @@ impl Binning {
             Binning::Categorical {
                 lookup,
                 numeric,
+                integers,
                 n_bins,
             } => {
                 let unknown = n_bins - 1;
@@ -163,13 +180,14 @@ impl Binning {
                     Value::Text(s) => lookup.get(s).copied().unwrap_or(unknown),
                     Value::Number(x) if x.is_nan() => 0,
                     Value::Number(x) => numeric.get(&number_key(x)).copied().unwrap_or(unknown),
+                    Value::Integer(n) => integers.get(&n).copied().unwrap_or(unknown),
                 }
             }
         }
     }
 
     /// Continuous binning of a number (NaN -> missing bin).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn bin_continuous(cuts: &Cuts, x: f64) -> usize {
         if x.is_nan() {
             0
@@ -242,7 +260,7 @@ impl Cuts {
     /// Grid bucket for `lo <= x`, clamped to the last bucket. Only affects
     /// speed: the grid is built with the same function, so any monotonic
     /// bucketing gives the same counts.
-    #[inline]
+    #[inline(always)]
     fn bucket(&self, x: f64, buckets: usize) -> usize {
         // `as usize` saturates, and the clamp keeps it monotonic.
         (((x - self.lo) * self.scale) as usize).min(buckets - 1)
@@ -253,7 +271,7 @@ impl Cuts {
     }
 
     /// Number of cuts `<= x`, for `x` that is not NaN.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn count_le(&self, x: f64) -> usize {
         if self.grid.is_empty() {
             return self.cuts.partition_point(|&c| c <= x);
@@ -277,7 +295,7 @@ impl Cuts {
 
     /// Whether to scan a bucket's cuts one by one rather than binary-search
     /// them. Only affects speed: both give the same count.
-    #[inline]
+    #[inline(always)]
     fn scan_linearly(window: &[f64]) -> bool {
         window.len() <= Self::MAX_SCAN as usize
     }
@@ -689,10 +707,19 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
                             .then(|| (number_key(x), bin))
                     })
                     .collect();
+                // An integer matches the category spelled as its exact digits.
+                let integers = lookup
+                    .iter()
+                    .filter_map(|(name, &bin)| {
+                        let n: i128 = name.parse().ok()?;
+                        (n.to_string() == *name).then_some((n, bin))
+                    })
+                    .collect();
                 // missing + categories + unknown
                 Binning::Categorical {
                     lookup,
                     numeric,
+                    integers,
                     n_bins: level.len() + 2,
                 }
             })

@@ -6,7 +6,30 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Value::Integer` and `Column::Integers` (with an optional missing mask) pass
+  integers exactly. On a categorical feature they match the category spelled as
+  their digits, as `interpret` does for integer input.
+
+### Changed
+
+- **Breaking (Rust):** `Value`, `Column` and `Error` are `#[non_exhaustive]`, so
+  matches on them need a wildcard arm; future additions won't break code again.
+- **Breaking (Rust):** `Value::from` an integer type gives `Value::Integer` (was
+  `Value::Number`). Results only differ for integers of 10^16 and more on
+  categorical features, which now match like in `interpret`.
+- Python: integers stay integers, in single values and in numpy, pandas (including
+  nullable `Int64`/`UInt64`), dict, polars and Arrow columns, instead of becoming
+  floats. Integer columns skip the conversion to a float64 copy.
+
 ### Fixed
+
+- Integer category codes of 10^16 and more (such as long IDs) went to the unknown
+  bin: as floats they are spelled differently (`1e+16`) than the digits `interpret`
+  matches integers by.
+- Python: numpy turned a list mixing small integers with integers of 2^63 and more
+  into rounded floats.
 
 - Python: a list of rows (or a dict of lists) mixing numbers and text was converted
   to strings by numpy before scoring, so values such as `10.0` (for a category `10`)

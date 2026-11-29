@@ -31,6 +31,7 @@ _Op = Literal["decision_function", "predict_proba", "predict", "explain"]
 # One column of a batch, as the compiled module expects it.
 _Spec = (
     tuple[Literal["numbers"], NDArray[np.float64]]
+    | tuple[Literal["integers"], NDArray[np.int64], NDArray[np.bool_] | None]
     | tuple[Literal["codes"], NDArray[np.int32], list[Any]]
     | tuple[Literal["values"], list[Any]]
 )
@@ -183,7 +184,9 @@ class Ebm:
         n = len(self.feature_names)
         if X.shape[1] != n:
             raise ValueError(f"X has {X.shape[1]} columns but the model has {n} features")
-        if X.dtype.kind in "biuf":
+        if X.dtype.kind in "iu":
+            return [_integer_spec(X[:, j]) for j in range(n)]
+        if X.dtype.kind in "bf":
             # Column-major, so each column is a contiguous view: no copy per column.
             Xf = np.asfortranarray(X, dtype=np.float64)
             return [("numbers", Xf[:, j]) for j in range(n)]
@@ -211,33 +214,76 @@ class Ebm:
             if isinstance(dtype, pd.CategoricalDtype):
                 codes = np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32)
                 specs.append(("codes", codes, s.cat.categories.tolist()))
-            elif dtype.kind in "biuf":
+            elif dtype.kind in "iu":
+                # Exact integers; nullable dtypes (Int64, UInt8, ...) carry a mask.
+                missing = s.isna().to_numpy()
+                if missing.any():
+                    if dtype.kind == "u" and s.max() > _I64_MAX:
+                        specs.append(("values", s.tolist()))
+                    else:
+                        values = s.to_numpy(dtype=np.int64, na_value=0)
+                        specs.append(("integers", np.ascontiguousarray(values), missing))
+                else:
+                    specs.append(_integer_spec(s.to_numpy()))
+            elif dtype.kind in "bf":
                 arr = s.to_numpy(dtype=np.float64, na_value=np.nan)
                 specs.append(("numbers", np.ascontiguousarray(arr)))
             else:
                 # Text or mixed: factorize in pandas' C code, so each distinct
                 # value crosses into Rust once instead of once per row.
                 codes, uniques = pd.factorize(s, use_na_sentinel=True)
+                uniques = list(uniques)
+                if any(map(_is_large_number, uniques)):
+                    # factorize merges equal values of different types, such as
+                    # 10**16 and 1e16, which interpret spells differently.
+                    specs.append(("values", s.tolist()))
+                    continue
                 codes = np.ascontiguousarray(codes, dtype=np.int32)
-                specs.append(("codes", codes, list(uniques)))
+                specs.append(("codes", codes, uniques))
         return specs
 
 
 def _as_array(values: Any) -> np.ndarray:
-    """``np.asarray``, except that Python sequences mixing numbers and text keep
-    their values as objects. Plain ``np.asarray`` turns ``[10.0, "red"]`` into
-    the strings ``["10.0", "red"]``, which would bin differently."""
+    """``np.asarray``, except that Python sequences keep their values as objects
+    where numpy would change them: it turns ``[10.0, "red"]`` into the strings
+    ``["10.0", "red"]``, and ``[2**63 + 11, 1]`` into rounded floats."""
     arr = np.asarray(values)
-    if arr.dtype.kind in "US" and not isinstance(values, np.ndarray):
+    if isinstance(values, np.ndarray):
+        return arr
+    if arr.dtype.kind in "US" or (
+        arr.dtype.kind == "f" and arr.size and np.nanmax(np.abs(arr), initial=0) >= 2.0**63
+    ):
         arr = np.asarray(values, dtype=object)
     return arr
+
+
+_I64_MAX = np.iinfo(np.int64).max
+
+
+def _is_large_number(v: Any) -> bool:
+    """A number of 10^16 or more, whose integer and float spellings differ."""
+    return (
+        isinstance(v, (int, float, np.integer, np.floating))
+        and not isinstance(v, (bool, np.bool_))
+        and abs(v) >= 1e16
+    )
+
+
+def _integer_spec(arr: np.ndarray) -> _Spec:
+    """An integer column, kept exact: binned by its digits on categorical features.
+    uint64 values past the int64 range go as Python ints instead."""
+    if arr.dtype == np.uint64 and arr.size and arr.max() > _I64_MAX:
+        return ("values", arr.tolist())
+    return ("integers", np.ascontiguousarray(arr, dtype=np.int64), None)
 
 
 def _array_spec(values: Any) -> _Spec:
     arr = _as_array(values)
     if arr.ndim != 1:
         raise ValueError("each column must be 1-D")
-    if arr.dtype.kind in "biuf":
+    if arr.dtype.kind in "iu":
+        return _integer_spec(arr)
+    if arr.dtype.kind in "bf":
         return ("numbers", np.ascontiguousarray(arr, dtype=np.float64))
     return ("values", arr.tolist())
 

@@ -102,7 +102,9 @@ let scores = model.decision_function_batch(&columns)?;
 let preds  = model.predict_batch(&columns)?;
 ```
 
-`Column::Values(&[Value])` takes mixed input, and is binned exactly like a single row.
+`Column::Integers` takes integer data (with an optional missing mask) and keeps it
+exact; `Column::Values(&[Value])` takes mixed input, and is binned exactly like a
+single row.
 Use `decision_function_batch_into` to write into a buffer you reuse.
 
 ### Multiple cores
@@ -148,8 +150,12 @@ Binning follows `interpret` exactly:
 - `Missing` and NaN go to the missing bin.
 - Categories the model never saw, and text in a continuous feature that doesn't parse
   as a number, go to the unknown bin.
-- For a categorical feature, a number is looked up by its shortest string form
-  (`2.0` → `"2"`), the same way `interpret` stores numeric categories.
+- For a categorical feature, a number is looked up by the text `interpret` turns it
+  into: a float as Python writes it, without a trailing `.0` (`2.0` → `"2"`,
+  `1e16` → `"1e+16"`), and an integer by its exact digits (`10000000000000000`).
+  Integer inputs (Python and numpy ints, integer columns in pandas, polars and Arrow,
+  `Value::Integer` and `Column::Integers` in Rust) stay integers, so ID-like codes of
+  10^16 and more find their category.
 
 Other links (`probit`, `cloglog`, …) are rejected with `Error::UnsupportedLink` when the
 model loads.

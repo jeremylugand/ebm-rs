@@ -2,6 +2,7 @@ use thiserror::Error;
 
 /// Errors raised while loading a model or scoring a row.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The model file could not be read.
     #[error("failed to read model file: {0}")]
@@ -38,6 +39,18 @@ pub enum Error {
         expected: usize,
         /// Length of this column.
         got: usize,
+    },
+
+    /// The `missing` mask of a [`Column::Integers`](crate::Column::Integers)
+    /// has a different length than its values.
+    #[error("column {column} has {values} values but a missing mask of length {mask}")]
+    MaskLength {
+        /// Index of the column.
+        column: usize,
+        /// Number of values.
+        values: usize,
+        /// Length of the mask.
+        mask: usize,
     },
 
     /// A classification-only method (such as `predict_proba`) was called

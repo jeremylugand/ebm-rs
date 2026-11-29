@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int32Type};
+use arrow_array::types::{Float64Type, Int32Type, Int64Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::DataType;
 use ebm::{ClassLabel, Column, Ebm, FeatureKind, Link, Prediction, Task, Value};
@@ -75,10 +75,19 @@ fn to_value<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<Value<'a>> {
     if let Ok(f) = obj.cast::<PyFloat>() {
         return Ok(Value::Number(f.value()));
     }
+    // Integers stay exact (bool is an int: True is 1). Beyond i128, a float.
     if obj.cast::<PyInt>().is_ok() {
-        return Ok(Value::Number(obj.extract::<f64>()?));
+        return Ok(match obj.extract::<i128>() {
+            Ok(n) => Value::Integer(n),
+            Err(_) => Value::Number(obj.extract::<f64>()?),
+        });
     }
-    // numpy scalars and other number-likes.
+    // numpy integer scalars, then other number-likes (numpy floats, ...).
+    if is_numpy_integer(obj)
+        && let Ok(n) = obj.extract::<i128>()
+    {
+        return Ok(Value::Integer(n));
+    }
     if let Ok(x) = obj.extract::<f64>() {
         return Ok(Value::Number(x));
     }
@@ -91,6 +100,17 @@ fn to_value<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<Value<'a>> {
     Err(PyTypeError::new_err(format!(
         "unsupported value of type '{name}': expected a number, a string or None"
     )))
+}
+
+/// Whether `obj` is a numpy integer scalar (`np.int64`, `np.uint8`, ...).
+fn is_numpy_integer(obj: &Bound<'_, PyAny>) -> bool {
+    let ty = obj.get_type();
+    ty.module()
+        .is_ok_and(|m| m.to_str().is_ok_and(|m| m == "numpy"))
+        && ty.name().is_ok_and(|n| {
+            n.to_str()
+                .is_ok_and(|n| n.starts_with("int") || n.starts_with("uint"))
+        })
 }
 
 /// The scored model, shared by every Python thread.
@@ -250,6 +270,11 @@ impl Model {
 /// A column spec from the Python layer, before borrowing it as a `Column`.
 enum Spec<'py> {
     Numbers(PyReadonlyArray1<'py, f64>),
+    /// Values, and optional missing flags.
+    Integers(
+        PyReadonlyArray1<'py, i64>,
+        Option<PyReadonlyArray1<'py, bool>>,
+    ),
     Codes(PyReadonlyArray1<'py, i32>, Vec<Bound<'py, PyAny>>),
     Values(Vec<Bound<'py, PyAny>>),
 }
@@ -259,6 +284,15 @@ fn parse_spec<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Spec<'py>> {
         let kind: String = t.get_item(0)?.extract()?;
         return match kind.as_str() {
             "numbers" => Ok(Spec::Numbers(t.get_item(1)?.extract()?)),
+            "integers" => {
+                let mask = t.get_item(2)?;
+                let mask = if mask.is_none() {
+                    None
+                } else {
+                    Some(mask.extract()?)
+                };
+                Ok(Spec::Integers(t.get_item(1)?.extract()?, mask))
+            }
             "codes" => {
                 let codes = t.get_item(1)?.extract()?;
                 let cats = t.get_item(2)?.cast::<PyList>()?.iter().collect();
@@ -278,6 +312,8 @@ fn parse_spec<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Spec<'py>> {
 /// An Arrow column converted to something a `Column` can borrow.
 enum ArrowCol<'a> {
     Numbers(Cow<'a, [f64]>),
+    Integers(Cow<'a, [i64]>, Option<Vec<bool>>),
+    Values(Vec<Value<'a>>),
     Texts(Vec<Option<&'a str>>),
     Codes(Vec<i32>, Vec<Value<'a>>),
 }
@@ -286,6 +322,11 @@ impl ArrowCol<'_> {
     fn as_column(&self) -> Column<'_> {
         match self {
             ArrowCol::Numbers(v) => Column::Numbers(v),
+            ArrowCol::Integers(values, missing) => Column::Integers {
+                values,
+                missing: missing.as_deref(),
+            },
+            ArrowCol::Values(v) => Column::Values(v),
             ArrowCol::Texts(v) => Column::Texts(v),
             ArrowCol::Codes(codes, categories) => Column::Codes { codes, categories },
         }
@@ -317,6 +358,32 @@ fn arrow_numbers(arr: &dyn Array) -> Result<Cow<'_, [f64]>, String> {
     ))
 }
 
+/// An integer Arrow array as an i64 column, with missing flags if it has nulls.
+fn arrow_integers(arr: &dyn Array) -> Result<ArrowCol<'_>, String> {
+    let missing = (arr.null_count() > 0).then(|| (0..arr.len()).map(|i| arr.is_null(i)).collect());
+    if let DataType::Int64 = arr.data_type() {
+        return Ok(ArrowCol::Integers(
+            Cow::Borrowed(arr.as_primitive::<Int64Type>().values()),
+            missing,
+        ));
+    }
+    let cast = arrow_cast::cast(arr, &DataType::Int64).map_err(|e| e.to_string())?;
+    let values = cast.as_primitive::<Int64Type>().values().to_vec();
+    Ok(ArrowCol::Integers(Cow::Owned(values), missing))
+}
+
+/// An integer Arrow array (any width, signed or not) as exact values.
+fn arrow_integer_values(arr: &dyn Array) -> Result<Vec<Value<'static>>, String> {
+    let exact = |v: Option<i128>| v.map_or(Value::Missing, Value::Integer);
+    if let DataType::UInt64 = arr.data_type() {
+        let a = arr.as_primitive::<UInt64Type>();
+        return Ok(a.iter().map(|v| exact(v.map(i128::from))).collect());
+    }
+    let cast = arrow_cast::cast(arr, &DataType::Int64).map_err(|e| e.to_string())?;
+    let a = cast.as_primitive::<Int64Type>();
+    Ok(a.iter().map(|v| exact(v.map(i128::from))).collect())
+}
+
 fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, String> {
     let arr = arr.as_ref();
     if let Some(texts) = arrow_strings(arr) {
@@ -337,6 +404,8 @@ fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, Stri
                     .into_iter()
                     .map(|t| t.map_or(Value::Missing, Value::Text))
                     .collect()
+            } else if value_type.is_integer() {
+                arrow_integer_values(values)?
             } else if value_type.is_numeric() {
                 arrow_numbers(values)?
                     .iter()
@@ -350,6 +419,16 @@ fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, Stri
             Ok(ArrowCol::Codes(codes, categories))
         }
         DataType::Null => Ok(ArrowCol::Numbers(Cow::Owned(vec![f64::NAN; arr.len()]))),
+        DataType::UInt64 => {
+            // Values past i64::MAX can't go in an i64 column: keep them exact as values.
+            let a = arr.as_primitive::<UInt64Type>();
+            if a.iter().flatten().all(|v| i64::try_from(v).is_ok()) {
+                arrow_integers(arr)
+            } else {
+                Ok(ArrowCol::Values(arrow_integer_values(arr)?))
+            }
+        }
+        dt if dt.is_integer() => arrow_integers(arr),
         dt if dt.is_numeric() || matches!(dt, DataType::Boolean) => {
             Ok(ArrowCol::Numbers(arrow_numbers(arr)?))
         }
@@ -498,8 +577,8 @@ impl Model {
     // ---- batches ------------------------------------------------------
 
     /// Score a batch given as one column spec per feature, in feature order:
-    /// `("numbers", float64 array)`, `("codes", int32 array, [categories])`
-    /// or `("values", [python values])`.
+    /// `("numbers", float64 array)`, `("integers", int64 array, bool mask or
+    /// None)`, `("codes", int32 array, [categories])` or `("values", [python values])`.
     #[pyo3(signature = (op, specs, parallel = true))]
     fn score_columns(
         &self,
@@ -524,6 +603,7 @@ impl Model {
         // Borrow everything as plain Rust data, so scoring can run without the GIL.
         enum Prepared<'a> {
             Numbers(&'a [f64]),
+            Integers(&'a [i64], Option<&'a [bool]>),
             Codes(&'a [i32], Vec<Value<'a>>),
             Values(Vec<Value<'a>>),
         }
@@ -532,6 +612,12 @@ impl Model {
             .map(|s| {
                 Ok(match s {
                     Spec::Numbers(a) => Prepared::Numbers(a.as_slice().map_err(value_error)?),
+                    Spec::Integers(a, mask) => Prepared::Integers(
+                        a.as_slice().map_err(value_error)?,
+                        mask.as_ref()
+                            .map(|m| m.as_slice().map_err(value_error))
+                            .transpose()?,
+                    ),
                     Spec::Codes(codes, cats) => Prepared::Codes(
                         codes.as_slice().map_err(value_error)?,
                         cats.iter().map(to_value).collect::<PyResult<_>>()?,
@@ -546,6 +632,10 @@ impl Model {
             .iter()
             .map(|p| match p {
                 Prepared::Numbers(v) => Column::Numbers(v),
+                Prepared::Integers(values, missing) => Column::Integers {
+                    values,
+                    missing: *missing,
+                },
                 Prepared::Codes(codes, categories) => Column::Codes { codes, categories },
                 Prepared::Values(v) => Column::Values(v),
             })

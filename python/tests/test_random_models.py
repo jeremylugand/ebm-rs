@@ -67,6 +67,7 @@ FEATURE_KINDS: dict[str, Any] = {
     "auto_int": None,  # integers; interpret decides continuous or nominal
     "text": "nominal",
     "int_codes": "nominal",  # numbers used as category codes
+    "big_int_codes": "nominal",  # Python ints of 10^16 and more, up to 2^64 - 1
     "ordinal": ["lo", "mid", "hi", "top"],
 }
 
@@ -123,6 +124,9 @@ def column(kind: str, n: int, rng: np.random.Generator) -> list[Any]:
         return list(rng.integers(-3, 4, n).astype(float))
     if kind == "text":
         return list(rng.choice(["a", "b", "c", "dd", "e e", "Ω"], n))
+    if kind == "big_int_codes":
+        codes = [10**16, 10**17 + 3, 2**62, -(10**18), 2**63 + 11, 2**64 - 1, 5]
+        return [codes[i] for i in rng.integers(0, len(codes), n)]
     if kind == "int_codes":
         return list(rng.choice([1, 2, 10, 20, 300], n).astype(float))
     if kind == "ordinal":
@@ -212,6 +216,8 @@ def probe_rows(model: Any, X: pd.DataFrame, rng: np.random.Generator) -> pd.Data
                 probes += [x, f"{x:.1f}", -x, x + 0.5]
                 if x.is_integer():
                     probes.append(int(x))
+                if c.lstrip("-").isdigit():
+                    probes += [int(c), int(c) + 1, np.int64(int(c)) if abs(int(c)) < 2**63 else 0]
         for p in probes:
             row = list(base)
             row[fi] = p
@@ -277,3 +283,62 @@ def test_numbers_match_categories_like_interpret() -> None:
     want = ref.eval_terms(Xt)[:, 0]
     np.testing.assert_array_equal(m.explain(Xt)[:, 0], want)
     assert len(set(want.tolist())) > 5  # the values really hit different bins
+
+
+def nullable_array(values: list[Any], dtype: str) -> Any:
+    """A pandas nullable integer array (``Int64``, ``UInt64``)."""
+    return pd.array(values, dtype=dtype)  # type: ignore[call-overload]
+
+
+def test_large_integer_codes_in_every_container() -> None:
+    """Integer inputs match categories by their exact digits, as in interpret, however
+    they arrive. As floats, codes of 10^16 and more are spelled differently."""
+    pl = pytest.importorskip("polars")
+    pa = pytest.importorskip("pyarrow")
+    signed = [10**16, 10**17 + 1, 2**60, -(10**18), 12345678901234567, 1, 2]
+    unsigned = [10**16, 2**63 + 11, 2**64 - 1, 1, 2]
+    rng = np.random.default_rng(0)
+    for codes in (signed, unsigned):
+        X = pd.DataFrame({"c": [codes[i] for i in rng.integers(0, len(codes), 1500)]}, dtype=object)
+        y = rng.integers(0, 2, len(X))
+        ref = ExplainableBoostingClassifier(
+            feature_types=["nominal"], interactions=0, max_rounds=100, outer_bags=1, n_jobs=1
+        ).fit(X, y)
+        m = ebm_rs.Ebm.from_interpret(ref)
+        want = ref.eval_terms(pd.DataFrame({"c": codes}, dtype=object))[:, 0]
+        assert np.count_nonzero(want) == len(codes)  # every code has its own bin
+        dtype = np.int64 if codes is signed else np.uint64
+        pl_dtype = pl.Int64 if codes is signed else pl.UInt64
+        pa_type = pa.int64() if codes is signed else pa.uint64()
+        nullable = "Int64" if codes is signed else "UInt64"
+        containers: dict[str, Any] = {
+            "object frame": pd.DataFrame({"c": codes}, dtype=object),
+            "typed frame": pd.DataFrame({"c": np.array(codes, dtype)}),
+            "nullable frame": pd.DataFrame({"c": nullable_array(codes, nullable)}),
+            "numpy": np.array(codes, dtype).reshape(-1, 1),
+            "list of rows": [[c] for c in codes],
+            "dict of lists": {"c": codes},
+            "category frame": pd.DataFrame(
+                {"c": pd.Series(codes, dtype=object).astype("category")}
+            ),
+            "polars": pl.DataFrame({"c": pl.Series(codes, dtype=pl_dtype)}),
+            "pyarrow": pa.table({"c": pa.array(codes, pa_type)}),
+            "pyarrow dictionary": pa.table({"c": pa.array(codes, pa_type).dictionary_encode()}),
+        }
+        for name, Xt in containers.items():
+            np.testing.assert_array_equal(m.explain(Xt)[:, 0], want, err_msg=name)
+        for c, w in zip(codes, want, strict=True):
+            assert m.explain_one([c])["c"] == w
+            assert m.explain_one([np.array(c, dtype)[()]])["c"] == w
+
+        # With missing values: nullable pandas, polars and Arrow columns.
+        with_na = [*codes, None]
+        want_na = ref.eval_terms(pd.DataFrame({"c": with_na}, dtype=object))[:, 0]
+        for name, Xt in {
+            "nullable frame": pd.DataFrame({"c": nullable_array(with_na, nullable)}),
+            "polars": pl.DataFrame({"c": pl.Series(with_na, dtype=pl_dtype)}),
+            "pyarrow": pa.table({"c": pa.array(with_na, pa_type)}),
+        }.items():
+            np.testing.assert_array_equal(
+                m.explain(Xt)[:, 0], want_na, err_msg=f"{name} with nulls"
+            )

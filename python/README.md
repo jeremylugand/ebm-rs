@@ -64,6 +64,10 @@ model.explain_one([42, "blue", 3])  # {"age": ..., "color": ..., "age & color": 
 
 Extra columns are ignored. Missing values can be `None`, `NaN`, `pd.NA` or nulls.
 
+Integers stay exact (Python and numpy ints, and integer columns of every input type),
+so on a categorical feature an ID-like code such as `12345678901234567` finds its
+category the way it does in `interpret`, even past the range where floats are exact.
+
 ## Speed
 
 Batch methods release the GIL. With `parallel=True` (the default) they use every core

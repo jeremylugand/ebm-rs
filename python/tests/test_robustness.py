@@ -60,7 +60,8 @@ class Weird:
 scalars = st.one_of(
     st.none(),
     st.floats(allow_nan=True, allow_infinity=True),
-    st.integers(min_value=-(2**80), max_value=2**80),
+    st.integers(min_value=-(2**130), max_value=2**130),
+    st.sampled_from([10**16, 2**63 + 11, 2**64 - 1, -(2**63), 10**16 + 0.0, np.uint64(2**64 - 1)]),
     st.booleans(),
     st.text(max_size=8),
     st.sampled_from(["red", "blue", "10", "20", "S", "L", " 1.5 ", "nan", "-inf", ""]),
@@ -125,6 +126,12 @@ columns = st.one_of(
     ),
     st.lists(st.one_of(st.none(), st.integers(-(2**62), 2**62)), min_size=3, max_size=3).map(
         lambda v: pd.Series(v, dtype="Int64")
+    ),
+    st.lists(st.integers(0, 2**64 - 1), min_size=3, max_size=3).map(
+        lambda v: pd.Series(np.array(v, dtype=np.uint64))
+    ),
+    st.lists(st.one_of(st.none(), st.integers(0, 2**64 - 1)), min_size=3, max_size=3).map(
+        lambda v: pd.Series(v, dtype="UInt64")
     ),
     st.lists(st.booleans(), min_size=3, max_size=3).map(lambda v: pd.Series(v, dtype=bool)),
     st.lists(st.one_of(st.none(), st.text(max_size=4)), min_size=3, max_size=3).map(

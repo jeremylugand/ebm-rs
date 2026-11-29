@@ -98,7 +98,8 @@ fn column_and_value_conversions() {
     assert!(!Column::from(values).is_empty());
 
     assert_eq!(Value::from(1.5), Value::Number(1.5));
-    assert_eq!(Value::from(-2_i64), Value::Number(-2.0));
+    assert_eq!(Value::from(-2_i64), Value::Integer(-2));
+    assert_eq!(Value::from(u64::MAX), Value::Integer(u64::MAX.into()));
     assert_eq!(Value::from("a"), Value::Text("a"));
     assert_eq!(Value::from(None::<f64>), Value::Missing);
     assert_eq!(Value::from(Some("b")), Value::Text("b"));
@@ -396,4 +397,160 @@ fn numbers_match_categories_as_interpret_spells_them() {
     assert_eq!(c(-0.0), 70.0);
     assert_eq!(c(f64::NEG_INFINITY), 70.0);
     assert_eq!(c(f64::NAN), 0.0);
+}
+
+/// Integers match categories by their exact digits, so codes of 10^16 and more
+/// (spelled differently as floats) still find their category.
+#[test]
+fn integers_match_categories_by_their_digits() {
+    let big = "10000000000000001";
+    let huge = "18446744073709551615"; // u64::MAX
+    let mut j = base();
+    j["ebm"]["features"][1]["categories"] = json!([["7", big, huge, "-5", "1e+16"]]);
+    j["ebm"]["terms"][1]["scores"] = json!([0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+    let m = load(&j);
+    let c = |v: Value<'_>| score(&m, &[Value::Missing, v]);
+    assert_eq!(c(Value::Integer(7)), 10.0);
+    assert_eq!(c(Value::Integer(10_000_000_000_000_001)), 20.0);
+    assert_eq!(c(Value::from(u64::MAX)), 30.0);
+    assert_eq!(c(Value::Integer(-5)), 40.0);
+    // 10^16 as an integer is "10000000000000000", not the float spelling "1e+16".
+    assert_eq!(c(Value::Integer(10_000_000_000_000_000)), 60.0);
+    assert_eq!(c(Value::Number(1e16)), 50.0);
+    // As a float, 10000000000000001 rounds to 1e16, spelled "1e+16".
+    assert_eq!(c(Value::Number(10_000_000_000_000_001_f64)), 50.0);
+    assert_eq!(c(Value::Integer(i128::MAX)), 60.0);
+
+    // The same through every batch path.
+    let ints: [i64; 5] = [7, 10_000_000_000_000_001, -5, 10_000_000_000_000_000, 0];
+    let mask = [false, false, false, false, true];
+    let x = [f64::NAN; 5];
+    let want = [10.0, 20.0, 40.0, 60.0, 0.0];
+    let ints_col = Column::Integers {
+        values: &ints,
+        missing: Some(&mask),
+    };
+    assert_eq!(
+        m.decision_function_batch(&[Column::Numbers(&x), ints_col])
+            .unwrap(),
+        want
+    );
+    #[cfg(feature = "parallel")]
+    assert_eq!(
+        m.decision_function_batch_par(&[Column::Numbers(&x), ints_col])
+            .unwrap(),
+        want
+    );
+    let values: Vec<Value<'_>> = ints
+        .iter()
+        .zip(mask)
+        .map(|(&n, m)| if m { Value::Missing } else { Value::from(n) })
+        .collect();
+    assert_eq!(
+        m.decision_function_batch(&[Column::Numbers(&x), Column::Values(&values)])
+            .unwrap(),
+        want
+    );
+    let codes = [0, 1, 2, 3, -1];
+    let categories = &values[..4];
+    let codes_col = Column::Codes {
+        codes: &codes,
+        categories,
+    };
+    assert_eq!(
+        m.decision_function_batch(&[Column::Numbers(&x), codes_col])
+            .unwrap(),
+        want
+    );
+}
+
+#[test]
+fn integers_on_a_continuous_feature() {
+    let m = load(&base());
+    let x: [i64; 5] = [0, 1, 2, 3, i64::MIN];
+    let c = [None; 5];
+    // bins: (<1), [1, 2), (>=2), (>=2), (<1)
+    let want = [1.0, 2.0, 3.0, 3.0, 1.0];
+    let got = m
+        .decision_function_batch(&[Column::from(&x[..]), Column::Texts(&c)])
+        .unwrap();
+    assert_eq!(got, want);
+    for (i, &n) in x.iter().enumerate() {
+        assert_eq!(score(&m, &[Value::from(n), Value::Missing]), want[i]);
+    }
+    let missing = [true, false, false, false, false];
+    let col = Column::Integers {
+        values: &x,
+        missing: Some(&missing),
+    };
+    let got = m
+        .decision_function_batch(&[col, Column::Texts(&c)])
+        .unwrap();
+    assert_eq!(got, [0.0, 2.0, 3.0, 3.0, 1.0]);
+}
+
+/// Missing flags line up with their rows past the first chunk of a batch.
+#[test]
+fn integer_missing_flags_across_chunks() {
+    let m = load(&base());
+    let n = 2000;
+    let x: Vec<i64> = (0..n).map(|i| (i % 4) as i64).collect();
+    let c: Vec<i64> = (0..n).map(|i| if i % 3 == 0 { 10 } else { 5 }).collect();
+    let missing_x: Vec<bool> = (0..n).map(|i| i % 7 == 0).collect();
+    let missing_c: Vec<bool> = (0..n).map(|i| i % 5 == 0).collect();
+    let want: Vec<f64> = (0..n)
+        .map(|i| {
+            let bx = if missing_x[i] { 0 } else { [1, 2, 3, 3][i % 4] };
+            let bc = if missing_c[i] {
+                0
+            } else if i % 3 == 0 {
+                3
+            } else {
+                4
+            };
+            (bx + 10 * bc) as f64
+        })
+        .collect();
+    let cols = [
+        Column::Integers {
+            values: &x,
+            missing: Some(&missing_x),
+        },
+        Column::Integers {
+            values: &c,
+            missing: Some(&missing_c),
+        },
+    ];
+    assert_eq!(m.decision_function_batch(&cols).unwrap(), want);
+    #[cfg(feature = "parallel")]
+    assert_eq!(m.decision_function_batch_par(&cols).unwrap(), want);
+}
+
+#[test]
+fn integer_mask_of_the_wrong_length() {
+    let m = load(&base());
+    let x = [1_i64, 2];
+    let c = [None, None];
+    let col = Column::Integers {
+        values: &x,
+        missing: Some(&[false]),
+    };
+    let err = m
+        .decision_function_batch(&[col, Column::Texts(&c)])
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::MaskLength {
+                column: 0,
+                values: 2,
+                mask: 1
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "column 0 has 2 values but a missing mask of length 1"
+    );
 }

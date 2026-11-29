@@ -10,6 +10,7 @@ _Op = Literal["decision_function", "predict_proba", "predict", "explain"]
 # One column of a batch, as the compiled module expects it.
 _Spec = (
     tuple[Literal["numbers"], NDArray[np.float64]]
+    | tuple[Literal["integers"], NDArray[np.int64], NDArray[np.bool_] | None]
     | tuple[Literal["codes"], NDArray[np.int32], list[Any]]
     | tuple[Literal["values"], list[Any]]
 )

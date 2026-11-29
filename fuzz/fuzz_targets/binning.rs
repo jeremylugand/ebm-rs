@@ -19,6 +19,9 @@ struct Input {
     xs: Vec<f64>,
     texts: Vec<String>,
     codes: Vec<i32>,
+    integers: Vec<(i64, bool)>,
+    /// Integers to add as categories, spelled as their digits.
+    integer_categories: Vec<i64>,
 }
 
 /// interpret's rule: missing (NaN) is bin 0, and a value equal to a cut
@@ -71,7 +74,8 @@ fuzz_target!(|input: Input| {
     cuts.sort_by(f64::total_cmp);
     cuts.dedup_by(|a, b| a == b); // also merges -0.0 with 0.0
     let mut cats: Vec<String> = Vec::new();
-    for c in input.categories.into_iter().take(300) {
+    let spelled = input.integer_categories.iter().take(50).map(i64::to_string);
+    for c in input.categories.into_iter().take(300).chain(spelled) {
         if !cats.contains(&c) {
             cats.push(c);
         }
@@ -129,6 +133,29 @@ fuzz_target!(|input: Input| {
     assert_same(&got, &want, "texts, row by row");
     let opt: Vec<Option<&str>> = texts.iter().map(|s| Some(s.as_str())).collect();
     assert_same(&batch(&m, &[Column::Texts(&opt), Column::Texts(&opt)]), &got, "texts, batch");
+
+    // Integers: exact digits on the categorical feature, nearest float on the
+    // continuous one; through single rows and Integers columns with missing flags.
+    let pairs: Vec<(i64, bool)> = input.integers.into_iter().take(500).collect();
+    let ints: Vec<i64> = pairs.iter().map(|p| p.0).collect();
+    let missing: Vec<bool> = pairs.iter().map(|p| p.1).collect();
+    let want: Vec<f64> = pairs
+        .iter()
+        .map(|&(n, m)| {
+            if m {
+                return 0.0;
+            }
+            let c = cats.iter().position(|c| *c == n.to_string()).map_or(cats.len() + 1, |i| i + 1);
+            continuous_bin(&cuts, n as f64) as f64 + 1000.0 * c as f64
+        })
+        .collect();
+    let rows: Vec<Vec<Value<'_>>> = pairs
+        .iter()
+        .map(|&(n, m)| vec![if m { Value::Missing } else { Value::from(n) }; 2])
+        .collect();
+    assert_same(&row_by_row(&m, &rows), &want, "integers, row by row");
+    let col = Column::Integers { values: &ints, missing: Some(&missing) };
+    assert_same(&batch(&m, &[col, col]), &want, "integers, batch");
 
     // Dictionary codes over the categories (negative = missing, too large = unknown).
     let categories: Vec<Value<'_>> = cats.iter().map(|s| Value::Text(s)).collect();
