@@ -6,6 +6,8 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-11-29
+
 ### Changed
 
 - Python: lists of rows, dicts of lists and other plain sequences are read value
@@ -118,7 +120,8 @@ First release.
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
 
-[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.1.0...v0.2.0

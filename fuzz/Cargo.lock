@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "ebm"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "rayon",
  "serde",
