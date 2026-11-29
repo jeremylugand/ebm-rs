@@ -37,11 +37,15 @@ Changelog = "https://github.com/jeremylugand/ebm-rs/blob/main/CHANGELOG.md"
 test = ["pytest", "pandas", "polars", "pyarrow"]
 interpret = ["interpret-core"] # for the from_interpret test; skipped without it
 lint = ["ruff", "mypy", "pandas-stubs", "numpy", "pytest"]
-dev = [
+coverage = [
     "maturin",
-    "pip-audit",
+    "pytest-cov",
     { include-group = "test" },
     { include-group = "interpret" },
+]
+dev = [
+    "pip-audit",
+    { include-group = "coverage" },
     { include-group = "lint" },
 ]
 

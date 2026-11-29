@@ -47,6 +47,15 @@ cargo test && cargo test --no-default-features
 .venv/bin/ruff check . && .venv/bin/ruff format --check . && (cd python && ../.venv/bin/mypy)
 ```
 
+CI also measures line coverage and fails if it drops below the floors set in the
+`coverage` job of [`.github/workflows/ci.yml`](.github/workflows/ci.yml). To see it
+locally (needs `cargo install cargo-llvm-cov` and
+`uv pip install --group python/pyproject.toml:coverage`):
+
+```bash
+source .venv/bin/activate && eval "$(cargo llvm-cov show-env --sh)" && cargo llvm-cov clean --workspace && cargo test --all-features && (cd python && maturin develop --uv) && pytest python/tests --cov=ebm_rs --cov-report=term-missing && cargo llvm-cov report --workspace
+```
+
 ## Test fixtures
 
 `tests/fixtures/` holds models trained with `interpret`, with `interpret`'s own
