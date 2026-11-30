@@ -58,7 +58,11 @@ class Ebm:
     def __init__(self, model: _Model) -> None:
         self._model = model
         classes = model.classes
-        self._classes = None if classes is None else np.asarray(classes)
+        if classes is None:
+            self._classes = None
+        else:
+            mixed = any(type(label) is not type(classes[0]) for label in classes)
+            self._classes = np.asarray(classes, dtype=object if mixed else None)
 
     # ---- loading ----------------------------------------------------------
 
@@ -96,7 +100,7 @@ class Ebm:
     @property
     def classes(self) -> np.ndarray | None:
         """Class labels for a classifier, ``None`` for a regressor."""
-        return self._classes
+        return None if self._classes is None else self._classes.copy()
 
     @property
     def task(self) -> Literal["classification", "regression"]:
@@ -153,7 +157,10 @@ class Ebm:
         return self._model.predict_one(row)
 
     def explain_one(self, row: Mapping[str, Any] | Any) -> dict[str, float | list[float]]:
-        """Each term's contribution for one row, keyed by term name."""
+        """Each term's contribution for one row, keyed by term name.
+
+        Use ``explain([row])`` for positional rows if term names are ambiguous.
+        """
         return self._model.explain_one(row)
 
     # ---- input dispatch ---------------------------------------------------
@@ -161,9 +168,9 @@ class Ebm:
     def _score(self, op: _Op, X: Any, parallel: bool) -> np.ndarray:
         X = _plain_array(X)
         if _is_pandas_frame(X):
-            return self._model.score_columns(op, self._pandas_specs(X), parallel)
+            return self._model.score_columns(op, self._pandas_specs(X), parallel, len(X))
         if isinstance(X, np.ndarray):
-            return self._model.score_columns(op, self._numpy_specs(X), parallel)
+            return self._model.score_columns(op, self._numpy_specs(X), parallel, len(X))
         if isinstance(X, Mapping):
             return self._model.score_columns(op, self._mapping_specs(X), parallel)
         if isinstance(X, (list, tuple)):
@@ -183,7 +190,7 @@ class Ebm:
         if type(X).__name__ == "LazyFrame":
             raise TypeError("call .collect() on the polars LazyFrame first")
         if hasattr(X, "__array__"):  # array-likes with their own dtype
-            return self._model.score_columns(op, self._numpy_specs(np.asarray(X)), parallel)
+            return self._score(op, np.asarray(X), parallel)
         return self._score(op, list(X), parallel)
 
     def _rows_as_lists(self, X: list[Any] | tuple[Any, ...]) -> list[Any]:
@@ -296,7 +303,7 @@ _I64_MAX = np.iinfo(np.int64).max
 def _integer_spec(arr: np.ndarray) -> _Spec:
     """An integer column, kept exact: binned by its digits on categorical features.
     uint64 values past the int64 range go as Python ints instead."""
-    if arr.dtype == np.uint64 and arr.size and arr.max() > _I64_MAX:
+    if arr.dtype.kind == "u" and arr.dtype.itemsize == 8 and arr.size and int(arr.max()) > _I64_MAX:
         return ("values", arr.tolist())
     return ("integers", np.ascontiguousarray(arr, dtype=np.int64), None)
 

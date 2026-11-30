@@ -19,13 +19,14 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int32Type, Int64Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Schema};
 use ebm::{ClassLabel, Column, Ebm, FeatureKind, Link, Prediction, Task, Value};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySequence, PySet, PyString, PyTuple,
+    PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMapping, PySequence, PySet, PyString,
+    PyTuple,
 };
 use pyo3_arrow::PyTable;
 
@@ -114,6 +115,9 @@ fn read_value<'a>(obj: &'a Bound<'_, PyAny>, categorical: bool) -> PyResult<Read
     let ty = obj.get_type();
     let name = ty.name()?;
     let name = name.to_str()?;
+    if name == "MaskedConstant" && ty.module()?.to_str()? == "numpy.ma.core" {
+        return plain(Value::Missing);
+    }
     let numpy = ty
         .module()
         .is_ok_and(|m| m.to_str().is_ok_and(|m| m == "numpy"));
@@ -217,6 +221,7 @@ impl Model {
         op: Op,
         prepared: &[Prepared<'_>],
         parallel: bool,
+        n_rows: usize,
     ) -> PyResult<Py<PyAny>> {
         // Values borrow the text owned by their Read, so collect them first.
         let values: Vec<Vec<Value<'_>>> = prepared
@@ -249,9 +254,9 @@ impl Model {
                 Prepared::Objects(ObjectColumn::Values(_)) => Column::Values(values),
             })
             .collect();
-        let n = columns.first().map_or(0, Column::len);
+        let n = columns.first().map_or(n_rows, Column::len);
         let out = py
-            .detach(|| self.run(op, &columns, parallel))
+            .detach(|| self.run(op, &columns, parallel, n))
             .map_err(value_error)?;
         self.to_numpy(py, op, out, n)
     }
@@ -270,7 +275,7 @@ impl Model {
         })
     }
 
-    /// The row's values in feature order, from a dict or a sequence.
+    /// The row's values in feature order, from a mapping or a sequence.
     fn row<'py>(&self, row: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let n = self.inner.n_features();
         let mut items = Vec::with_capacity(n);
@@ -280,6 +285,13 @@ impl Model {
                     PyKeyError::new_err(format!("row has no value for feature '{name}'"))
                 })?;
                 items.push(v);
+            }
+        } else if !row.is_instance_of::<PyList>()
+            && !row.is_instance_of::<PyTuple>()
+            && let Ok(mapping) = row.cast::<PyMapping>()
+        {
+            for name in self.inner.feature_names() {
+                items.push(mapping.get_item(name)?);
             }
         } else {
             let len = row.len()?;
@@ -327,7 +339,16 @@ impl Model {
     }
 
     /// Score prepared columns; called without the GIL.
-    fn run(&self, op: Op, columns: &[Column<'_>], parallel: bool) -> ebm::Result<Output> {
+    fn run(
+        &self,
+        op: Op,
+        columns: &[Column<'_>],
+        parallel: bool,
+        n_rows: usize,
+    ) -> ebm::Result<Output> {
+        if columns.is_empty() && n_rows > 0 {
+            return self.run_without_features(op, n_rows);
+        }
         let m = &*self.inner;
         Ok(match (op, parallel) {
             (Op::DecisionFunction, true) => Output::Floats(m.decision_function_batch_par(columns)?),
@@ -365,6 +386,24 @@ impl Model {
                     ),
                 }
             }
+        })
+    }
+
+    fn run_without_features(&self, op: Op, n: usize) -> ebm::Result<Output> {
+        Ok(match op {
+            Op::DecisionFunction => Output::Floats(self.inner.intercept().repeat(n)),
+            Op::PredictProba => Output::Floats(self.inner.predict_proba(&[])?.repeat(n)),
+            Op::Predict => match self.inner.predict(&[])? {
+                Prediction::Value(value) => Output::Floats(vec![value; n]),
+                Prediction::Class(class) => {
+                    let Task::Classification { classes } = self.inner.task() else {
+                        unreachable!()
+                    };
+                    let index = classes.iter().position(|c| std::ptr::eq(c, class)).unwrap();
+                    Output::Classes(vec![index as i64; n])
+                }
+            },
+            Op::Explain => Output::Floats(Vec::new()),
         })
     }
 
@@ -650,26 +689,45 @@ fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, Stri
     }
 }
 
-/// Score one record batch, selecting the model's features by column name.
+fn arrow_feature_indexes<'a>(
+    schema: &Schema,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<Vec<usize>, String> {
+    names
+        .map(|name| {
+            let mut matches = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.name() == name);
+            let (index, _) = matches
+                .next()
+                .ok_or_else(|| format!("input has no column named '{name}'"))?;
+            if matches.next().is_some() {
+                return Err(format!("input has more than one column named '{name}'"));
+            }
+            Ok(index)
+        })
+        .collect()
+}
+
+/// Score one record batch with feature columns selected by the stream schema.
 fn score_record_batch(
     model: &Model,
     op: Op,
     batch: &RecordBatch,
+    indexes: &[usize],
     parallel: bool,
 ) -> Result<Output, String> {
-    let schema = batch.schema();
-    let cols = model
-        .inner
-        .feature_names()
-        .map(|name| {
-            let idx = schema
-                .index_of(name)
-                .map_err(|_| format!("input has no column named '{name}'"))?;
-            convert_arrow(name, batch.column(idx))
-        })
+    let cols = indexes
+        .iter()
+        .zip(model.inner.feature_names())
+        .map(|(&idx, name)| convert_arrow(name, batch.column(idx)))
         .collect::<Result<Vec<_>, _>>()?;
     let columns: Vec<Column> = cols.iter().map(ArrowCol::as_column).collect();
-    model.run(op, &columns, parallel).map_err(|e| e.to_string())
+    model
+        .run(op, &columns, parallel, batch.num_rows())
+        .map_err(|e| e.to_string())
 }
 
 #[pymethods]
@@ -783,6 +841,11 @@ impl Model {
         let exp = self.with_row(row, |v| self.inner.explain(v).map_err(value_error))?;
         let out = PyDict::new(py);
         for (name, c) in self.inner.term_names().zip(&exp.contributions) {
+            if out.contains(name)? {
+                return Err(PyValueError::new_err(format!(
+                    "more than one term is named '{name}'; use explain for contributions by position"
+                )));
+            }
             out.set_item(name, self.scores_to_py(py, c)?)?;
         }
         Ok(out)
@@ -793,13 +856,14 @@ impl Model {
     /// Score a batch given as one column spec per feature, in feature order:
     /// `("numbers", float64 array)`, `("integers", int64 array, bool mask or
     /// None)`, `("codes", int32 array, [categories])` or `("values", [python values])`.
-    #[pyo3(signature = (op, specs, parallel = true))]
+    #[pyo3(signature = (op, specs, parallel = true, n_rows = 0))]
     fn score_columns(
         &self,
         py: Python<'_>,
         op: &str,
         specs: &Bound<'_, PyList>,
         parallel: bool,
+        n_rows: usize,
     ) -> PyResult<Py<PyAny>> {
         let op = Op::parse(op)?;
         let n_features = self.inner.n_features();
@@ -837,7 +901,7 @@ impl Model {
                 })
             })
             .collect::<PyResult<Vec<_>>>()?;
-        self.score_prepared(py, op, &prepared, parallel)
+        self.score_prepared(py, op, &prepared, parallel, n_rows)
     }
 
     /// Score a list (or tuple) of rows, each a sequence of values in feature
@@ -887,7 +951,7 @@ impl Model {
             .enumerate()
             .map(|(j, c)| object_column(c, self.categorical(j)).map(Prepared::Objects))
             .collect::<PyResult<Vec<_>>>()?;
-        self.score_prepared(py, op, &prepared, parallel)
+        self.score_prepared(py, op, &prepared, parallel, n_rows)
     }
 
     /// Score anything with `__arrow_c_stream__` (polars, pyarrow, DuckDB, ...).
@@ -901,14 +965,18 @@ impl Model {
         parallel: bool,
     ) -> PyResult<Py<PyAny>> {
         let op = Op::parse(op)?;
-        let (batches, _schema) = table.into_inner();
+        let (mut batches, schema) = table.into_inner();
         let n: usize = batches.iter().map(RecordBatch::num_rows).sum();
         let out = py
             .detach(|| {
+                let indexes = arrow_feature_indexes(&schema, self.inner.feature_names())?;
+                if batches.is_empty() {
+                    batches.push(RecordBatch::new_empty(schema));
+                }
                 let mut floats = Vec::new();
                 let mut classes = Vec::new();
                 for batch in &batches {
-                    match score_record_batch(self, op, batch, parallel)? {
+                    match score_record_batch(self, op, batch, &indexes, parallel)? {
                         Output::Floats(v) => floats.extend(v),
                         Output::Classes(v) => classes.extend(v),
                     }

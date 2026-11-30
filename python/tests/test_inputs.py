@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from collections import UserDict
 from typing import Any
 
 import numpy as np
@@ -90,6 +91,34 @@ def test_masked_array_uses_missing_bins(m: ebm_rs.Ebm, container: str) -> None:
     np.testing.assert_array_equal(masked.mask, mask)
 
 
+def test_single_row_mapping_and_masked_values(m: ebm_rs.Ebm) -> None:
+    assert m.decision_function_one(UserDict(x=0.5, c="a")) == 11.0
+    row = np.ma.array([0.5, "a"], dtype=object, mask=[False, True], fill_value="10")
+    assert m.decision_function_one(row) == 1.0
+    assert m.predict_one(row) == 1.0
+    assert m.explain_one(row) == {"x": 1.0, "c": 0.0}
+
+
+def test_non_native_uint64_keeps_large_values_exact() -> None:
+    dtype = np.dtype(np.uint64).newbyteorder("S")
+    large = 2**63
+    j = copy.deepcopy(BASE)
+    j["ebm"]["features"][1]["categories"] = [[str(large), str(-large), "10"]]
+    m = ebm_rs.Ebm.from_json(json.dumps(j))
+    X = np.array([[1, large], [2, 10]], dtype=dtype)
+    np.testing.assert_array_equal(m.predict(X), [12.0, 33.0])
+    np.testing.assert_array_equal(m.predict({"x": X[:, 0], "c": X[:, 1]}), [12.0, 33.0])
+
+
+def test_explain_one_reports_colliding_term_names() -> None:
+    j = copy.deepcopy(BASE)
+    j["ebm"]["terms"].append({"term_features": ["x"], "scores": [0.0, -1.0, -2.0, -3.0, -4.0]})
+    m = ebm_rs.Ebm.from_json(json.dumps(j))
+    with pytest.raises(ValueError, match="more than one term is named 'x'"):
+        m.explain_one([0.5, "a"])
+    np.testing.assert_array_equal(m.explain([[0.5, "a"]]), [[1.0, 10.0, -1.0]])
+
+
 def test_lists_mixing_numbers_and_text(m: ebm_rs.Ebm) -> None:
     """numpy would turn these into strings ("10.0", "True"); they must stay numbers."""
     rows: list[list[Any]] = [[0.5, 10.0], [True, "a"], [2.5, 10]]
@@ -120,6 +149,46 @@ def test_class_label_types(classes: list[Any], intercept: float, want: Any) -> N
     assert m.link == "logit"
 
 
+@pytest.mark.parametrize("other", [0.5, "other", True])
+def test_mixed_classes_preserve_types_and_cannot_change_predictions(other: Any) -> None:
+    label = 2**53 + 1
+    m = model(classes=[label, other], intercept=-1.0)
+    assert m.predict_one([None, None]) == label
+    assert m.predict([[None, None]]).tolist() == [label]
+    classes = m.classes
+    assert classes is not None
+    assert classes.tolist() == [label, other]
+    assert type(classes[0]) is int
+    assert type(classes[1]) is type(other)
+    classes[0] = 99
+    assert m.predict([[None, None]]).tolist() == [label]
+
+
+@pytest.mark.parametrize(
+    ("scores", "probabilities", "label"),
+    [
+        (["inf", 1, "-inf"], [1.0, 0.0, 0.0], 0),
+        ([0, "inf", "inf"], [0.0, 0.5, 0.5], 1),
+        (["-inf"] * 3, [1 / 3] * 3, 0),
+        ([0, "nan", 1], [math.nan] * 3, 1),
+        (["inf", "nan", 0], [math.nan] * 3, 1),
+    ],
+)
+def test_multiclass_nonfinite_scores(
+    scores: list[Any], probabilities: list[float], label: int
+) -> None:
+    j = copy.deepcopy(BASE)
+    j["ebm"]["outputs"] = [{"task": "classification", "classes": [0, 1, 2], "link": "mlogit"}]
+    j["ebm"]["intercept"] = scores
+    j["ebm"]["terms"] = []
+    m = ebm_rs.Ebm.from_json(json.dumps(j))
+    row = [None, None]
+    assert m.predict_one(row) == label
+    np.testing.assert_array_equal(m.predict_proba_one(row), probabilities)
+    np.testing.assert_array_equal(m.predict([row]), [label])
+    np.testing.assert_array_equal(m.predict_proba([row]), [probabilities])
+
+
 def test_link_names() -> None:
     assert model().link == "identity"
     j = copy.deepcopy(BASE)
@@ -129,6 +198,38 @@ def test_link_names() -> None:
     j["ebm"]["intercept"] = [0.0, 0.0, 0.0]
     j["ebm"]["terms"] = []
     assert ebm_rs.Ebm.from_json(json.dumps(j)).link == "mlogit"
+
+
+@pytest.mark.parametrize("container", ["numpy", "rows", "pandas", "arrow"])
+def test_intercept_only_model_preserves_batch_size(container: str) -> None:
+    j = copy.deepcopy(BASE)
+    j["ebm"].update(features=[], terms=[], intercept=[7.0])
+    m = ebm_rs.Ebm.from_json(json.dumps(j))
+    X: Any = np.empty((3, 0))
+    if container == "rows":
+        X = [[], [], []]
+    elif container == "pandas":
+        pd = pytest.importorskip("pandas")
+        X = pd.DataFrame(index=range(3))
+    elif container == "arrow":
+        pa = pytest.importorskip("pyarrow")
+        X = pa.record_batch({"extra": [1, 2, 3]}).select([])
+    np.testing.assert_array_equal(m.predict(X), [7.0, 7.0, 7.0])
+    np.testing.assert_array_equal(m.decision_function(X), [7.0, 7.0, 7.0])
+    assert m.explain(X).shape == (3, 0)
+    with pytest.raises(ValueError, match="predict_proba needs a classification model"):
+        m.predict_proba(X)
+
+
+def test_intercept_only_classifier_preserves_multiclass_output_shapes() -> None:
+    j = copy.deepcopy(BASE)
+    j["ebm"]["outputs"] = [{"task": "classification", "classes": ["a", "b", "c"], "link": "mlogit"}]
+    j["ebm"].update(features=[], terms=[], intercept=[0.0, 2.0, 1.0])
+    m = ebm_rs.Ebm.from_json(json.dumps(j))
+    rows: list[list[Any]] = [[], []]
+    np.testing.assert_array_equal(m.predict(rows), ["b", "b"])
+    np.testing.assert_array_equal(m.predict_proba(rows), [m.predict_proba_one([])] * 2)
+    assert m.explain(rows).shape == (2, 0, 3)
 
 
 # ---- Arrow ----------------------------------------------------------------
@@ -164,6 +265,22 @@ def test_arrow_unsupported_types(m: ebm_rs.Ebm) -> None:
         m.decision_function(pa.table({"x": dates, "c": ["a", "b"]}))
     with pytest.raises(ValueError, match="unsupported dictionary values of type Date32"):
         m.decision_function(pa.table({"x": [1.0, 2.0], "c": dates.dictionary_encode()}))
+
+
+def test_arrow_validates_empty_and_ambiguous_schemas(m: ebm_rs.Ebm) -> None:
+    pa = pytest.importorskip("pyarrow")
+    empty = pa.Table.from_batches([], schema=pa.schema([("x", pa.float64()), ("c", pa.string())]))
+    assert m.decision_function(empty).shape == (0,)
+    with pytest.raises(ValueError, match="predict_proba needs a classification model"):
+        m.predict_proba(empty)
+    with pytest.raises(ValueError, match="no column named 'c'"):
+        m.predict(empty.select(["x"]))
+    bad = pa.Table.from_batches([], schema=pa.schema([("x", pa.date32()), ("c", pa.string())]))
+    with pytest.raises(ValueError, match="column 'x': unsupported type Date32"):
+        m.predict(bad)
+    duplicates = pa.Table.from_arrays([[0.5], [2.5], ["a"]], names=["x", "x", "c"])
+    with pytest.raises(ValueError, match="more than one column named 'x'"):
+        m.predict(duplicates)
 
 
 def test_polars_all_null_column(m: ebm_rs.Ebm) -> None:
