@@ -349,7 +349,13 @@ impl Ebm {
     ) -> Result<()> {
         let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
-        assert_eq!(out.len(), n * k, "output buffer has the wrong length");
+        let expected = n * k;
+        if out.len() != expected {
+            return Err(Error::OutputLength {
+                expected,
+                got: out.len(),
+            });
+        }
         self.for_each_chunk(out, k, parallel, |start, scratch, chunk| {
             self.score_chunk(&batch, start, &mut scratch.bins, chunk);
         });

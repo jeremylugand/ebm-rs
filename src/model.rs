@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
+use unicode_general_category::{GeneralCategory, get_general_category};
+
 use crate::error::{Error, Result, format_err};
 use crate::json::{CategoryEntry, ClassLabel, JsonF64, RawFeature, RawFile, RawTerm};
 
@@ -319,12 +321,22 @@ pub(crate) fn interpret_float_str(x: f64) -> String {
         return "-inf".into();
     }
     let x = x + 0.0; // -0.0 -> 0.0
-    let sci = format!("{x:e}"); // shortest digits, e.g. "1.5e-7"
+    let shortest = format!("{x:e}");
+    let (mantissa, _) = shortest.split_once('e').expect("LowerExp has an exponent");
+    let precision = mantissa.bytes().filter(u8::is_ascii_digit).count() - 1;
+    // Shortest formatting can choose the upper decimal on ties. Python rounds
+    // these ties to even, as Rust's formatter does with an explicit precision.
+    let sci = format!("{x:.precision$e}");
     let (mantissa, exp) = sci.split_once('e').expect("LowerExp has an exponent");
     let exp: i32 = exp.parse().expect("LowerExp exponent is an integer");
     if (-4..16).contains(&exp) {
-        // Fixed notation; Rust's Display already omits a trailing ".0".
-        format!("{x}")
+        let decimals = (precision as i32 - exp).max(0) as usize;
+        let fixed = format!("{x:.decimals$}");
+        if fixed.contains('.') {
+            fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            fixed
+        }
     } else {
         let sign = if exp >= 16 { '+' } else { '-' };
         format!("{mantissa}e{sign}{:02}", exp.abs())
@@ -333,9 +345,44 @@ pub(crate) fn interpret_float_str(x: f64) -> String {
 
 fn parse_float(s: &str) -> Option<f64> {
     let t = s.trim();
-    t.parse::<f64>()
-        .ok()
-        .or_else(|| crate::json::special_float(&t.to_ascii_lowercase()))
+    if let Ok(value) = t.parse::<f64>() {
+        return Some(value);
+    }
+    if t.is_ascii() && !t.contains('_') {
+        return None;
+    }
+
+    let mut normalized = String::with_capacity(t.len());
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            if !normalized.as_bytes().last().is_some_and(u8::is_ascii_digit)
+                || chars.peek().copied().and_then(decimal_digit).is_none()
+            {
+                return None;
+            }
+        } else {
+            normalized.push(decimal_digit(c).unwrap_or(c));
+        }
+    }
+    normalized.parse().ok()
+}
+
+fn decimal_digit(c: char) -> Option<char> {
+    if c.is_ascii() {
+        return c.is_ascii_digit().then_some(c);
+    }
+    let is_digit = |c| get_general_category(c) == GeneralCategory::DecimalNumber;
+    if !is_digit(c) {
+        return None;
+    }
+    // Unicode decimal digits occur in consecutive sets of ten. Adjacent sets
+    // (such as mathematical styles) can be treated as one run modulo ten.
+    let mut start = c as u32;
+    while char::from_u32(start - 1).is_some_and(is_digit) {
+        start -= 1;
+    }
+    char::from_u32(u32::from(b'0') + (c as u32 - start) % 10)
 }
 
 #[derive(Debug, Clone)]
@@ -410,6 +457,12 @@ impl Ebm {
                 let classes = output
                     .classes
                     .ok_or_else(|| Error::Format("classification model has no classes".into()))?;
+                if link == Link::Logit && classes.len() != 2 {
+                    return format_err(format!(
+                        "logit requires exactly 2 classes, found {}",
+                        classes.len()
+                    ));
+                }
                 let expected = if classes.len() <= 2 { 1 } else { classes.len() };
                 if n_scores != expected {
                     return format_err(format!(
@@ -440,11 +493,12 @@ impl Ebm {
             .into_iter()
             .map(build_feature)
             .collect::<Result<Vec<_>>>()?;
-        let by_name: HashMap<&str, usize> = features
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.name.as_str(), i))
-            .collect();
+        let mut by_name = HashMap::with_capacity(features.len());
+        for (i, f) in features.iter().enumerate() {
+            if by_name.insert(f.name.as_str(), i).is_some() {
+                return format_err(format!("duplicate feature name '{}'", f.name));
+            }
+        }
         let mut slots = Vec::new();
         let mut first_slot = Vec::with_capacity(features.len());
         for (fi, f) in features.iter().enumerate() {
@@ -670,9 +724,10 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
         cuts.into_iter()
             .map(|level| {
                 let cuts: Vec<f64> = level.into_iter().map(|JsonF64(c)| c).collect();
-                if cuts
-                    .windows(2)
-                    .any(|w| w[0].partial_cmp(&w[1]) != Some(std::cmp::Ordering::Less))
+                if cuts.iter().any(|c| c.is_nan())
+                    || cuts
+                        .windows(2)
+                        .any(|w| w[0].partial_cmp(&w[1]) != Some(std::cmp::Ordering::Less))
                 {
                     return format_err(format!("feature '{}': cuts are not increasing", raw.name));
                 }
@@ -694,7 +749,15 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
                         CategoryEntry::Many(v) => v.as_slice(),
                     };
                     for name in names {
-                        lookup.insert(name.clone(), i + 1);
+                        if lookup
+                            .insert(name.clone(), i + 1)
+                            .is_some_and(|bin| bin != i + 1)
+                        {
+                            return format_err(format!(
+                                "feature '{}': category '{name}' is in multiple bins",
+                                raw.name
+                            ));
+                        }
                     }
                 }
                 // A number matches the category spelled the way interpret
@@ -716,14 +779,14 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
                     })
                     .collect();
                 // missing + categories + unknown
-                Binning::Categorical {
+                Ok(Binning::Categorical {
                     lookup,
                     numeric,
                     integers,
                     n_bins: level.len() + 2,
-                }
+                })
             })
-            .collect()
+            .collect::<Result<_>>()?
     };
     if levels.is_empty() {
         return format_err(format!("feature '{}' has no binning levels", raw.name));
@@ -763,18 +826,19 @@ fn build_term(
         shape.push(n_scores);
     }
 
-    let mut scores = Vec::with_capacity(shape.iter().product());
-    flatten_scores(&raw.scores, &shape, &mut scores)
-        .map_err(|e| Error::Format(format!("term '{name}': {e}")))?;
-
     // Row-major strides, with each step along the last feature axis moving
     // past the n_scores values of one cell.
     let mut dims = vec![(0, 0); n_dims];
     let mut stride = n_scores;
     for d in (0..n_dims).rev() {
         dims[d] = (picked[d], stride);
-        stride *= shape[d];
+        stride = stride.checked_mul(shape[d]).ok_or_else(|| {
+            Error::Format(format!("term '{name}': score dimensions are too large"))
+        })?;
     }
+    let mut scores = Vec::new();
+    flatten_scores(&raw.scores, &shape, &mut scores)
+        .map_err(|e| Error::Format(format!("term '{name}': {e}")))?;
     Ok(Term { name, dims, scores })
 }
 
@@ -819,6 +883,17 @@ pub(crate) fn sigmoid(x: f64) -> f64 {
 
 pub(crate) fn softmax_in_place(xs: &mut [f64]) {
     let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if max.is_infinite() {
+        if xs.iter().any(|x| x.is_nan()) {
+            xs.fill(f64::NAN);
+        } else {
+            let probability = 1.0 / xs.iter().filter(|&&x| x == max).count() as f64;
+            for x in xs {
+                *x = if *x == max { probability } else { 0.0 };
+            }
+        }
+        return;
+    }
     let mut sum = 0.0;
     for x in xs.iter_mut() {
         *x = (*x - max).exp();
@@ -832,6 +907,9 @@ pub(crate) fn softmax_in_place(xs: &mut [f64]) {
 fn argmax(xs: &[f64]) -> usize {
     let mut best = 0;
     for (i, &x) in xs.iter().enumerate() {
+        if x.is_nan() {
+            return i;
+        }
         if x > xs[best] {
             best = i;
         }

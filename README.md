@@ -158,7 +158,9 @@ Binning follows `interpret` exactly:
   10^16 and more find their category.
 
 Other links (`probit`, `cloglog`, …) are rejected with `Error::UnsupportedLink` when the
-model loads.
+model loads. Integer class labels in JSON must fit in a signed 64-bit integer.
+Log-link regression uses the standard floating-point exponential, whose overflow
+and underflow thresholds can differ from InterpretML's implementation.
 
 ## Performance
 

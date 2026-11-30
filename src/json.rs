@@ -24,9 +24,36 @@ pub(crate) struct RawEbm {
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawOutput {
     pub task: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_classes")]
     pub classes: Option<Vec<ClassLabel>>,
     pub link: String,
+}
+
+fn deserialize_classes<'de, D>(d: D) -> Result<Option<Vec<ClassLabel>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // Keep integer tokens distinct from float tokens even outside the i64 range.
+    // Deserializing the untagged enum directly would round those tokens to f64.
+    let labels = Option::<Vec<&serde_json::value::RawValue>>::deserialize(d)?;
+    labels
+        .map(|labels| {
+            labels
+                .into_iter()
+                .map(|label| {
+                    let text = label.get();
+                    if (text.as_bytes()[0].is_ascii_digit() || text.starts_with('-'))
+                        && !text.contains(['.', 'e', 'E'])
+                    {
+                        return text.parse().map(ClassLabel::Int).map_err(|_| {
+                            de::Error::custom("integer class label is outside the int64 range")
+                        });
+                    }
+                    serde_json::from_str(text).map_err(de::Error::custom)
+                })
+                .collect()
+        })
+        .transpose()
 }
 
 #[derive(Debug, Deserialize)]

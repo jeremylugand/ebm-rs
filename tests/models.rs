@@ -246,6 +246,18 @@ fn malformed_models_are_rejected() {
         ("classification model has no classes", |j| {
             j["ebm"]["outputs"][0]["task"] = json!("classification")
         }),
+        ("logit requires exactly 2 classes, found 0", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [], "link": "logit"}]);
+        }),
+        ("logit requires exactly 2 classes, found 1", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [0], "link": "logit"}]);
+        }),
+        ("integer class label is outside the int64 range", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [0, u64::MAX], "link": "logit"}]);
+        }),
         ("3 classes but 1 intercept values", |j| {
             j["ebm"]["outputs"] =
                 json!([{"task": "classification", "classes": [0, 1, 2], "link": "mlogit"}]);
@@ -268,6 +280,15 @@ fn malformed_models_are_rejected() {
         }),
         ("feature 'x': cuts are not increasing", |j| {
             j["ebm"]["features"][0]["cuts"] = json!([[2.0, 1.0]])
+        }),
+        ("feature 'x': cuts are not increasing", |j| {
+            j["ebm"]["features"][0]["cuts"] = json!([["nan"]]);
+        }),
+        ("duplicate feature name 'x'", |j| {
+            j["ebm"]["features"][1]["name"] = json!("x");
+        }),
+        ("feature 'c': category 'a' is in multiple bins", |j| {
+            j["ebm"]["features"][1]["categories"] = json!([["a", ["a", "b"]]]);
         }),
         ("feature 'c' has no categories", |j| {
             j["ebm"]["features"][1] = json!({"name": "c", "type": "ordinal"})
@@ -306,6 +327,94 @@ fn malformed_models_are_rejected() {
             "expected an error containing {want:?}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn huge_malformed_score_dimensions_return_errors() {
+    let max_axes = (0..)
+        .take_while(|&n| 5usize.checked_pow(n).is_some())
+        .last()
+        .unwrap();
+    for axes in [max_axes as usize, max_axes as usize + 1] {
+        let mut j = base();
+        j["ebm"]["terms"][0]["term_features"] = json!(vec!["x"; axes]);
+        j["ebm"]["terms"][0]["scores"] = json!([]);
+        assert!(matches!(
+            Ebm::from_json_str(&j.to_string()),
+            Err(Error::Format(_))
+        ));
+    }
+}
+
+#[test]
+fn wrong_output_length_returns_an_error_before_writing() {
+    let m = load(&base());
+    let columns = [
+        Column::Numbers(&[0.0, 1.0]),
+        Column::Texts(&[Some("a"), None]),
+    ];
+    let mut out = [-1.0];
+    let err = m
+        .decision_function_batch_into(&columns, &mut out)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::OutputLength {
+            expected: 2,
+            got: 1
+        }
+    ));
+    assert_eq!(out, [-1.0]);
+}
+
+#[test]
+fn continuous_text_accepts_decimal_digits_and_separators() {
+    let m = load(&base());
+    for (text, want) in [
+        ("1_0", 3.0),
+        ("１_０e-١", 2.0),
+        ("𝟙_𝟘", 3.0),
+        ("1__0", 4.0),
+        ("1_e0", 4.0),
+        ("1_", 4.0),
+    ] {
+        assert_eq!(
+            score(&m, &[Value::Text(text), Value::Missing]),
+            want,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn fractional_category_formatting_breaks_ties_to_even() {
+    let mut j = base();
+    j["ebm"]["features"][1]["categories"] = json!([[
+        "1000000000000000.2",
+        "1000000000000000.3",
+        "1000000000000000.8"
+    ]]);
+    let m = load(&j);
+    assert_eq!(
+        score(
+            &m,
+            &[
+                Value::Missing,
+                Value::Number(1_000_000_000_000_000.0 + 0.25)
+            ]
+        ),
+        10.0
+    );
+    assert_eq!(
+        score(
+            &m,
+            &[
+                Value::Missing,
+                Value::Number(1_000_000_000_000_000.0 + 0.75)
+            ]
+        ),
+        30.0
+    );
 }
 
 #[test]

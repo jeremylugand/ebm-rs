@@ -53,6 +53,15 @@ pub enum Error {
         mask: usize,
     },
 
+    /// The caller-provided output buffer has the wrong number of scores.
+    #[error("output buffer has length {got}, expected {expected}")]
+    OutputLength {
+        /// Number of scores in the batch.
+        expected: usize,
+        /// Length of the caller's output buffer.
+        got: usize,
+    },
+
     /// A classification-only method (such as `predict_proba`) was called
     /// on a regression model.
     #[error(
