@@ -371,6 +371,17 @@ fn wrong_output_length_returns_an_error_before_writing() {
         }
     ));
     assert_eq!(out, [-1.0]);
+    #[cfg(feature = "parallel")]
+    {
+        assert!(matches!(
+            m.decision_function_batch_par_into(&columns, &mut out),
+            Err(Error::OutputLength {
+                expected: 2,
+                got: 1
+            })
+        ));
+        assert_eq!(out, [-1.0]);
+    }
 }
 
 #[test]

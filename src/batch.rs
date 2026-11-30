@@ -99,6 +99,19 @@ impl<'a> From<&'a [Value<'a>]> for Column<'a> {
     }
 }
 
+fn output_len(rows: usize, width: usize) -> Result<usize> {
+    rows.checked_mul(width).ok_or(Error::OutputTooLarge)
+}
+
+fn output_buffer<T: Clone>(rows: usize, width: usize, value: T) -> Result<Vec<T>> {
+    let len = output_len(rows, width)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| Error::OutputTooLarge)?;
+    out.resize(len, value);
+    Ok(out)
+}
+
 /// Bin a slice of an integer column (`missing`, if given, is the same slice
 /// of its missing flags). Kept out of `bin_column` so its hot float loop
 /// optimizes as before.
@@ -312,25 +325,29 @@ impl Ebm {
         parallel: bool,
         f: impl Fn(usize, &mut Scratch, &mut [T]) + Sync,
     ) {
+        if out.is_empty() {
+            return;
+        }
+        let rows_per_chunk = CHUNK.min(out.len() / width);
         let new_scratch = || Scratch {
             bins: vec![0u32; self.slots.len() * CHUNK],
             scores: vec![0.0; CHUNK * self.n_scores()],
         };
-        let step = CHUNK * width;
+        let step = rows_per_chunk * width;
         #[cfg(feature = "parallel")]
         if self.use_threads(parallel, out.len(), width) {
             use rayon::prelude::*;
             out.par_chunks_mut(step)
                 .enumerate()
                 .for_each_init(new_scratch, |scratch, (i, chunk)| {
-                    f(i * CHUNK, scratch, chunk)
+                    f(i * rows_per_chunk, scratch, chunk)
                 });
             return;
         }
         let _ = parallel;
         let mut scratch = new_scratch();
         for (i, chunk) in out.chunks_mut(step).enumerate() {
-            f(i * CHUNK, &mut scratch, chunk);
+            f(i * rows_per_chunk, &mut scratch, chunk);
         }
     }
 
@@ -340,7 +357,8 @@ impl Ebm {
     #[cfg(feature = "parallel")]
     fn use_threads(&self, parallel: bool, len: usize, width: usize) -> bool {
         let rows = len / width.max(1);
-        parallel && rows * (self.used_slots.len() + self.terms.len()) >= PAR_MIN_WORK
+        let work_per_row = self.used_slots.len().saturating_add(self.terms.len());
+        parallel && rows.saturating_mul(work_per_row) >= PAR_MIN_WORK
     }
 
     fn decision_function_impl(
@@ -351,7 +369,7 @@ impl Ebm {
     ) -> Result<()> {
         let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
-        let expected = n * k;
+        let expected = output_len(n, k)?;
         if out.len() != expected {
             return Err(Error::OutputLength {
                 expected,
@@ -367,8 +385,8 @@ impl Ebm {
     fn explain_impl(&self, columns: &[Column<'_>], parallel: bool) -> Result<Vec<f64>> {
         let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
-        let width = self.terms.len() * k;
-        let mut out = vec![0.0; n * width];
+        let width = output_len(self.terms.len(), k)?;
+        let mut out = output_buffer(n, width, 0.0)?;
         if width == 0 {
             return Ok(out);
         }
@@ -396,7 +414,7 @@ impl Ebm {
         }
         if self.link == Link::Monoclassification {
             let n = self.check_columns(columns)?;
-            let mut out = vec![0.0; n];
+            let mut out = output_buffer(n, 1, 0.0)?;
             self.decision_function_impl(columns, &mut out, parallel)?;
             for score in &mut out {
                 *score = crate::model::monoclass_probability(*score)?;
@@ -407,7 +425,7 @@ impl Ebm {
         let k = self.n_scores();
         // Binary models report both classes, like interpret.
         let width = if self.link == Link::Logit { 2 } else { k };
-        let mut out = vec![0.0; n * width];
+        let mut out = output_buffer(n, width, 0.0)?;
         self.for_each_chunk(&mut out, width, parallel, |start, scratch, chunk| {
             let rows = chunk.len() / width;
             if self.link == Link::Logit {
@@ -431,7 +449,7 @@ impl Ebm {
     fn predict_impl(&self, columns: &[Column<'_>], parallel: bool) -> Result<Vec<Prediction<'_>>> {
         let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
-        let mut out = vec![Prediction::Value(0.0); n];
+        let mut out = output_buffer(n, 1, Prediction::Value(0.0))?;
         self.for_each_chunk(&mut out, 1, parallel, |start, scratch, chunk| {
             let scores = &mut scratch.scores[..chunk.len() * k];
             self.score_chunk(&batch, start, &mut scratch.bins, scores);
@@ -444,6 +462,7 @@ impl Ebm {
 
     /// Raw scores for a batch given as one [`Column`] per feature, written
     /// row-major into `out` (`n_rows * n_scores` values).
+    /// Returns [`Error::OutputTooLarge`] if the required length overflows.
     pub fn decision_function_batch_into(
         &self,
         columns: &[Column<'_>],
@@ -455,7 +474,7 @@ impl Ebm {
     /// Raw scores for a batch: `n_rows * n_scores` values, row-major.
     pub fn decision_function_batch(&self, columns: &[Column<'_>]) -> Result<Vec<f64>> {
         let n = self.check_columns(columns)?;
-        let mut out = vec![0.0; n * self.n_scores()];
+        let mut out = output_buffer(n, self.n_scores(), 0.0)?;
         self.decision_function_impl(columns, &mut out, false)?;
         Ok(out)
     }
@@ -502,7 +521,7 @@ impl Ebm {
     /// Multi-core [`decision_function_batch`](Self::decision_function_batch).
     pub fn decision_function_batch_par(&self, columns: &[Column<'_>]) -> Result<Vec<f64>> {
         let n = self.check_columns(columns)?;
-        let mut out = vec![0.0; n * self.n_scores()];
+        let mut out = output_buffer(n, self.n_scores(), 0.0)?;
         self.decision_function_impl(columns, &mut out, true)?;
         Ok(out)
     }
@@ -534,4 +553,23 @@ struct Batch<'c> {
 struct Scratch {
     bins: Vec<u32>,
     scores: Vec<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_size_errors_are_returned_before_allocation() {
+        assert!(matches!(
+            output_len(usize::MAX, 2),
+            Err(Error::OutputTooLarge)
+        ));
+        assert!(matches!(
+            output_buffer(usize::MAX, 1, 0.0_f64),
+            Err(Error::OutputTooLarge)
+        ));
+        assert_eq!(output_len(usize::MAX, 0).unwrap(), 0);
+        assert_eq!(output_buffer(2, 3, 0.0).unwrap(), [0.0; 6]);
+    }
 }
