@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ebm-rs"
-version = "0.2.3"
+version = "0.2.4"
 description = "Fast inference for InterpretML Explainable Boosting Machines, written in Rust"
 readme = "README.md"
 requires-python = ">=3.10"

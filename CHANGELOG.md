@@ -6,6 +6,8 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-11-30
+
 ### Fixed
 
 Found by the new pairwise tests:
@@ -138,7 +140,8 @@ First release.
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
 
-[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.0...v0.2.1
