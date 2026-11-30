@@ -6,6 +6,11 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `predict_proba` on a regression model now says so and points to `predict`
+  (the error was "this operation needs a classification model").
+
 ## [0.2.4] - 2026-11-30
 
 ### Fixed

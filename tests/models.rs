@@ -199,6 +199,7 @@ fn batch_predict_proba_needs_a_classifier() {
         .predict_proba_batch(&[Column::Numbers(&x), Column::Texts(&c)])
         .unwrap_err();
     assert!(matches!(err, Error::NotClassifier));
+    assert!(err.to_string().contains("regression model: use predict"));
 }
 
 /// Rows of models with more bin slots than the stack buffer holds are binned

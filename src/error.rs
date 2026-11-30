@@ -55,7 +55,10 @@ pub enum Error {
 
     /// A classification-only method (such as `predict_proba`) was called
     /// on a regression model.
-    #[error("this operation needs a classification model")]
+    #[error(
+        "predict_proba needs a classification model, and this is a regression model: \
+         use predict for its predictions"
+    )]
     NotClassifier,
 }
 

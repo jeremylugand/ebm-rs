@@ -383,7 +383,7 @@ def test_errors():
         m.predict_one([40.0, object(), 1.0, 10, "S"])
     unknown = m.decision_function_one([40.0, "red", "not a number", 10, "S"])
     assert m.decision_function_one([40.0, "red", object(), 10, "S"]) == unknown
-    with pytest.raises(ValueError, match="classification"):
+    with pytest.raises(ValueError, match="regression model: use predict"):
         Case("regression").model.predict_proba([[40.0, "red", 1.0, 10, "S"]])
     with pytest.raises(ValueError, match="invalid JSON"):
         ebm_rs.Ebm.from_json("{not json")
