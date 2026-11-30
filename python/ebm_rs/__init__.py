@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sized
 from typing import Any, Literal
 
 import numpy as np
@@ -44,8 +44,8 @@ class Ebm:
 
     * a pandas DataFrame (columns matched by name; categorical, nullable and
       object columns supported),
-    * a polars DataFrame, pyarrow Table / RecordBatch, or anything else with
-      ``__arrow_c_stream__`` (columns matched by name),
+    * a polars DataFrame, pyarrow Table / RecordBatch, or another table or
+      record batch exporting the Arrow PyCapsule protocol (columns matched by name),
     * a 2-D numpy array or nested list (columns in the model's feature order),
     * a dict mapping feature names to 1-D arrays.
 
@@ -172,7 +172,15 @@ class Ebm:
         if isinstance(X, np.ndarray):
             return self._model.score_columns(op, self._numpy_specs(X), parallel, len(X))
         if isinstance(X, Mapping):
-            return self._model.score_columns(op, self._mapping_specs(X), parallel)
+            specs = self._mapping_specs(X)
+            if specs:
+                return self._model.score_columns(op, specs, parallel)
+            # With no model features, the first column still gives the batch size.
+            column = next(iter(X.values()), ())
+            if isinstance(column, (str, bytes, bytearray)):
+                raise TypeError("expected a 1-D array of values for a column")
+            n_rows = len(column) if isinstance(column, Sized) else sum(1 for _ in column)
+            return self._model.score_columns(op, specs, parallel, n_rows)
         if isinstance(X, (list, tuple)):
             # Value by value, as single rows: numpy would infer one type for all.
             try:
@@ -184,11 +192,11 @@ class Ebm:
         if hasattr(X, "__arrow_c_stream__"):
             return self._model.score_arrow(op, _without_polars_nulls(X), parallel)
         if hasattr(X, "__arrow_c_array__"):  # a single record batch, from any Arrow library
-            import pyarrow as pa
-
-            return self._model.score_arrow(op, pa.table(X), parallel)
+            return self._model.score_arrow_batch(op, X, parallel)
         if type(X).__name__ == "LazyFrame":
             raise TypeError("call .collect() on the polars LazyFrame first")
+        if isinstance(X, (str, bytes, bytearray)):
+            raise TypeError("expected a batch of feature values, got text")
         if hasattr(X, "__array__"):  # array-likes with their own dtype
             return self._score(op, np.asarray(X), parallel)
         return self._score(op, list(X), parallel)

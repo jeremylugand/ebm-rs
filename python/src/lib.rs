@@ -31,7 +31,7 @@ use pyo3::types::{
     PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMapping, PySequence, PySet, PyString,
     PyTuple,
 };
-use pyo3_arrow::PyTable;
+use pyo3_arrow::{PyRecordBatch, PyTable};
 
 fn value_error(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -1086,6 +1086,20 @@ impl Model {
             })
             .map_err(PyValueError::new_err)?;
         self.to_numpy(py, op, out, n)
+    }
+
+    /// Score a single record batch exported through `__arrow_c_array__`.
+    #[pyo3(signature = (op, batch, parallel = true))]
+    fn score_arrow_batch(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        batch: PyRecordBatch,
+        parallel: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let batch = batch.into_inner();
+        let schema = batch.schema();
+        self.score_arrow(py, op, PyTable::try_new(vec![batch], schema)?, parallel)
     }
 
     fn __repr__(&self) -> String {

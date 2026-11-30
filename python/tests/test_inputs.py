@@ -116,6 +116,12 @@ def test_scalar_text_is_not_a_row_or_column(m: ebm_rs.Ebm) -> None:
         m.predict({"x": "1", "c": ["a"]})
 
 
+@pytest.mark.parametrize("text", ["1a", b"1a", bytearray(b"1a"), "", np.str_("1a")])
+def test_scalar_text_is_not_a_batch(m: ebm_rs.Ebm, text: Any) -> None:
+    with pytest.raises(TypeError, match="expected a batch of feature values"):
+        m.predict(text)
+
+
 @pytest.mark.parametrize("value", [np.longlong(10), np.ulonglong(2**64 - 1)])
 def test_numpy_longlong_scalars_stay_exact(value: np.integer[Any]) -> None:
     j = copy.deepcopy(BASE)
@@ -246,7 +252,7 @@ def test_link_names() -> None:
     assert ebm_rs.Ebm.from_json(json.dumps(j)).link == "mlogit"
 
 
-@pytest.mark.parametrize("container", ["numpy", "rows", "pandas", "arrow"])
+@pytest.mark.parametrize("container", ["numpy", "rows", "mapping", "pandas", "arrow"])
 def test_intercept_only_model_preserves_batch_size(container: str) -> None:
     j = copy.deepcopy(BASE)
     j["ebm"].update(features=[], terms=[], intercept=[7.0])
@@ -254,6 +260,12 @@ def test_intercept_only_model_preserves_batch_size(container: str) -> None:
     X: Any = np.empty((3, 0))
     if container == "rows":
         X = [[], [], []]
+    elif container == "mapping":
+        X = {"extra": [1, 2, 3]}
+        np.testing.assert_array_equal(m.predict({"extra": iter(range(3))}), [7.0] * 3)
+        assert m.predict({}).shape == (0,)
+        with pytest.raises(TypeError, match="expected a 1-D array of values for a column"):
+            m.predict({"extra": "123"})
     elif container == "pandas":
         pd = pytest.importorskip("pandas")
         X = pd.DataFrame(index=range(3))
@@ -450,7 +462,9 @@ def test_rows_that_are_not_lists(m: ebm_rs.Ebm) -> None:
         m.decision_function([np.zeros((2, 2)), np.zeros((2, 2))])
 
 
-def test_record_batch_from_any_arrow_library(m: ebm_rs.Ebm) -> None:
+def test_arrow_record_batch_without_pyarrow_import(
+    m: ebm_rs.Ebm, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Objects with only ``__arrow_c_array__`` (no stream), as some libraries give."""
     pa = pytest.importorskip("pyarrow")
     batch = pa.record_batch({"x": [0.5, 2.5], "c": ["a", None]})
@@ -459,6 +473,7 @@ def test_record_batch_from_any_arrow_library(m: ebm_rs.Ebm) -> None:
         def __arrow_c_array__(self, requested_schema: Any = None) -> Any:
             return batch.__arrow_c_array__(requested_schema)
 
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
     np.testing.assert_array_equal(m.decision_function(OnlyArray()), [11.0, 3.0])
 
 
