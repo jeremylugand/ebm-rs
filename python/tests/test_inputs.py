@@ -74,6 +74,22 @@ def test_object_array_with_pandas_missing(m: ebm_rs.Ebm) -> None:
     np.testing.assert_array_equal(m.decision_function(X), [10.0, 3.0, 32.0])
 
 
+@pytest.mark.parametrize("container", ["matrix", "rows", "columns"])
+def test_masked_array_uses_missing_bins(m: ebm_rs.Ebm, container: str) -> None:
+    data = np.array([[0.5, "a"], [2.5, "b"]], dtype=object)
+    mask = [[True, False], [False, True]]
+    masked = np.ma.array(data, mask=mask, fill_value="10")
+    X: Any = masked
+    if container == "rows":
+        X = [masked[0], masked[1]]
+    elif container == "columns":
+        X = {"x": masked[:, 0], "c": masked[:, 1]}
+
+    np.testing.assert_array_equal(m.decision_function(X), [10.0, 3.0])
+    assert masked.data.tolist() == [[0.5, "a"], [2.5, "b"]]
+    np.testing.assert_array_equal(masked.mask, mask)
+
+
 def test_lists_mixing_numbers_and_text(m: ebm_rs.Ebm) -> None:
     """numpy would turn these into strings ("10.0", "True"); they must stay numbers."""
     rows: list[list[Any]] = [[0.5, 10.0], [True, "a"], [2.5, 10]]

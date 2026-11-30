@@ -312,7 +312,7 @@ def _row_values(r: Any) -> Any:
     if isinstance(r, (list, tuple)):
         return r
     if isinstance(r, np.ma.MaskedArray):
-        r = np.ma.filled(r.astype(object), None)
+        r = _plain_array(r)
     elif not isinstance(r, np.ndarray):
         r = r.to_numpy(object)  # pandas: by position, labels ignored
     if sum(d > 1 for d in r.shape) > 1:
@@ -326,9 +326,12 @@ def _plain_array(X: Any) -> Any:
     if type(X).__module__.startswith("scipy.sparse") and hasattr(X, "toarray"):
         return X.toarray()
     if isinstance(X, np.ma.MaskedArray):
-        if not np.ma.getmaskarray(X).any():
+        mask = np.ma.getmaskarray(X)
+        if not mask.any():
             return X.data
-        return np.ma.filled(X.astype(object), None)
+        out = X.data.astype(object, copy=True)
+        out[mask] = None
+        return out
     return X
 
 
