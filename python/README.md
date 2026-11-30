@@ -81,14 +81,12 @@ ebm-rs always reads `"1"`/`"0"`. Lists, tuples, dicts and sets
 are refused as values for any feature; `interpret` refuses them on categorical
 features and scores them as unknown on continuous ones.
 
-For regression with a `log` link, predictions use the standard floating-point
-exponential. Very large or very small scores can overflow or underflow at
-different thresholds than in InterpretML's implementation.
-
 ## Speed
 
 Batch methods release the GIL. With `parallel=True` (the default) they use every core
 for batches large enough to gain; pass `parallel=False` to stay on one thread.
+Keep input buffers and their views read-only for the duration of a scoring call
+when sharing the input across threads.
 
 Measured on an Apple M5 against `interpret` 0.7.8 (see `BENCHMARKS.md` in the
 repository):

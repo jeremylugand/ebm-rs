@@ -62,6 +62,10 @@ pub enum Error {
         got: usize,
     },
 
+    /// The batch output is too large to allocate.
+    #[error("prediction output is too large to allocate")]
+    OutputTooLarge,
+
     /// A classification-only method (such as `predict_proba`) was called
     /// on a regression model.
     #[error(

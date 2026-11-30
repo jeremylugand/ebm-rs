@@ -17,8 +17,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int32Type, Int64Type, UInt64Type};
-use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_array::types::{
+    Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, Float64Type,
+    Int32Type, Int64Type, UInt64Type,
+};
+use arrow_array::{Array, ArrayRef, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Schema};
 use ebm::{ClassLabel, Column, Ebm, FeatureKind, Link, Prediction, Task, Value};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1};
@@ -122,9 +125,13 @@ fn read_value<'a>(obj: &'a Bound<'_, PyAny>, categorical: bool) -> PyResult<Read
         .module()
         .is_ok_and(|m| m.to_str().is_ok_and(|m| m == "numpy"));
     if numpy
-        && (name.starts_with("int") || name.starts_with("uint"))
-        && let Ok(n) = obj.extract::<i128>()
+        && (name.starts_with("int")
+            || name.starts_with("uint")
+            || matches!(name, "longlong" | "ulonglong"))
     {
+        // On older CPython versions the abi3 i128 extractor only accepts
+        // Python ints. NumPy's __index__ provides one without losing bits.
+        let n = obj.call_method0("__index__")?.extract::<i128>()?;
         return plain(Value::Integer(n));
     }
     if numpy
@@ -213,6 +220,21 @@ fn class_to_py(py: Python<'_>, c: &ClassLabel) -> PyResult<Py<PyAny>> {
     })
 }
 
+fn repeat_output<T: Copy>(row: &[T], n: usize) -> ebm::Result<Vec<T>> {
+    let len = row.len().checked_mul(n).ok_or(ebm::Error::OutputTooLarge)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| ebm::Error::OutputTooLarge)?;
+    if let [value] = row {
+        out.resize(n, *value);
+    } else {
+        for _ in 0..n {
+            out.extend_from_slice(row);
+        }
+    }
+    Ok(out)
+}
+
 impl Model {
     /// Score prepared columns without the GIL and shape the result.
     fn score_prepared(
@@ -278,33 +300,50 @@ impl Model {
     /// The row's values in feature order, from a mapping or a sequence.
     fn row<'py>(&self, row: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let n = self.inner.n_features();
-        let mut items = Vec::with_capacity(n);
         if let Ok(d) = row.cast::<PyDict>() {
-            for name in self.inner.feature_names() {
-                let v = d.get_item(name)?.ok_or_else(|| {
-                    PyKeyError::new_err(format!("row has no value for feature '{name}'"))
-                })?;
-                items.push(v);
+            return self
+                .inner
+                .feature_names()
+                .map(|name| {
+                    d.get_item(name)?.ok_or_else(|| {
+                        PyKeyError::new_err(format!("row has no value for feature '{name}'"))
+                    })
+                })
+                .collect();
+        }
+        let is_list_or_tuple = row.is_instance_of::<PyList>() || row.is_instance_of::<PyTuple>();
+        if !is_list_or_tuple {
+            if let Ok(mapping) = row.cast::<PyMapping>() {
+                return self
+                    .inner
+                    .feature_names()
+                    .map(|name| mapping.get_item(name))
+                    .collect();
             }
-        } else if !row.is_instance_of::<PyList>()
-            && !row.is_instance_of::<PyTuple>()
-            && let Ok(mapping) = row.cast::<PyMapping>()
-        {
-            for name in self.inner.feature_names() {
-                items.push(mapping.get_item(name)?);
-            }
-        } else {
-            let len = row.len()?;
-            if len != n {
-                return Err(PyValueError::new_err(format!(
-                    "row has {len} values but the model has {n} features"
-                )));
-            }
-            for i in 0..n {
-                items.push(row.get_item(i)?);
+            if row.is_instance_of::<PyString>() || row.is_instance_of::<PyBytes>() {
+                return Err(PyTypeError::new_err(
+                    "expected a row of feature values, got text",
+                ));
             }
         }
-        Ok(items)
+        let len = row.len()?;
+        if len != n {
+            return Err(PyValueError::new_err(format!(
+                "row has {len} values but the model has {n} features"
+            )));
+        }
+        if !is_list_or_tuple {
+            let ty = row.get_type();
+            if ty.name()?.to_str()? == "Series" {
+                let module = ty.module()?;
+                let module = module.to_str()?;
+                if module == "pandas" || module.starts_with("pandas.") {
+                    let iloc = row.getattr("iloc")?;
+                    return (0..n).map(|i| iloc.get_item(i)).collect();
+                }
+            }
+        }
+        (0..n).map(|i| row.get_item(i)).collect()
     }
 
     /// Run `f` on the row converted to `Value`s.
@@ -391,16 +430,16 @@ impl Model {
 
     fn run_without_features(&self, op: Op, n: usize) -> ebm::Result<Output> {
         Ok(match op {
-            Op::DecisionFunction => Output::Floats(self.inner.intercept().repeat(n)),
-            Op::PredictProba => Output::Floats(self.inner.predict_proba(&[])?.repeat(n)),
+            Op::DecisionFunction => Output::Floats(repeat_output(self.inner.intercept(), n)?),
+            Op::PredictProba => Output::Floats(repeat_output(&self.inner.predict_proba(&[])?, n)?),
             Op::Predict => match self.inner.predict(&[])? {
-                Prediction::Value(value) => Output::Floats(vec![value; n]),
+                Prediction::Value(value) => Output::Floats(repeat_output(&[value], n)?),
                 Prediction::Class(class) => {
                     let Task::Classification { classes } = self.inner.task() else {
                         unreachable!()
                     };
                     let index = classes.iter().position(|c| std::ptr::eq(c, class)).unwrap();
-                    Output::Classes(vec![index as i64; n])
+                    Output::Classes(repeat_output(&[index as i64], n)?)
                 }
             },
             Op::Explain => Output::Floats(Vec::new()),
@@ -431,6 +470,7 @@ impl Model {
         let k = self.inner.n_scores();
         let shape: Vec<usize> = match op {
             Op::Predict => vec![n],
+            Op::PredictProba => vec![n, self.width(op)],
             Op::Explain if k == 1 => vec![n, self.inner.term_names().count()],
             Op::Explain => vec![n, self.inner.term_names().count(), k],
             _ if self.width(op) == 1 => vec![n],
@@ -634,6 +674,48 @@ fn arrow_integer_values(arr: &dyn Array) -> Result<Vec<Value<'static>>, String> 
     Ok(a.iter().map(|v| exact(v.map(i128::from))).collect())
 }
 
+/// Preserve the scale and exact digits that Python's Decimal exposes to the scorer.
+fn arrow_decimal_strings<T: DecimalType>(arr: &dyn Array, scale: i8) -> ArrayRef {
+    let array = arr.as_primitive::<T>();
+    let strings: LargeStringArray = array
+        .iter()
+        .map(|value| {
+            value.map(|value| {
+                if (0..=6).contains(&scale) {
+                    return T::format_decimal(value, 0, scale);
+                }
+                let unscaled = T::format_decimal(value, 0, 0);
+                let (sign, digits) = unscaled
+                    .strip_prefix('-')
+                    .map_or(("", unscaled.as_str()), |text| ("-", text));
+                let exponent = digits.len() as i32 - 1 - i32::from(scale);
+                if scale >= 0 && exponent >= -6 {
+                    T::format_decimal(value, 0, scale)
+                } else {
+                    let (first, rest) = digits.split_at(1);
+                    let dot = if rest.is_empty() { "" } else { "." };
+                    format!("{sign}{first}{dot}{rest}E{exponent:+}")
+                }
+            })
+        })
+        .collect();
+    Arc::new(strings)
+}
+
+fn normalize_arrow_decimals(arr: &dyn Array) -> Option<ArrayRef> {
+    Some(match arr.data_type() {
+        DataType::Decimal32(_, scale) => arrow_decimal_strings::<Decimal32Type>(arr, *scale),
+        DataType::Decimal64(_, scale) => arrow_decimal_strings::<Decimal64Type>(arr, *scale),
+        DataType::Decimal128(_, scale) => arrow_decimal_strings::<Decimal128Type>(arr, *scale),
+        DataType::Decimal256(_, scale) => arrow_decimal_strings::<Decimal256Type>(arr, *scale),
+        DataType::Dictionary(_, value_type) if value_type.is_decimal() => {
+            let dict = arr.as_any_dictionary();
+            dict.with_values(normalize_arrow_decimals(dict.values().as_ref())?)
+        }
+        _ => return None,
+    })
+}
+
 fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, String> {
     let arr = arr.as_ref();
     if let Some(texts) = arrow_strings(arr) {
@@ -659,7 +741,9 @@ fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, Stri
                     .collect()
             } else if value_type.is_integer() {
                 arrow_integer_values(values)?
-            } else if value_type.is_numeric() {
+            } else if matches!(value_type.as_ref(), DataType::Null) {
+                vec![Value::Missing; values.len()]
+            } else if value_type.is_numeric() || matches!(value_type.as_ref(), DataType::Boolean) {
                 arrow_numbers(values)?
                     .iter()
                     .map(|&x| Value::Number(x))
@@ -719,10 +803,20 @@ fn score_record_batch(
     indexes: &[usize],
     parallel: bool,
 ) -> Result<Output, String> {
+    let normalized: Vec<_> = indexes
+        .iter()
+        .map(|&idx| normalize_arrow_decimals(batch.column(idx).as_ref()))
+        .collect();
     let cols = indexes
         .iter()
+        .zip(&normalized)
         .zip(model.inner.feature_names())
-        .map(|(&idx, name)| convert_arrow(name, batch.column(idx)))
+        .map(|((&idx, normalized), name)| {
+            convert_arrow(
+                name,
+                normalized.as_ref().unwrap_or_else(|| batch.column(idx)),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let columns: Vec<Column> = cols.iter().map(ArrowCol::as_column).collect();
     model
@@ -790,6 +884,7 @@ impl Model {
         match self.inner.link() {
             Link::Identity => "identity",
             Link::Log => "log",
+            Link::Monoclassification => "monoclassification",
             Link::Logit => "logit",
             Link::Mlogit => "mlogit",
         }

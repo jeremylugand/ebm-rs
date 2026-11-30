@@ -212,21 +212,24 @@ class Ebm:
         return [_row_values(r) for r in X]
 
     def _numpy_specs(self, X: np.ndarray) -> list[_Spec]:
+        X = np.asarray(X)  # ndarray subclasses can change the shape of a column slice
+        n = len(self.feature_names)
         if X.ndim == 1 and X.size:  # interpret's rule for 1-D input
-            X = X.reshape(-1, 1) if len(self.feature_names) == 1 else X.reshape(1, -1)
+            X = X.reshape(-1, 1) if n == 1 else X.reshape(1, -1)
+        elif X.ndim == 1:
+            X = X.reshape(0, n)
         if X.ndim != 2:
             raise ValueError(
                 f"expected a 2-D array (rows x features), got {X.ndim}-D; "
                 "use the *_one methods for a single row"
             )
-        n = len(self.feature_names)
         if X.shape[1] != n:
             raise ValueError(f"X has {X.shape[1]} columns but the model has {n} features")
         if X.dtype.kind in "iu":
             return [_integer_spec(X[:, j]) for j in range(n)]
         if X.dtype.kind in "bf":
             # Column-major, so each column is a contiguous view: no copy per column.
-            Xf = np.asfortranarray(X, dtype=np.float64)
+            Xf = _aligned(np.asfortranarray(X, dtype=np.float64))
             return [("numbers", Xf[:, j]) for j in range(n)]
         return [("values", X[:, j].tolist()) for j in range(n)]
 
@@ -236,6 +239,8 @@ class Ebm:
             if name not in X:
                 raise KeyError(f"input has no column named {name!r}")
             col = X[name]
+            if isinstance(col, (str, bytes, bytearray)):
+                raise TypeError(f"column {name!r}: expected a 1-D array of values")
             # Arrays keep their typed fast paths; anything else goes value by
             # value, since numpy would infer one type for all of a list's values.
             if isinstance(col, np.ndarray) or hasattr(col, "__array__"):
@@ -261,7 +266,7 @@ class Ebm:
                     f"column {name!r}: unsupported pandas dtype {dtype} (interpret refuses it too)"
                 )
             if isinstance(dtype, pd.CategoricalDtype):
-                codes = np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32)
+                codes = _aligned(np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32))
                 categories = s.cat.categories
                 if kinds[name] == "continuous":
                     # interpret reads a categorical column on a continuous feature
@@ -277,17 +282,17 @@ class Ebm:
                         specs.append(("values", s.tolist()))
                     else:
                         values = s.to_numpy(dtype=np.int64, na_value=0)
-                        specs.append(("integers", np.ascontiguousarray(values), missing))
+                        specs.append(("integers", _aligned(np.ascontiguousarray(values)), missing))
                 else:
                     specs.append(_integer_spec(s.to_numpy()))
             elif dtype.kind in "bf":
                 arr = s.to_numpy(dtype=np.float64, na_value=np.nan)
-                specs.append(("numbers", np.ascontiguousarray(arr)))
+                specs.append(("numbers", _aligned(np.ascontiguousarray(arr))))
             elif pd.api.types.infer_dtype(s, skipna=True) in ("string", "empty"):
                 # Text: factorize in pandas' C code, so each distinct value
                 # crosses into Rust once instead of once per row.
                 codes, uniques = pd.factorize(s, use_na_sentinel=True)
-                codes = np.ascontiguousarray(codes, dtype=np.int32)
+                codes = _aligned(np.ascontiguousarray(codes, dtype=np.int32))
                 specs.append(("codes", codes, list(uniques)))
             else:
                 # Numbers (maybe mixed with text): value by value. factorize
@@ -300,12 +305,18 @@ class Ebm:
 _I64_MAX = np.iinfo(np.int64).max
 
 
+def _aligned(array: np.ndarray) -> np.ndarray:
+    # NumPy's contiguous conversions may reuse unaligned buffers. Rust's
+    # slice access requires both contiguity and alignment.
+    return array if array.flags.aligned else array.copy(order="K")
+
+
 def _integer_spec(arr: np.ndarray) -> _Spec:
     """An integer column, kept exact: binned by its digits on categorical features.
     uint64 values past the int64 range go as Python ints instead."""
     if arr.dtype.kind == "u" and arr.dtype.itemsize == 8 and arr.size and int(arr.max()) > _I64_MAX:
         return ("values", arr.tolist())
-    return ("integers", np.ascontiguousarray(arr, dtype=np.int64), None)
+    return ("integers", _aligned(np.ascontiguousarray(arr, dtype=np.int64)), None)
 
 
 def _is_row(r: Any) -> bool:
@@ -349,7 +360,7 @@ def _array_spec(values: Any) -> _Spec:
     if arr.dtype.kind in "iu":
         return _integer_spec(arr)
     if arr.dtype.kind in "bf":
-        return ("numbers", np.ascontiguousarray(arr, dtype=np.float64))
+        return ("numbers", _aligned(np.ascontiguousarray(arr, dtype=np.float64)))
     return ("values", arr.tolist())
 
 
