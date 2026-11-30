@@ -38,7 +38,7 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 from interpret.glassbox import ExplainableBoostingClassifier, ExplainableBoostingRegressor
-from pairwise import covering_cases
+from pairwise import add_uncovered_pairs, assert_pair_coverage, covering_cases
 
 import ebm_rs
 
@@ -268,7 +268,9 @@ def triples(
 # Triples by default: cheap enough (a few seconds). EBM_PAIRWISE_STRENGTH=2 for pairs.
 STRENGTH = int(os.environ.get("EBM_PAIRWISE_STRENGTH", "3"))
 if STRENGTH >= 3:
-    CASES_A = triples(FACTORS_A, ("value", "form", "container"), allowed_a)
+    CASES_A = add_uncovered_pairs(
+        triples(FACTORS_A, ("value", "form", "container"), allowed_a), CASES_A
+    )
 
 
 def known_difference(feature: str, column: list[Any]) -> bool:
@@ -316,6 +318,7 @@ def build_a(rows: list[list[Any]], container: str, position: int) -> Any:
 
 def test_pairwise_cases_cover_all_pairs() -> None:
     assert not IMPOSSIBLE_A, IMPOSSIBLE_A
+    assert_pair_coverage(CASES_A, FACTORS_A, allowed_a)
 
 
 @pytest.mark.parametrize(
@@ -542,11 +545,14 @@ FACTORS_B = {
 }
 CASES_B, IMPOSSIBLE_B = covering_cases(FACTORS_B, allowed_b)
 if STRENGTH >= 3:
-    CASES_B = triples(FACTORS_B, ("value", "dtype", "neighbours"), allowed_b)
+    CASES_B = add_uncovered_pairs(
+        triples(FACTORS_B, ("value", "dtype", "neighbours"), allowed_b), CASES_B
+    )
 
 
 def test_typed_pairwise_cases_cover_all_pairs() -> None:
     assert not IMPOSSIBLE_B, IMPOSSIBLE_B
+    assert_pair_coverage(CASES_B, FACTORS_B, allowed_b)
 
 
 def build_b(case: dict[str, Any]) -> tuple[Any, Any, int, list[Any]]:
