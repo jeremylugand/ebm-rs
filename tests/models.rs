@@ -262,10 +262,16 @@ fn malformed_models_are_rejected() {
             j["ebm"]["outputs"] =
                 json!([{"task": "classification", "classes": [0, 1, 2], "link": "mlogit"}]);
         }),
-        ("link 'mlogit' is not valid for a 2-class model", |j| {
+        ("2 classes but 1 intercept values", |j| {
             j["ebm"]["outputs"] =
                 json!([{"task": "classification", "classes": [0, 1], "link": "mlogit"}]);
         }),
+        (
+            "link 'monoclassification' is not valid for a 2-class model",
+            |j| {
+                j["ebm"]["outputs"] = json!([{"task": "classification", "classes": [0, 1], "link": "monoclassification"}]);
+            },
+        ),
         ("invalid regression model", |j| {
             j["ebm"]["outputs"][0]["link"] = json!("logit")
         }),
@@ -377,6 +383,8 @@ fn continuous_text_accepts_decimal_digits_and_separators() {
         ("1__0", 4.0),
         ("1_e0", 4.0),
         ("1_", 4.0),
+        ("1 \0", 2.0),
+        ("1\0 ", 4.0),
     ] {
         assert_eq!(
             score(&m, &[Value::Text(text), Value::Missing]),
@@ -384,6 +392,30 @@ fn continuous_text_accepts_decimal_digits_and_separators() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn text_categories_accept_numpy_padding_in_all_scoring_paths() {
+    let m = load(&base());
+    let categories = [Value::Text("a\0"), Value::Text("a\0 ")];
+    assert_eq!(score(&m, &[Value::Missing, categories[0]]), 10.0);
+    let x = Column::Numbers(&[f64::NAN, f64::NAN]);
+    assert_eq!(
+        m.decision_function_batch(&[x, Column::Texts(&[Some("a\0"), Some("a\0 ")])])
+            .unwrap(),
+        [10.0, 40.0]
+    );
+    assert_eq!(
+        m.decision_function_batch(&[
+            x,
+            Column::Codes {
+                codes: &[0, 1],
+                categories: &categories
+            }
+        ])
+        .unwrap(),
+        [10.0, 40.0]
+    );
 }
 
 #[test]

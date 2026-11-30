@@ -139,8 +139,8 @@ comes with an exact explanation.
 
 | | |
 |---|---|
-| Tasks | binary and multiclass classification, regression |
-| Links | `logit`, `mlogit`, `identity`, `log` (e.g. Poisson / Tweedie / Gamma) |
+| Tasks | single-class, binary and multiclass classification, regression |
+| Links | `monoclassification`, `logit`, `mlogit`, `identity`, `log` (e.g. Poisson / Tweedie / Gamma) |
 | Features | continuous, nominal, ordinal; missing values; unseen categories |
 | Terms | single features and interactions of any order, with their own binning |
 
@@ -159,8 +159,8 @@ Binning follows `interpret` exactly:
 
 Other links (`probit`, `cloglog`, …) are rejected with `Error::UnsupportedLink` when the
 model loads. Integer class labels in JSON must fit in a signed 64-bit integer.
-Log-link regression uses the standard floating-point exponential, whose overflow
-and underflow thresholds can differ from InterpretML's implementation.
+The inverse links use the same overflow and underflow thresholds as InterpretML's
+float64 exponential.
 
 ## Performance
 

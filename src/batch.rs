@@ -176,7 +176,9 @@ fn bin_column(
             for (o, s) in out.iter_mut().zip(&ss[start..end]) {
                 *o = match s {
                     None => 0,
-                    Some(s) => lookup.get(*s).map_or(unknown, |&b| b as u32),
+                    Some(s) => {
+                        crate::model::categorical_text_bin(lookup, s, unknown as usize) as u32
+                    }
                 };
             }
         }
@@ -391,6 +393,15 @@ impl Ebm {
     fn predict_proba_impl(&self, columns: &[Column<'_>], parallel: bool) -> Result<Vec<f64>> {
         if !matches!(self.task, Task::Classification { .. }) {
             return Err(Error::NotClassifier);
+        }
+        if self.link == Link::Monoclassification {
+            let n = self.check_columns(columns)?;
+            let mut out = vec![0.0; n];
+            self.decision_function_impl(columns, &mut out, parallel)?;
+            for score in &mut out {
+                *score = crate::model::monoclass_probability(*score)?;
+            }
+            return Ok(out);
         }
         let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();

@@ -80,6 +80,8 @@ pub enum Link {
     Identity,
     /// Regression with a log link (for example Poisson); the prediction is `exp(score)`.
     Log,
+    /// Single-class classification; the probability is one for scores of negative infinity.
+    Monoclassification,
     /// Binary classification; the probability is `sigmoid(score)`.
     Logit,
     /// Multiclass classification; the probabilities are `softmax(scores)`.
@@ -91,6 +93,7 @@ impl Link {
         Ok(match name {
             "identity" => Link::Identity,
             "log" => Link::Log,
+            "monoclassification" => Link::Monoclassification,
             "logit" => Link::Logit,
             "mlogit" => Link::Mlogit,
             other => return Err(Error::UnsupportedLink(other.to_string())),
@@ -179,7 +182,7 @@ impl Binning {
                 let unknown = n_bins - 1;
                 match value {
                     Value::Missing => 0,
-                    Value::Text(s) => lookup.get(s).copied().unwrap_or(unknown),
+                    Value::Text(s) => categorical_text_bin(lookup, s, unknown),
                     Value::Number(x) if x.is_nan() => 0,
                     Value::Number(x) => numeric.get(&number_key(x)).copied().unwrap_or(unknown),
                     Value::Integer(n) => integers.get(&n).copied().unwrap_or(unknown),
@@ -303,6 +306,26 @@ impl Cuts {
     }
 }
 
+#[inline]
+pub(crate) fn categorical_text_bin(
+    lookup: &HashMap<String, usize>,
+    text: &str,
+    unknown: usize,
+) -> usize {
+    lookup
+        .get(text)
+        .or_else(|| {
+            // NumPy strips trailing NUL padding when reading text categories.
+            if text.ends_with('\0') {
+                lookup.get(text.trim_end_matches('\0'))
+            } else {
+                None
+            }
+        })
+        .copied()
+        .unwrap_or(unknown)
+}
+
 /// Key for looking a number up among numeric categories; `-0.0` matches "0".
 #[inline]
 pub(crate) fn number_key(x: f64) -> u64 {
@@ -344,7 +367,7 @@ pub(crate) fn interpret_float_str(x: f64) -> String {
 }
 
 fn parse_float(s: &str) -> Option<f64> {
-    let t = s.trim();
+    let t = s.trim_end_matches('\0').trim();
     if let Ok(value) = t.parse::<f64>() {
         return Some(value);
     }
@@ -457,30 +480,34 @@ impl Ebm {
                 let classes = output
                     .classes
                     .ok_or_else(|| Error::Format("classification model has no classes".into()))?;
-                if link == Link::Logit && classes.len() != 2 {
-                    return format_err(format!(
-                        "logit requires exactly 2 classes, found {}",
-                        classes.len()
-                    ));
-                }
-                let expected = if classes.len() <= 2 { 1 } else { classes.len() };
+                let expected = match link {
+                    Link::Logit if classes.len() == 2 => 1,
+                    Link::Logit => {
+                        return format_err(format!(
+                            "logit requires exactly 2 classes, found {}",
+                            classes.len()
+                        ));
+                    }
+                    Link::Monoclassification if classes.len() == 1 => 1,
+                    Link::Mlogit if classes.len() >= 2 => classes.len(),
+                    _ => {
+                        return format_err(format!(
+                            "link '{}' is not valid for a {}-class model",
+                            output.link,
+                            classes.len()
+                        ));
+                    }
+                };
                 if n_scores != expected {
                     return format_err(format!(
                         "{} classes but {n_scores} intercept values",
                         classes.len()
                     ));
                 }
-                if !matches!((link, n_scores), (Link::Logit, 1) | (Link::Mlogit, 2..)) {
-                    return format_err(format!(
-                        "link '{}' is not valid for a {}-class model",
-                        output.link,
-                        classes.len()
-                    ));
-                }
                 Task::Classification { classes }
             }
             "regression" => {
-                if n_scores != 1 || matches!(link, Link::Logit | Link::Mlogit) {
+                if n_scores != 1 || !matches!(link, Link::Identity | Link::Log) {
                     return format_err("invalid regression model");
                 }
                 Task::Regression
@@ -669,6 +696,7 @@ impl Ebm {
         }
         let mut scores = self.decision_function(row)?;
         Ok(match self.link {
+            Link::Monoclassification => vec![monoclass_probability(scores[0])?],
             Link::Logit => {
                 let p = sigmoid(scores[0]);
                 vec![1.0 - p, p]
@@ -698,7 +726,7 @@ impl Ebm {
                 Prediction::Class(&classes[best])
             }
             Task::Regression => Prediction::Value(match self.link {
-                Link::Log => scores[0].exp(),
+                Link::Log => interpret_exp(scores[0]),
                 _ => scores[0],
             }),
         }
@@ -873,11 +901,34 @@ fn flatten_scores(
 }
 
 pub(crate) fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
+    let e = interpret_exp(x);
+    if e == f64::INFINITY {
+        1.0
     } else {
-        let e = x.exp();
         e / (1.0 + e)
+    }
+}
+
+/// InterpretML's CPU float64 `SafeExp` flushes underflows and saturates
+/// overflows beyond the exactly representable thresholds in `Exp64`.
+fn interpret_exp(x: f64) -> f64 {
+    const LIMIT: f64 = 708.25;
+    if x < -LIMIT {
+        0.0
+    } else if x > LIMIT {
+        f64::INFINITY
+    } else {
+        x.exp()
+    }
+}
+
+pub(crate) fn monoclass_probability(score: f64) -> Result<f64> {
+    if score == f64::NEG_INFINITY {
+        Ok(1.0)
+    } else if score.is_nan() {
+        Ok(f64::NAN)
+    } else {
+        format_err("monoclassification scores must be negative infinity or NaN")
     }
 }
 
@@ -896,7 +947,7 @@ pub(crate) fn softmax_in_place(xs: &mut [f64]) {
     }
     let mut sum = 0.0;
     for x in xs.iter_mut() {
-        *x = (*x - max).exp();
+        *x = interpret_exp(*x - max);
         sum += *x;
     }
     for x in xs.iter_mut() {
