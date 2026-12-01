@@ -9,9 +9,12 @@ Each case checks that ebm-rs gives interpret's result on the same input (or that
 both refuse it), and that the row scores the same alone as in its batch.
 
 - Suite A: values as Python objects in lists, tuples, dicts, numpy object arrays,
-  pandas object frames and masked arrays.
+  pandas object frames and masked arrays and columns (with the value itself
+  masked out too, over a fill value that would score differently).
 - Suite B: typed columns (numpy, pandas, polars and Arrow dtypes), pairing each
   value only with dtypes that can hold it.
+- Suite C: values Hypothesis generates instead of the lists above, mostly text
+  that looks like a number, to catch readings nobody thought to list.
 
 The models' categorical feature has a category for each way interpret can spell
 a catalog value (an integer's digits, a float's text), so reading a value with
@@ -33,10 +36,13 @@ import pytest
 pytest.importorskip("interpret")
 pytest.importorskip("polars")
 pytest.importorskip("pyarrow")
+pytest.importorskip("hypothesis")
 
 import pandas as pd
 import polars as pl
 import pyarrow as pa
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from interpret.glassbox import ExplainableBoostingClassifier, ExplainableBoostingRegressor
 from pairwise import add_uncovered_pairs, assert_pair_coverage, covering_cases
 
@@ -202,7 +208,16 @@ FORMS = [
     "bytes",
     "pandas missing",
 ]
-CONTAINERS_A = ["list", "tuple", "dict", "numpy object", "pandas object", "masked object"]
+CONTAINERS_A = [
+    "list",
+    "tuple",
+    "dict",
+    "numpy object",
+    "pandas object",
+    "masked object",
+    "masked value",
+    "masked columns",
+]
 NEIGHBOURS = ["alone", "missing", "text", "huge", "float", "int", "many"]
 MODELS = ["regression", "binary", "multiclass"]
 
@@ -296,7 +311,7 @@ def known_difference(feature: str, column: list[Any]) -> bool:
     )
 
 
-def build_a(rows: list[list[Any]], container: str, position: int) -> Any:
+def build_a(rows: list[list[Any]], container: str, position: int, column: int) -> Any:
     if container == "list":
         return rows
     if container == "tuple":
@@ -309,11 +324,19 @@ def build_a(rows: list[list[Any]], container: str, position: int) -> Any:
         return obj
     if container == "pandas object":
         return pd.DataFrame(rows, columns=FEATURES, dtype=object)
-    # masked object: one neighbour row (not the target's) is masked out entirely
+    # masked object: one neighbour row (not the target's) is masked out entirely;
+    # masked value / columns: the value itself is masked too, so whatever is stored
+    # under the mask, and the fill value, must be ignored and the cell read as missing
     mask = np.zeros(obj.shape, bool)
     if len(rows) > 1:
         mask[1 if position == 0 else 0] = True
-    return np.ma.array(obj, mask=mask)
+    if container == "masked object":
+        return np.ma.array(obj, mask=mask)
+    mask[position, column] = True
+    masked = np.ma.array(obj, mask=mask, fill_value="b")  # "b" is a category with a score
+    if container == "masked value":
+        return masked
+    return {f: masked[:, j] for j, f in enumerate(FEATURES)}
 
 
 def test_pairwise_cases_cover_all_pairs() -> None:
@@ -337,13 +360,33 @@ def test_values_in_python_containers(case: dict[str, Any]) -> None:
     others = neighbour_rows(case["neighbours"])
     position = len(others) // 2
     rows = [*others[:position], target, *others[position:]]
-    X = build_a(rows, case["container"], position)
+    column = FEATURES.index(case["feature"])
+    X = build_a(rows, case["container"], position, column)
     what = str(case)
 
+    masked_value = case["container"] in ("masked value", "masked columns")
+    if masked_value:  # the row reads as if the value were missing
+        target = [*target]
+        target[column] = None
+        rows[position] = target
     alone = None
     with contextlib.suppress(TypeError, ValueError, OverflowError):
         alone = m.decision_function([target])
-    if known_difference(case["feature"], [r[FEATURES.index(case["feature"])] for r in rows]):
+    if masked_value and alone is not None:  # the masked row alone, as a row and in a list
+        row = X[position] if case["container"] == "masked value" else None
+        if row is None:
+            row = np.ma.array(
+                np.array(target, dtype=object), mask=[f == case["feature"] for f in FEATURES]
+            )
+            row.data[column] = value
+            row.fill_value = "b"
+        np.testing.assert_array_equal(
+            m.decision_function([row]), alone, err_msg=f"masked row: {what}"
+        )
+        np.testing.assert_array_equal(
+            m.decision_function_one(row), alone[0], err_msg=f"masked single row: {what}"
+        )
+    if known_difference(case["feature"], [r[column] for r in rows]):
         got = m.decision_function(X) if alone is not None else None
     else:
         got = compare(m, ref, X, X, what)
@@ -627,3 +670,92 @@ def test_values_in_typed_columns(case: dict[str, Any]) -> None:
         else:
             one = X.slice(position, 1)
         np.testing.assert_array_equal(m.decision_function(one)[0], got[position], err_msg=str(case))
+
+
+# ---- suite C: generated values -------------------------------------------------
+#
+# Suites A and B take values from hand-written lists. Here Hypothesis builds them,
+# above all text that looks like a number (signs, Unicode digits and spaces,
+# underscores, exponents, NUL padding, "inf"/"nan" in any case), plus numbers of
+# any size and arbitrary text, so readings nobody thought to list are compared too.
+
+
+THOROUGH = os.environ.get("HYPOTHESIS_PROFILE") == "thorough"
+GENERATED = settings(
+    max_examples=5_000 if THOROUGH else 300,
+    derandomize=not THOROUGH,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+
+# Decimal digits from several scripts: ASCII, Arabic-Indic, fullwidth, NKo.
+DIGITS = "".join(chr(base + i) for base in (0x30, 0x660, 0xFF10, 0x7C0) for i in range(10))
+# ASCII whitespace, no-break, em and ideographic spaces, and NUL padding.
+SPACES = [" ", "\t", "\n", "\r", "\x0b", "\x0c", "\xa0", "\u2003", "\u3000", "\x00"]
+digits = st.text(st.sampled_from(DIGITS), min_size=1, max_size=20)
+
+
+@st.composite
+def numeric_text(draw: st.DrawFn) -> str:
+    sign = draw(st.sampled_from(["", "", "-", "+", "\u2212"]))  # U+2212 MINUS: not a sign
+    if draw(st.integers(0, 5)) == 0:
+        body = draw(st.sampled_from(["inf", "nan", "infinity", "Infinity", "INF", "NaN", "iNf"]))
+    else:
+        whole = draw(st.one_of(st.just(""), digits))
+        if draw(st.booleans()) and len(whole) > 1:  # an underscore between digits
+            i = draw(st.integers(1, len(whole) - 1))
+            whole = whole[:i] + draw(st.sampled_from(["_", "__"])) + whole[i:]
+        frac = draw(st.one_of(st.just(""), st.just("."), digits.map(lambda d: "." + d)))
+        exp = draw(
+            st.one_of(
+                st.just(""),
+                st.tuples(st.sampled_from("eE"), st.sampled_from(["", "-", "+"]), digits).map(
+                    "".join
+                ),
+            )
+        )
+        body = (whole + frac + exp) or "0"
+    pad = st.text(st.sampled_from(SPACES), max_size=3)
+    return draw(pad) + sign + body + draw(pad)
+
+
+def scalar_forms(x: float) -> st.SearchStrategy[Any]:
+    return st.sampled_from([x, np.float64(x), np.float32(x), str(x)])
+
+
+generated_values = st.one_of(
+    numeric_text(),
+    numeric_text().map(lambda s: s.encode("utf-8")),
+    st.integers(-(2**70), 2**70),
+    st.integers(-(2**64), 2**64).map(lambda i: Decimal(i).scaleb(-3)),
+    st.floats(allow_subnormal=True, width=64).flatmap(scalar_forms),
+    st.booleans(),
+    st.text(max_size=8),
+    st.none(),
+)
+
+
+@given(
+    feature=st.sampled_from(["x", "c"]),
+    values=st.lists(generated_values, min_size=1, max_size=8),
+)
+@GENERATED
+def test_generated_values_match_interpret(feature: str, values: list[Any]) -> None:
+    ref, m = model("regression")
+    column = FEATURES.index(feature)
+    rows = []
+    for v in values:
+        row: list[Any] = [DEFAULTS[f] for f in FEATURES]
+        row[column] = v
+        rows.append(row)
+    X = pd.DataFrame(rows, columns=FEATURES, dtype=object)
+    what = f"{feature}: {values!r}"
+    if known_difference(feature, values):
+        return
+    got = compare(m, ref, X, X, what)
+    if got is None:
+        return
+    for i, row in enumerate(rows):  # each row scores the same alone
+        alone = compare(m, ref, [row], pd.DataFrame([row], columns=FEATURES, dtype=object), what)
+        if alone is not None:
+            np.testing.assert_array_equal(got[i], alone[0], err_msg=f"row {i} alone: {what}")

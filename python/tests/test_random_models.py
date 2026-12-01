@@ -69,17 +69,20 @@ FEATURE_KINDS: dict[str, Any] = {
     "int_codes": "nominal",  # numbers used as category codes
     "big_int_codes": "nominal",  # Python ints of 10^16 and more, up to 2^64 - 1
     "ordinal": ["lo", "mid", "hi", "top"],
+    # Degenerate features: one value in training, so no cuts or a single category.
+    "constant": "continuous",
+    "constant_text": "nominal",
 }
 
 
 @dataclass
 class Spec:
     seed: int
-    task: str  # "binary", "multiclass", "regression" or "poisson"
+    task: str  # "binary", "multiclass", "single_class", "regression" or "poisson"
     n_classes: int
     label_type: str  # "int", "str", "float" or "bool"
     kinds: list[str]
-    missing: list[float]  # fraction of missing training values per feature
+    missing: list[float]  # fraction of missing training values per feature (1: all)
     n_rows: int
     max_bins: int
     max_interaction_bins: int
@@ -92,22 +95,32 @@ class Spec:
 @st.composite
 def specs(draw: st.DrawFn) -> Spec:
     n_features = draw(st.integers(1, 5))
-    task = draw(st.sampled_from(["binary", "multiclass", "regression", "poisson"]))
-    label_types = ["int", "str", "float", "bool"] if task == "binary" else ["int", "str", "float"]
+    task = draw(st.sampled_from(["binary", "multiclass", "single_class", "regression", "poisson"]))
+    with_bool = task in ("binary", "single_class")
+    label_types = ["int", "str", "float", "bool"] if with_bool else ["int", "str", "float"]
+    n_classes = {"multiclass": draw(st.integers(3, 5)), "single_class": 1}.get(task, 2)
     return Spec(
         seed=draw(st.integers(0, 2**32 - 1)),
         task=task,
-        n_classes=draw(st.integers(3, 5)) if task == "multiclass" else 2,
+        n_classes=n_classes,
         label_type=draw(st.sampled_from(label_types)),
         kinds=draw(
             st.lists(
                 st.sampled_from(sorted(FEATURE_KINDS)), min_size=n_features, max_size=n_features
             )
         ),
+        # Rarely, a feature that is missing in every training row.
         missing=draw(
-            st.lists(st.sampled_from([0.0, 0.05, 0.3]), min_size=n_features, max_size=n_features)
+            st.lists(
+                st.sampled_from([0.0, 0.05, 0.3, 0.0, 0.05, 0.3, 1.0]),
+                min_size=n_features,
+                max_size=n_features,
+            )
         ),
-        n_rows=draw(st.integers(40, 400)),
+        # Rarely, a few rows only: classes may go missing, bins stay few.
+        n_rows=draw(
+            st.sampled_from([st.integers(40, 400)] * 4 + [st.integers(4, 12)]).flatmap(lambda s: s)
+        ),
         max_bins=draw(st.sampled_from([3, 8, 32, 256])),
         max_interaction_bins=draw(st.sampled_from([3, 8, 32])),
         interactions=draw(st.integers(0, 3)) if n_features > 1 else 0,
@@ -131,6 +144,10 @@ def column(kind: str, n: int, rng: np.random.Generator) -> list[Any]:
         return list(rng.choice([1, 2, 10, 20, 300], n).astype(float))
     if kind == "ordinal":
         return list(rng.choice(FEATURE_KINDS["ordinal"], n))
+    if kind == "constant":
+        return [1.5] * n
+    if kind == "constant_text":
+        return ["z"] * n
     raise AssertionError(kind)
 
 
@@ -184,7 +201,7 @@ def train(spec: Spec) -> tuple[Any, pd.DataFrame]:
         "random_state": spec.seed % 2**31,
         "n_jobs": 1,
     }
-    if spec.task in ("binary", "multiclass"):
+    if spec.task in ("binary", "multiclass", "single_class"):
         model = ExplainableBoostingClassifier(**common)
         return model.fit(X, list(y)), X
     if spec.task == "poisson":
@@ -246,7 +263,7 @@ def test_random_models_match_interpret(spec: Spec) -> None:
 
     contributions = np.asarray(ref.eval_terms(Xt))
     close(m.explain(Xt), contributions, "explain", spec)
-    if spec.task in ("binary", "multiclass"):
+    if spec.task in ("binary", "multiclass", "single_class"):
         want = np.asarray(ref.decision_function(Xt))
         close(m.predict_proba(Xt), ref.predict_proba(Xt), "predict_proba", spec)
         assert list(m.predict(Xt)) == list(ref.predict(Xt)), f"predict differs for {spec}"
