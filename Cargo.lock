@@ -287,7 +287,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "ebm"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "rayon",
  "serde",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "ebm-rs-python"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-cast",

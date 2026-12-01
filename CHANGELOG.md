@@ -6,13 +6,21 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Added
 
 - Load and score InterpretML single-class classifiers and two-class models that
   use the `mlogit` link. Rust callers can match on `Link::Monoclassification`.
+- A structure-aware fuzz target for the model loader (`model_json`), run in CI
+  and weekly.
 
 ### Changed
 
+- **Breaking (Rust):** `Link` has a new variant, `Monoclassification`, so an
+  exhaustive `match` on `Link` needs a new arm. Model files with invalid score
+  dimensions, class counts, duplicate feature names or ambiguous bins, which
+  could load before, are now rejected (see Fixed).
 - `predict_proba` on a regression model now says so and points to `predict`
   (the error was "this operation needs a classification model").
 - Rust's `decision_function_batch_into` and `decision_function_batch_par_into`
@@ -170,7 +178,8 @@ First release.
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
 
-[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.1...v0.2.2
