@@ -6,10 +6,35 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Load and score InterpretML single-class classifiers and two-class models that
+  use the `mlogit` link. Rust callers can match on `Link::Monoclassification`.
+
 ### Changed
 
 - `predict_proba` on a regression model now says so and points to `predict`
   (the error was "this operation needs a classification model").
+- Rust's `decision_function_batch_into` and `decision_function_batch_par_into`
+  return `Error::OutputLength` for a wrongly sized buffer. Oversized batch
+  outputs return `Error::OutputTooLarge`.
+- Python: reject a standalone pandas `Series` as input, matching InterpretML.
+
+### Fixed
+
+- Python: masked NumPy entries score as missing in rows, batches and column
+  mappings, even when the array has a custom fill value.
+- Match InterpretML's reading of numeric text with underscores or Unicode digits,
+  text with trailing NUL padding, and floating-point category names at rounding
+  ties. Non-finite scores and extreme inverse-link inputs follow InterpretML.
+- Preserve NumPy `longlong`/`ulonglong` values, big-endian unsigned integers and
+  Arrow decimal values without rounding. Accept unaligned NumPy arrays.
+- Reject malformed model JSON with invalid score dimensions, class counts,
+  duplicate feature names or ambiguous bins with a model error.
+- Python: preserve the row count of intercept-only batches and import Arrow
+  record batches directly through the PyCapsule protocol.
+- Python: preserve mixed class label types and report ambiguous term names in
+  `explain_one`.
 
 ## [0.2.4] - 2026-11-30
 

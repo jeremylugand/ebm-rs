@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sized
 from typing import Any, Literal
 
 import numpy as np
@@ -44,8 +44,8 @@ class Ebm:
 
     * a pandas DataFrame (columns matched by name; categorical, nullable and
       object columns supported),
-    * a polars DataFrame, pyarrow Table / RecordBatch, or anything else with
-      ``__arrow_c_stream__`` (columns matched by name),
+    * a polars DataFrame, pyarrow Table / RecordBatch, or another table or
+      record batch exporting the Arrow PyCapsule protocol (columns matched by name),
     * a 2-D numpy array or nested list (columns in the model's feature order),
     * a dict mapping feature names to 1-D arrays.
 
@@ -58,7 +58,11 @@ class Ebm:
     def __init__(self, model: _Model) -> None:
         self._model = model
         classes = model.classes
-        self._classes = None if classes is None else np.asarray(classes)
+        if classes is None:
+            self._classes = None
+        else:
+            mixed = any(type(label) is not type(classes[0]) for label in classes)
+            self._classes = np.asarray(classes, dtype=object if mixed else None)
 
     # ---- loading ----------------------------------------------------------
 
@@ -96,7 +100,7 @@ class Ebm:
     @property
     def classes(self) -> np.ndarray | None:
         """Class labels for a classifier, ``None`` for a regressor."""
-        return self._classes
+        return None if self._classes is None else self._classes.copy()
 
     @property
     def task(self) -> Literal["classification", "regression"]:
@@ -153,19 +157,36 @@ class Ebm:
         return self._model.predict_one(row)
 
     def explain_one(self, row: Mapping[str, Any] | Any) -> dict[str, float | list[float]]:
-        """Each term's contribution for one row, keyed by term name."""
+        """Each term's contribution for one row, keyed by term name.
+
+        Use ``explain([row])`` for positional rows if term names are ambiguous.
+        """
         return self._model.explain_one(row)
 
     # ---- input dispatch ---------------------------------------------------
 
     def _score(self, op: _Op, X: Any, parallel: bool) -> np.ndarray:
         X = _plain_array(X)
-        if _is_pandas_frame(X):
-            return self._model.score_columns(op, self._pandas_specs(X), parallel)
+        pd = sys.modules.get("pandas")
+        if pd is not None:
+            if isinstance(X, pd.DataFrame):
+                return self._model.score_columns(op, self._pandas_specs(X), parallel, len(X))
+            if isinstance(X, pd.Series):
+                raise ValueError(
+                    "a pandas Series is unsupported as input; pass a DataFrame or rows"
+                )
         if isinstance(X, np.ndarray):
-            return self._model.score_columns(op, self._numpy_specs(X), parallel)
+            return self._model.score_columns(op, self._numpy_specs(X), parallel, len(X))
         if isinstance(X, Mapping):
-            return self._model.score_columns(op, self._mapping_specs(X), parallel)
+            specs = self._mapping_specs(X)
+            if specs:
+                return self._model.score_columns(op, specs, parallel)
+            # With no model features, the first column still gives the batch size.
+            column = next(iter(X.values()), ())
+            if isinstance(column, (str, bytes, bytearray)):
+                raise TypeError("expected a 1-D array of values for a column")
+            n_rows = len(column) if isinstance(column, Sized) else sum(1 for _ in column)
+            return self._model.score_columns(op, specs, parallel, n_rows)
         if isinstance(X, (list, tuple)):
             # Value by value, as single rows: numpy would infer one type for all.
             try:
@@ -177,13 +198,13 @@ class Ebm:
         if hasattr(X, "__arrow_c_stream__"):
             return self._model.score_arrow(op, _without_polars_nulls(X), parallel)
         if hasattr(X, "__arrow_c_array__"):  # a single record batch, from any Arrow library
-            import pyarrow as pa
-
-            return self._model.score_arrow(op, pa.table(X), parallel)
+            return self._model.score_arrow_batch(op, X, parallel)
         if type(X).__name__ == "LazyFrame":
             raise TypeError("call .collect() on the polars LazyFrame first")
+        if isinstance(X, (str, bytes, bytearray)):
+            raise TypeError("expected a batch of feature values, got text")
         if hasattr(X, "__array__"):  # array-likes with their own dtype
-            return self._model.score_columns(op, self._numpy_specs(np.asarray(X)), parallel)
+            return self._score(op, np.asarray(X), parallel)
         return self._score(op, list(X), parallel)
 
     def _rows_as_lists(self, X: list[Any] | tuple[Any, ...]) -> list[Any]:
@@ -205,21 +226,24 @@ class Ebm:
         return [_row_values(r) for r in X]
 
     def _numpy_specs(self, X: np.ndarray) -> list[_Spec]:
+        X = np.asarray(X)  # ndarray subclasses can change the shape of a column slice
+        n = len(self.feature_names)
         if X.ndim == 1 and X.size:  # interpret's rule for 1-D input
-            X = X.reshape(-1, 1) if len(self.feature_names) == 1 else X.reshape(1, -1)
+            X = X.reshape(-1, 1) if n == 1 else X.reshape(1, -1)
+        elif X.ndim == 1:
+            X = X.reshape(0, n)
         if X.ndim != 2:
             raise ValueError(
                 f"expected a 2-D array (rows x features), got {X.ndim}-D; "
                 "use the *_one methods for a single row"
             )
-        n = len(self.feature_names)
         if X.shape[1] != n:
             raise ValueError(f"X has {X.shape[1]} columns but the model has {n} features")
         if X.dtype.kind in "iu":
             return [_integer_spec(X[:, j]) for j in range(n)]
         if X.dtype.kind in "bf":
             # Column-major, so each column is a contiguous view: no copy per column.
-            Xf = np.asfortranarray(X, dtype=np.float64)
+            Xf = _aligned(np.asfortranarray(X, dtype=np.float64))
             return [("numbers", Xf[:, j]) for j in range(n)]
         return [("values", X[:, j].tolist()) for j in range(n)]
 
@@ -229,6 +253,8 @@ class Ebm:
             if name not in X:
                 raise KeyError(f"input has no column named {name!r}")
             col = X[name]
+            if isinstance(col, (str, bytes, bytearray)):
+                raise TypeError(f"column {name!r}: expected a 1-D array of values")
             # Arrays keep their typed fast paths; anything else goes value by
             # value, since numpy would infer one type for all of a list's values.
             if isinstance(col, np.ndarray) or hasattr(col, "__array__"):
@@ -254,7 +280,7 @@ class Ebm:
                     f"column {name!r}: unsupported pandas dtype {dtype} (interpret refuses it too)"
                 )
             if isinstance(dtype, pd.CategoricalDtype):
-                codes = np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32)
+                codes = _aligned(np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32))
                 categories = s.cat.categories
                 if kinds[name] == "continuous":
                     # interpret reads a categorical column on a continuous feature
@@ -270,17 +296,17 @@ class Ebm:
                         specs.append(("values", s.tolist()))
                     else:
                         values = s.to_numpy(dtype=np.int64, na_value=0)
-                        specs.append(("integers", np.ascontiguousarray(values), missing))
+                        specs.append(("integers", _aligned(np.ascontiguousarray(values)), missing))
                 else:
                     specs.append(_integer_spec(s.to_numpy()))
             elif dtype.kind in "bf":
                 arr = s.to_numpy(dtype=np.float64, na_value=np.nan)
-                specs.append(("numbers", np.ascontiguousarray(arr)))
+                specs.append(("numbers", _aligned(np.ascontiguousarray(arr))))
             elif pd.api.types.infer_dtype(s, skipna=True) in ("string", "empty"):
                 # Text: factorize in pandas' C code, so each distinct value
                 # crosses into Rust once instead of once per row.
                 codes, uniques = pd.factorize(s, use_na_sentinel=True)
-                codes = np.ascontiguousarray(codes, dtype=np.int32)
+                codes = _aligned(np.ascontiguousarray(codes, dtype=np.int32))
                 specs.append(("codes", codes, list(uniques)))
             else:
                 # Numbers (maybe mixed with text): value by value. factorize
@@ -293,12 +319,18 @@ class Ebm:
 _I64_MAX = np.iinfo(np.int64).max
 
 
+def _aligned(array: np.ndarray) -> np.ndarray:
+    # NumPy's contiguous conversions may reuse unaligned buffers. Rust's
+    # slice access requires both contiguity and alignment.
+    return array if array.flags.aligned else array.copy(order="K")
+
+
 def _integer_spec(arr: np.ndarray) -> _Spec:
     """An integer column, kept exact: binned by its digits on categorical features.
     uint64 values past the int64 range go as Python ints instead."""
-    if arr.dtype == np.uint64 and arr.size and arr.max() > _I64_MAX:
+    if arr.dtype.kind == "u" and arr.dtype.itemsize == 8 and arr.size and int(arr.max()) > _I64_MAX:
         return ("values", arr.tolist())
-    return ("integers", np.ascontiguousarray(arr, dtype=np.int64), None)
+    return ("integers", _aligned(np.ascontiguousarray(arr, dtype=np.int64)), None)
 
 
 def _is_row(r: Any) -> bool:
@@ -312,7 +344,7 @@ def _row_values(r: Any) -> Any:
     if isinstance(r, (list, tuple)):
         return r
     if isinstance(r, np.ma.MaskedArray):
-        r = np.ma.filled(r.astype(object), None)
+        r = _plain_array(r)
     elif not isinstance(r, np.ndarray):
         r = r.to_numpy(object)  # pandas: by position, labels ignored
     if sum(d > 1 for d in r.shape) > 1:
@@ -326,9 +358,12 @@ def _plain_array(X: Any) -> Any:
     if type(X).__module__.startswith("scipy.sparse") and hasattr(X, "toarray"):
         return X.toarray()
     if isinstance(X, np.ma.MaskedArray):
-        if not np.ma.getmaskarray(X).any():
+        mask = np.ma.getmaskarray(X)
+        if not mask.any():
             return X.data
-        return np.ma.filled(X.astype(object), None)
+        out = X.data.astype(object, copy=True)
+        out[mask] = None
+        return out
     return X
 
 
@@ -339,7 +374,7 @@ def _array_spec(values: Any) -> _Spec:
     if arr.dtype.kind in "iu":
         return _integer_spec(arr)
     if arr.dtype.kind in "bf":
-        return ("numbers", np.ascontiguousarray(arr, dtype=np.float64))
+        return ("numbers", _aligned(np.ascontiguousarray(arr, dtype=np.float64)))
     return ("values", arr.tolist())
 
 
@@ -354,8 +389,3 @@ def _without_polars_nulls(X: Any) -> Any:
 
     nulls = [name for name, dtype in X.schema.items() if dtype == pl.Null]
     return X.with_columns(pl.col(nulls).cast(pl.Float64)) if nulls else X
-
-
-def _is_pandas_frame(X: Any) -> bool:
-    pd = sys.modules.get("pandas")
-    return pd is not None and isinstance(X, pd.DataFrame)

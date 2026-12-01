@@ -226,7 +226,7 @@ fn check_batch(name: &str, mode: Mode) {
     let proba = match model.task() {
         Task::Classification { classes } => {
             let p = model.predict_proba_batch(&columns).unwrap();
-            assert_eq!(p.len(), BATCH_ROWS * classes.len().max(2));
+            assert_eq!(p.len(), BATCH_ROWS * classes.len());
             Some(p)
         }
         Task::Regression => None,

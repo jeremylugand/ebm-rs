@@ -347,6 +347,25 @@ def test_from_interpret_matches_interpret():
     assert (model.predict(X) == ebm.predict(X)).all()
 
 
+@pytest.mark.parametrize("link", ["monoclassification", "mlogit"])
+def test_small_class_exports_match_interpret(link):
+    glassbox = pytest.importorskip("interpret.glassbox")
+    X = np.arange(30, dtype=np.float64).reshape(-1, 1)
+    y = (X[:, 0] >= 15).astype(int) if link == "mlogit" else np.ones(len(X), dtype=int)
+    ebm = glassbox.ExplainableBoostingClassifier(
+        interactions=0, max_rounds=4, outer_bags=1, validation_size=0, n_jobs=1
+    ).fit(X, y)
+    if link == "mlogit":
+        # Express the two-class log odds as two scores, which InterpretML accepts.
+        ebm.link_ = link
+        ebm.intercept_ = np.array([0.0, ebm.intercept_[0]])
+        ebm.term_scores_ = [np.stack([np.zeros_like(t), t], axis=-1) for t in ebm.term_scores_]
+    m = ebm_rs.Ebm.from_interpret(ebm)
+    assert m.link == link
+    np.testing.assert_allclose(m.predict_proba(X), ebm.predict_proba(X), atol=1e-14)
+    np.testing.assert_array_equal(m.predict(X), ebm.predict(X))
+
+
 def test_metadata():
     m = Case("multiclass").model
     assert m.task == "classification"

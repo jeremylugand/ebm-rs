@@ -17,17 +17,21 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int32Type, Int64Type, UInt64Type};
-use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::DataType;
+use arrow_array::types::{
+    Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, Float64Type,
+    Int32Type, Int64Type, UInt64Type,
+};
+use arrow_array::{Array, ArrayRef, LargeStringArray, RecordBatch};
+use arrow_schema::{DataType, Schema};
 use ebm::{ClassLabel, Column, Ebm, FeatureKind, Link, Prediction, Task, Value};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySequence, PySet, PyString, PyTuple,
+    PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMapping, PySequence, PySet, PyString,
+    PyTuple,
 };
-use pyo3_arrow::PyTable;
+use pyo3_arrow::{PyRecordBatch, PyTable};
 
 fn value_error(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -114,13 +118,20 @@ fn read_value<'a>(obj: &'a Bound<'_, PyAny>, categorical: bool) -> PyResult<Read
     let ty = obj.get_type();
     let name = ty.name()?;
     let name = name.to_str()?;
+    if name == "MaskedConstant" && ty.module()?.to_str()? == "numpy.ma.core" {
+        return plain(Value::Missing);
+    }
     let numpy = ty
         .module()
         .is_ok_and(|m| m.to_str().is_ok_and(|m| m == "numpy"));
     if numpy
-        && (name.starts_with("int") || name.starts_with("uint"))
-        && let Ok(n) = obj.extract::<i128>()
+        && (name.starts_with("int")
+            || name.starts_with("uint")
+            || matches!(name, "longlong" | "ulonglong"))
     {
+        // On older CPython versions the abi3 i128 extractor only accepts
+        // Python ints. NumPy's __index__ provides one without losing bits.
+        let n = obj.call_method0("__index__")?.extract::<i128>()?;
         return plain(Value::Integer(n));
     }
     if numpy
@@ -196,6 +207,8 @@ fn not_rows() -> PyErr {
 #[pyclass(frozen, module = "ebm_rs._ebm_rs", name = "Model")]
 struct Model {
     inner: Arc<Ebm>,
+    /// Reused Python keys for single-row dictionary lookups.
+    feature_keys: Vec<Py<PyString>>,
     /// Class labels as Python objects (empty for regression).
     classes: Vec<Py<PyAny>>,
 }
@@ -209,6 +222,21 @@ fn class_to_py(py: Python<'_>, c: &ClassLabel) -> PyResult<Py<PyAny>> {
     })
 }
 
+fn repeat_output<T: Copy>(row: &[T], n: usize) -> ebm::Result<Vec<T>> {
+    let len = row.len().checked_mul(n).ok_or(ebm::Error::OutputTooLarge)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| ebm::Error::OutputTooLarge)?;
+    if let [value] = row {
+        out.resize(n, *value);
+    } else {
+        for _ in 0..n {
+            out.extend_from_slice(row);
+        }
+    }
+    Ok(out)
+}
+
 impl Model {
     /// Score prepared columns without the GIL and shape the result.
     fn score_prepared(
@@ -217,6 +245,7 @@ impl Model {
         op: Op,
         prepared: &[Prepared<'_>],
         parallel: bool,
+        n_rows: usize,
     ) -> PyResult<Py<PyAny>> {
         // Values borrow the text owned by their Read, so collect them first.
         let values: Vec<Vec<Value<'_>>> = prepared
@@ -249,14 +278,18 @@ impl Model {
                 Prepared::Objects(ObjectColumn::Values(_)) => Column::Values(values),
             })
             .collect();
-        let n = columns.first().map_or(0, Column::len);
+        let n = columns.first().map_or(n_rows, Column::len);
         let out = py
-            .detach(|| self.run(op, &columns, parallel))
+            .detach(|| self.run(op, &columns, parallel, n))
             .map_err(value_error)?;
         self.to_numpy(py, op, out, n)
     }
 
     fn new(py: Python<'_>, ebm: Ebm) -> PyResult<Self> {
+        let feature_keys = ebm
+            .feature_names()
+            .map(|name| PyString::new(py, name).unbind())
+            .collect();
         let classes = match ebm.task() {
             Task::Classification { classes } => classes
                 .iter()
@@ -266,33 +299,69 @@ impl Model {
         };
         Ok(Model {
             inner: Arc::new(ebm),
+            feature_keys,
             classes,
         })
     }
 
-    /// The row's values in feature order, from a dict or a sequence.
+    /// The row's values in feature order, from a mapping or a sequence.
     fn row<'py>(&self, row: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let n = self.inner.n_features();
-        let mut items = Vec::with_capacity(n);
         if let Ok(d) = row.cast::<PyDict>() {
-            for name in self.inner.feature_names() {
-                let v = d.get_item(name)?.ok_or_else(|| {
-                    PyKeyError::new_err(format!("row has no value for feature '{name}'"))
+            let mut items = Vec::with_capacity(n);
+            for key in &self.feature_keys {
+                let key = key.bind(row.py());
+                let value = d.get_item(key)?.ok_or_else(|| {
+                    PyKeyError::new_err(format!(
+                        "row has no value for feature '{}'",
+                        key.to_string_lossy()
+                    ))
                 })?;
-                items.push(v);
+                items.push(value);
             }
-        } else {
-            let len = row.len()?;
-            if len != n {
-                return Err(PyValueError::new_err(format!(
+            return Ok(items);
+        }
+        let check_len = |len| {
+            if len == n {
+                Ok(())
+            } else {
+                Err(PyValueError::new_err(format!(
                     "row has {len} values but the model has {n} features"
-                )));
+                )))
             }
-            for i in 0..n {
-                items.push(row.get_item(i)?);
+        };
+        if let Ok(list) = row.cast_exact::<PyList>() {
+            check_len(list.len())?;
+            return Ok(list.iter().collect());
+        }
+        if let Ok(tuple) = row.cast_exact::<PyTuple>() {
+            check_len(tuple.len())?;
+            return Ok(tuple.iter().collect());
+        }
+        if let Ok(mapping) = row.cast::<PyMapping>() {
+            return self
+                .inner
+                .feature_names()
+                .map(|name| mapping.get_item(name))
+                .collect();
+        }
+        if row.is_instance_of::<PyString>() || row.is_instance_of::<PyBytes>() {
+            return Err(PyTypeError::new_err(
+                "expected a row of feature values, got text",
+            ));
+        }
+        let ty = row.get_type();
+        if ty.name()?.to_str()? == "Series" {
+            let module = ty.module()?;
+            let module = module.to_str()?;
+            if module == "pandas" || module.starts_with("pandas.") {
+                return Err(PyValueError::new_err(
+                    "a pandas Series is unsupported as input; pass a list or dict",
+                ));
             }
         }
-        Ok(items)
+        check_len(row.len()?)?;
+        (0..n).map(|i| row.get_item(i)).collect()
     }
 
     /// Run `f` on the row converted to `Value`s.
@@ -302,12 +371,22 @@ impl Model {
         f: impl FnOnce(&[Value<'_>]) -> PyResult<T>,
     ) -> PyResult<T> {
         let items = self.row(row)?;
-        let reads = items
-            .iter()
-            .enumerate()
-            .map(|(j, o)| read_value(o, self.categorical(j)))
-            .collect::<PyResult<Vec<_>>>()?;
-        let values: Vec<Value<'_>> = reads.iter().map(Read::value).collect();
+        let mut values = Vec::with_capacity(items.len());
+        let mut owned_text = Vec::new();
+        for (j, item) in items.iter().enumerate() {
+            let value = match read_value(item, self.categorical(j))? {
+                Read::Value(value) => value,
+                Read::Text(text) => {
+                    // Set the reference once the strings are in their final storage.
+                    owned_text.push((j, text));
+                    Value::Missing
+                }
+            };
+            values.push(value);
+        }
+        for (j, text) in &owned_text {
+            values[*j] = Value::Text(text);
+        }
         f(&values)
     }
 
@@ -327,7 +406,16 @@ impl Model {
     }
 
     /// Score prepared columns; called without the GIL.
-    fn run(&self, op: Op, columns: &[Column<'_>], parallel: bool) -> ebm::Result<Output> {
+    fn run(
+        &self,
+        op: Op,
+        columns: &[Column<'_>],
+        parallel: bool,
+        n_rows: usize,
+    ) -> ebm::Result<Output> {
+        if columns.is_empty() && n_rows > 0 {
+            return self.run_without_features(op, n_rows);
+        }
         let m = &*self.inner;
         Ok(match (op, parallel) {
             (Op::DecisionFunction, true) => Output::Floats(m.decision_function_batch_par(columns)?),
@@ -368,6 +456,24 @@ impl Model {
         })
     }
 
+    fn run_without_features(&self, op: Op, n: usize) -> ebm::Result<Output> {
+        Ok(match op {
+            Op::DecisionFunction => Output::Floats(repeat_output(self.inner.intercept(), n)?),
+            Op::PredictProba => Output::Floats(repeat_output(&self.inner.predict_proba(&[])?, n)?),
+            Op::Predict => match self.inner.predict(&[])? {
+                Prediction::Value(value) => Output::Floats(repeat_output(&[value], n)?),
+                Prediction::Class(class) => {
+                    let Task::Classification { classes } = self.inner.task() else {
+                        unreachable!()
+                    };
+                    let index = classes.iter().position(|c| std::ptr::eq(c, class)).unwrap();
+                    Output::Classes(repeat_output(&[index as i64], n)?)
+                }
+            },
+            Op::Explain => Output::Floats(Vec::new()),
+        })
+    }
+
     /// Values per row of the result of `op`.
     fn width(&self, op: Op) -> usize {
         let k = self.inner.n_scores();
@@ -392,6 +498,7 @@ impl Model {
         let k = self.inner.n_scores();
         let shape: Vec<usize> = match op {
             Op::Predict => vec![n],
+            Op::PredictProba => vec![n, self.width(op)],
             Op::Explain if k == 1 => vec![n, self.inner.term_names().count()],
             Op::Explain => vec![n, self.inner.term_names().count(), k],
             _ if self.width(op) == 1 => vec![n],
@@ -595,6 +702,48 @@ fn arrow_integer_values(arr: &dyn Array) -> Result<Vec<Value<'static>>, String> 
     Ok(a.iter().map(|v| exact(v.map(i128::from))).collect())
 }
 
+/// Preserve the scale and exact digits that Python's Decimal exposes to the scorer.
+fn arrow_decimal_strings<T: DecimalType>(arr: &dyn Array, scale: i8) -> ArrayRef {
+    let array = arr.as_primitive::<T>();
+    let strings: LargeStringArray = array
+        .iter()
+        .map(|value| {
+            value.map(|value| {
+                if (0..=6).contains(&scale) {
+                    return T::format_decimal(value, 0, scale);
+                }
+                let unscaled = T::format_decimal(value, 0, 0);
+                let (sign, digits) = unscaled
+                    .strip_prefix('-')
+                    .map_or(("", unscaled.as_str()), |text| ("-", text));
+                let exponent = digits.len() as i32 - 1 - i32::from(scale);
+                if scale >= 0 && exponent >= -6 {
+                    T::format_decimal(value, 0, scale)
+                } else {
+                    let (first, rest) = digits.split_at(1);
+                    let dot = if rest.is_empty() { "" } else { "." };
+                    format!("{sign}{first}{dot}{rest}E{exponent:+}")
+                }
+            })
+        })
+        .collect();
+    Arc::new(strings)
+}
+
+fn normalize_arrow_decimals(arr: &dyn Array) -> Option<ArrayRef> {
+    Some(match arr.data_type() {
+        DataType::Decimal32(_, scale) => arrow_decimal_strings::<Decimal32Type>(arr, *scale),
+        DataType::Decimal64(_, scale) => arrow_decimal_strings::<Decimal64Type>(arr, *scale),
+        DataType::Decimal128(_, scale) => arrow_decimal_strings::<Decimal128Type>(arr, *scale),
+        DataType::Decimal256(_, scale) => arrow_decimal_strings::<Decimal256Type>(arr, *scale),
+        DataType::Dictionary(_, value_type) if value_type.is_decimal() => {
+            let dict = arr.as_any_dictionary();
+            dict.with_values(normalize_arrow_decimals(dict.values().as_ref())?)
+        }
+        _ => return None,
+    })
+}
+
 fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, String> {
     let arr = arr.as_ref();
     if let Some(texts) = arrow_strings(arr) {
@@ -620,7 +769,9 @@ fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, Stri
                     .collect()
             } else if value_type.is_integer() {
                 arrow_integer_values(values)?
-            } else if value_type.is_numeric() {
+            } else if matches!(value_type.as_ref(), DataType::Null) {
+                vec![Value::Missing; values.len()]
+            } else if value_type.is_numeric() || matches!(value_type.as_ref(), DataType::Boolean) {
                 arrow_numbers(values)?
                     .iter()
                     .map(|&x| Value::Number(x))
@@ -650,26 +801,55 @@ fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, Stri
     }
 }
 
-/// Score one record batch, selecting the model's features by column name.
+fn arrow_feature_indexes<'a>(
+    schema: &Schema,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<Vec<usize>, String> {
+    names
+        .map(|name| {
+            let mut matches = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.name() == name);
+            let (index, _) = matches
+                .next()
+                .ok_or_else(|| format!("input has no column named '{name}'"))?;
+            if matches.next().is_some() {
+                return Err(format!("input has more than one column named '{name}'"));
+            }
+            Ok(index)
+        })
+        .collect()
+}
+
+/// Score one record batch with feature columns selected by the stream schema.
 fn score_record_batch(
     model: &Model,
     op: Op,
     batch: &RecordBatch,
+    indexes: &[usize],
     parallel: bool,
 ) -> Result<Output, String> {
-    let schema = batch.schema();
-    let cols = model
-        .inner
-        .feature_names()
-        .map(|name| {
-            let idx = schema
-                .index_of(name)
-                .map_err(|_| format!("input has no column named '{name}'"))?;
-            convert_arrow(name, batch.column(idx))
+    let normalized: Vec<_> = indexes
+        .iter()
+        .map(|&idx| normalize_arrow_decimals(batch.column(idx).as_ref()))
+        .collect();
+    let cols = indexes
+        .iter()
+        .zip(&normalized)
+        .zip(model.inner.feature_names())
+        .map(|((&idx, normalized), name)| {
+            convert_arrow(
+                name,
+                normalized.as_ref().unwrap_or_else(|| batch.column(idx)),
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     let columns: Vec<Column> = cols.iter().map(ArrowCol::as_column).collect();
-    model.run(op, &columns, parallel).map_err(|e| e.to_string())
+    model
+        .run(op, &columns, parallel, batch.num_rows())
+        .map_err(|e| e.to_string())
 }
 
 #[pymethods]
@@ -732,6 +912,7 @@ impl Model {
         match self.inner.link() {
             Link::Identity => "identity",
             Link::Log => "log",
+            Link::Monoclassification => "monoclassification",
             Link::Logit => "logit",
             Link::Mlogit => "mlogit",
         }
@@ -783,6 +964,11 @@ impl Model {
         let exp = self.with_row(row, |v| self.inner.explain(v).map_err(value_error))?;
         let out = PyDict::new(py);
         for (name, c) in self.inner.term_names().zip(&exp.contributions) {
+            if out.contains(name)? {
+                return Err(PyValueError::new_err(format!(
+                    "more than one term is named '{name}'; use explain for contributions by position"
+                )));
+            }
             out.set_item(name, self.scores_to_py(py, c)?)?;
         }
         Ok(out)
@@ -793,13 +979,14 @@ impl Model {
     /// Score a batch given as one column spec per feature, in feature order:
     /// `("numbers", float64 array)`, `("integers", int64 array, bool mask or
     /// None)`, `("codes", int32 array, [categories])` or `("values", [python values])`.
-    #[pyo3(signature = (op, specs, parallel = true))]
+    #[pyo3(signature = (op, specs, parallel = true, n_rows = 0))]
     fn score_columns(
         &self,
         py: Python<'_>,
         op: &str,
         specs: &Bound<'_, PyList>,
         parallel: bool,
+        n_rows: usize,
     ) -> PyResult<Py<PyAny>> {
         let op = Op::parse(op)?;
         let n_features = self.inner.n_features();
@@ -837,7 +1024,7 @@ impl Model {
                 })
             })
             .collect::<PyResult<Vec<_>>>()?;
-        self.score_prepared(py, op, &prepared, parallel)
+        self.score_prepared(py, op, &prepared, parallel, n_rows)
     }
 
     /// Score a list (or tuple) of rows, each a sequence of values in feature
@@ -887,7 +1074,7 @@ impl Model {
             .enumerate()
             .map(|(j, c)| object_column(c, self.categorical(j)).map(Prepared::Objects))
             .collect::<PyResult<Vec<_>>>()?;
-        self.score_prepared(py, op, &prepared, parallel)
+        self.score_prepared(py, op, &prepared, parallel, n_rows)
     }
 
     /// Score anything with `__arrow_c_stream__` (polars, pyarrow, DuckDB, ...).
@@ -901,14 +1088,18 @@ impl Model {
         parallel: bool,
     ) -> PyResult<Py<PyAny>> {
         let op = Op::parse(op)?;
-        let (batches, _schema) = table.into_inner();
+        let (mut batches, schema) = table.into_inner();
         let n: usize = batches.iter().map(RecordBatch::num_rows).sum();
         let out = py
             .detach(|| {
+                let indexes = arrow_feature_indexes(&schema, self.inner.feature_names())?;
+                if batches.is_empty() {
+                    batches.push(RecordBatch::new_empty(schema));
+                }
                 let mut floats = Vec::new();
                 let mut classes = Vec::new();
                 for batch in &batches {
-                    match score_record_batch(self, op, batch, parallel)? {
+                    match score_record_batch(self, op, batch, &indexes, parallel)? {
                         Output::Floats(v) => floats.extend(v),
                         Output::Classes(v) => classes.extend(v),
                     }
@@ -923,6 +1114,20 @@ impl Model {
             })
             .map_err(PyValueError::new_err)?;
         self.to_numpy(py, op, out, n)
+    }
+
+    /// Score a single record batch exported through `__arrow_c_array__`.
+    #[pyo3(signature = (op, batch, parallel = true))]
+    fn score_arrow_batch(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        batch: PyRecordBatch,
+        parallel: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let batch = batch.into_inner();
+        let schema = batch.schema();
+        self.score_arrow(py, op, PyTable::try_new(vec![batch], schema)?, parallel)
     }
 
     fn __repr__(&self) -> String {

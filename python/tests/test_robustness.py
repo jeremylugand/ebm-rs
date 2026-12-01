@@ -15,6 +15,7 @@ import json
 import math
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -184,31 +185,30 @@ def test_concurrent_use_matches_sequential() -> None:
     want = [
         (MODEL.predict_proba(b, parallel=False), MODEL.explain(b, parallel=False)) for b in batches
     ]
+    want_parallel = MODEL.predict_proba(frame, parallel=False)
     rows = frame.head(50).to_numpy().tolist()
     want_rows = [MODEL.decision_function_one(r) for r in rows]
 
-    errors: list[str] = []
     barrier = threading.Barrier(16)
 
     def work(t: int) -> None:
         barrier.wait()
+        # The full frame exceeds the Rayon threshold, unlike the slices below.
+        np.testing.assert_array_equal(MODEL.predict_proba(frame, parallel=True), want_parallel)
         for i in range(30):
             b = (t + i) % len(batches)
             proba = MODEL.predict_proba(batches[b], parallel=(i % 2 == 0))
-            if not np.array_equal(proba, want[b][0]):
-                errors.append(f"thread {t}: predict_proba differs on batch {b}")
-            if not np.array_equal(MODEL.explain(batches[b]), want[b][1]):
-                errors.append(f"thread {t}: explain differs on batch {b}")
+            np.testing.assert_array_equal(proba, want[b][0], err_msg=f"thread {t}, batch {b}")
+            np.testing.assert_array_equal(
+                MODEL.explain(batches[b]), want[b][1], err_msg=f"thread {t}, batch {b}"
+            )
             r = (t * 7 + i) % len(rows)
-            if MODEL.decision_function_one(rows[r]) != want_rows[r]:
-                errors.append(f"thread {t}: row {r} differs")
+            assert MODEL.decision_function_one(rows[r]) == want_rows[r], f"thread {t}, row {r}"
 
-    threads = [threading.Thread(target=work, args=(t,)) for t in range(16)]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join()
-    assert not errors, errors[:5]
+    with ThreadPoolExecutor(max_workers=barrier.parties) as executor:
+        workers = [executor.submit(work, t) for t in range(barrier.parties)]
+        for worker in workers:
+            worker.result()
 
 
 def test_huge_and_tiny_numbers() -> None:

@@ -191,6 +191,14 @@ fn model_with_no_terms() {
 }
 
 #[test]
+fn repeated_category_is_allowed_within_one_bin() {
+    let mut j = base();
+    j["ebm"]["features"][1]["categories"] = json!([["a", ["b", "b", "c"], "10"]]);
+    let m = load(&j);
+    assert_eq!(score(&m, &[Value::Missing, Value::Text("b")]), 20.0);
+}
+
+#[test]
 fn batch_predict_proba_needs_a_classifier() {
     let m = load(&base());
     let x = [1.0];
@@ -246,14 +254,36 @@ fn malformed_models_are_rejected() {
         ("classification model has no classes", |j| {
             j["ebm"]["outputs"][0]["task"] = json!("classification")
         }),
+        ("logit requires exactly 2 classes, found 0", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [], "link": "logit"}]);
+        }),
+        ("logit requires exactly 2 classes, found 1", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [0], "link": "logit"}]);
+        }),
+        ("integer class label is outside the int64 range", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [0, u64::MAX], "link": "logit"}]);
+        }),
         ("3 classes but 1 intercept values", |j| {
             j["ebm"]["outputs"] =
                 json!([{"task": "classification", "classes": [0, 1, 2], "link": "mlogit"}]);
         }),
-        ("link 'mlogit' is not valid for a 2-class model", |j| {
+        ("2 classes but 1 intercept values", |j| {
             j["ebm"]["outputs"] =
                 json!([{"task": "classification", "classes": [0, 1], "link": "mlogit"}]);
         }),
+        ("link 'mlogit' is not valid for a 1-class model", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [0], "link": "mlogit"}]);
+        }),
+        (
+            "link 'monoclassification' is not valid for a 2-class model",
+            |j| {
+                j["ebm"]["outputs"] = json!([{"task": "classification", "classes": [0, 1], "link": "monoclassification"}]);
+            },
+        ),
         ("invalid regression model", |j| {
             j["ebm"]["outputs"][0]["link"] = json!("logit")
         }),
@@ -268,6 +298,15 @@ fn malformed_models_are_rejected() {
         }),
         ("feature 'x': cuts are not increasing", |j| {
             j["ebm"]["features"][0]["cuts"] = json!([[2.0, 1.0]])
+        }),
+        ("feature 'x': cuts are not increasing", |j| {
+            j["ebm"]["features"][0]["cuts"] = json!([["nan"]]);
+        }),
+        ("duplicate feature name 'x'", |j| {
+            j["ebm"]["features"][1]["name"] = json!("x");
+        }),
+        ("feature 'c': category 'a' is in multiple bins", |j| {
+            j["ebm"]["features"][1]["categories"] = json!([["a", ["a", "b"]]]);
         }),
         ("feature 'c' has no categories", |j| {
             j["ebm"]["features"][1] = json!({"name": "c", "type": "ordinal"})
@@ -306,6 +345,131 @@ fn malformed_models_are_rejected() {
             "expected an error containing {want:?}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn huge_malformed_score_dimensions_return_errors() {
+    let max_axes = (0..)
+        .take_while(|&n| 5usize.checked_pow(n).is_some())
+        .last()
+        .unwrap();
+    for axes in [max_axes as usize, max_axes as usize + 1] {
+        let mut j = base();
+        j["ebm"]["terms"][0]["term_features"] = json!(vec!["x"; axes]);
+        j["ebm"]["terms"][0]["scores"] = json!([]);
+        assert!(matches!(
+            Ebm::from_json_str(&j.to_string()),
+            Err(Error::Format(_))
+        ));
+    }
+}
+
+#[test]
+fn wrong_output_length_returns_an_error_before_writing() {
+    let m = load(&base());
+    let columns = [
+        Column::Numbers(&[0.0, 1.0]),
+        Column::Texts(&[Some("a"), None]),
+    ];
+    let mut out = [-1.0];
+    let err = m
+        .decision_function_batch_into(&columns, &mut out)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::OutputLength {
+            expected: 2,
+            got: 1
+        }
+    ));
+    assert_eq!(out, [-1.0]);
+    #[cfg(feature = "parallel")]
+    {
+        assert!(matches!(
+            m.decision_function_batch_par_into(&columns, &mut out),
+            Err(Error::OutputLength {
+                expected: 2,
+                got: 1
+            })
+        ));
+        assert_eq!(out, [-1.0]);
+    }
+}
+
+#[test]
+fn continuous_text_accepts_decimal_digits_and_separators() {
+    let m = load(&base());
+    for (text, want) in [
+        ("1_0", 3.0),
+        ("１_０e-١", 2.0),
+        ("𝟙_𝟘", 3.0),
+        ("1__0", 4.0),
+        ("1_e0", 4.0),
+        ("1_", 4.0),
+        ("1 \0", 2.0),
+        ("1\0 ", 4.0),
+    ] {
+        assert_eq!(
+            score(&m, &[Value::Text(text), Value::Missing]),
+            want,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn text_categories_accept_numpy_padding_in_all_scoring_paths() {
+    let m = load(&base());
+    let categories = [Value::Text("a\0"), Value::Text("a\0 ")];
+    assert_eq!(score(&m, &[Value::Missing, categories[0]]), 10.0);
+    let x = Column::Numbers(&[f64::NAN, f64::NAN]);
+    assert_eq!(
+        m.decision_function_batch(&[x, Column::Texts(&[Some("a\0"), Some("a\0 ")])])
+            .unwrap(),
+        [10.0, 40.0]
+    );
+    assert_eq!(
+        m.decision_function_batch(&[
+            x,
+            Column::Codes {
+                codes: &[0, 1],
+                categories: &categories
+            }
+        ])
+        .unwrap(),
+        [10.0, 40.0]
+    );
+}
+
+#[test]
+fn fractional_category_formatting_breaks_ties_to_even() {
+    let mut j = base();
+    j["ebm"]["features"][1]["categories"] = json!([[
+        "1000000000000000.2",
+        "1000000000000000.3",
+        "1000000000000000.8"
+    ]]);
+    let m = load(&j);
+    assert_eq!(
+        score(
+            &m,
+            &[
+                Value::Missing,
+                Value::Number(1_000_000_000_000_000.0 + 0.25)
+            ]
+        ),
+        10.0
+    );
+    assert_eq!(
+        score(
+            &m,
+            &[
+                Value::Missing,
+                Value::Number(1_000_000_000_000_000.0 + 0.75)
+            ]
+        ),
+        30.0
+    );
 }
 
 #[test]
@@ -378,6 +542,94 @@ fn extreme_scores_give_finite_probabilities() {
     let want = [1.0 / (1.0 + e), e / (1.0 + e), 0.0];
     for (g, w) in p.iter().zip(want) {
         assert!((g - w).abs() < 1e-15, "{p:?}");
+    }
+}
+
+#[test]
+fn monoclassification_validates_scores_in_rows_and_batches() {
+    let mut j = base();
+    j["ebm"]["outputs"] = json!([
+        {"task": "classification", "classes": ["only"], "link": "monoclassification"}
+    ]);
+    j["ebm"]["terms"] = json!([]);
+    let row = [Value::Missing, Value::Missing];
+    let columns = [Column::Numbers(&[f64::NAN; 2]), Column::Texts(&[None; 2])];
+    j["ebm"]["intercept"] = json!(["-inf"]);
+    let m = load(&j);
+    assert_eq!(m.link(), Link::Monoclassification);
+    assert_eq!(
+        m.predict(&row).unwrap(),
+        Prediction::Class(&ClassLabel::Str("only".into()))
+    );
+    assert_eq!(m.predict_proba(&row).unwrap(), [1.0]);
+    assert_eq!(m.predict_proba_batch(&columns).unwrap(), [1.0, 1.0]);
+
+    j["ebm"]["intercept"] = json!(["nan"]);
+    let m = load(&j);
+    assert!(matches!(m.predict_proba(&row).unwrap().as_slice(), [p] if p.is_nan()));
+    let probabilities = m.predict_proba_batch(&columns).unwrap();
+    assert_eq!(probabilities.len(), 2);
+    assert!(probabilities.iter().all(|p| p.is_nan()));
+
+    for score in [json!(0.0), json!("+inf")] {
+        j["ebm"]["intercept"] = json!([score]);
+        let m = load(&j);
+        assert!(matches!(m.predict_proba(&row), Err(Error::Format(_))));
+        assert!(matches!(
+            m.predict_proba_batch(&columns),
+            Err(Error::Format(_))
+        ));
+    }
+}
+
+#[test]
+fn two_class_mlogit_loads_and_returns_two_probabilities() {
+    let mut j = base();
+    j["ebm"]["outputs"] = json!([
+        {"task": "classification", "classes": ["left", "right"], "link": "mlogit"}
+    ]);
+    j["ebm"]["intercept"] = json!([0.0, 0.0]);
+    j["ebm"]["terms"] = json!([]);
+    let m = load(&j);
+    let row = [Value::Missing, Value::Missing];
+    assert_eq!(m.predict_proba(&row).unwrap(), [0.5, 0.5]);
+}
+
+#[test]
+fn multiclass_nonfinite_scores_match_interpretml() {
+    let mut j = base();
+    j["ebm"]["outputs"] = json!([
+        {"task": "classification", "classes": [0, 1, 2], "link": "mlogit"}
+    ]);
+    j["ebm"]["terms"] = json!([]);
+    let row = [Value::Missing, Value::Missing];
+    let columns = [Column::Numbers(&[f64::NAN]), Column::Texts(&[None])];
+    for (scores, want, label) in [
+        (json!(["+inf", 2.0, "-inf"]), [1.0, 0.0, 0.0], 0),
+        (json!([0.0, "+inf", "+inf"]), [0.0, 0.5, 0.5], 1),
+        (json!(["-inf", "-inf", "-inf"]), [1.0 / 3.0; 3], 0),
+        (json!([0.0, "nan", 1.0]), [f64::NAN; 3], 1),
+        (json!(["+inf", "nan", "nan"]), [f64::NAN; 3], 1),
+    ] {
+        j["ebm"]["intercept"] = scores;
+        let m = load(&j);
+        assert_eq!(
+            m.predict(&row).unwrap(),
+            Prediction::Class(&ClassLabel::Int(label))
+        );
+        for probabilities in [
+            m.predict_proba(&row).unwrap(),
+            m.predict_proba_batch(&columns).unwrap(),
+        ] {
+            assert_eq!(probabilities.len(), want.len());
+            for (p, expected) in probabilities.into_iter().zip(want) {
+                assert!(if expected.is_nan() {
+                    p.is_nan()
+                } else {
+                    p == expected
+                });
+            }
+        }
     }
 }
 

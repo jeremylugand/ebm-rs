@@ -21,6 +21,38 @@ Case = dict[str, Any]
 Pair = tuple[tuple[str, int], tuple[str, int]]
 
 
+def case_pairs(case: Case) -> set[Pair]:
+    # The generators retain the factor's level objects, including NaNs and
+    # values that compare equal despite being distinct levels (e.g. 1 and 1.0).
+    return {((a, id(case[a])), (b, id(case[b]))) for a, b in combinations(sorted(case), 2)}
+
+
+def add_uncovered_pairs(cases: list[Case], pairwise: list[Case]) -> list[Case]:
+    covered = {pair for case in cases for pair in case_pairs(case)}
+    for case in pairwise:
+        pairs = case_pairs(case)
+        if pairs - covered:
+            cases.append(case)
+            covered.update(pairs)
+    return cases
+
+
+def assert_pair_coverage(
+    cases: list[Case],
+    factors: Mapping[str, list[Any]],
+    allowed: Callable[[str, Any, str, Any], bool],
+) -> None:
+    covered = {pair for case in cases for pair in case_pairs(case)}
+    missing = [
+        (a, x, b, y)
+        for a, b in combinations(sorted(factors), 2)
+        for x in factors[a]
+        for y in factors[b]
+        if allowed(a, x, b, y) and ((a, id(x)), (b, id(y))) not in covered
+    ]
+    assert not missing, missing
+
+
 def covering_cases(
     factors: Mapping[str, list[Any]],
     allowed: Callable[[str, Any, str, Any], bool],

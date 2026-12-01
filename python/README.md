@@ -58,11 +58,12 @@ model.explain_one([42, "blue", 3])  # {"age": ..., "color": ..., "age & color": 
 |---|---|---|
 | pandas `DataFrame` | by name | numeric, nullable (`Int64`, `Float64`), `category`, `string` and object columns |
 | polars `DataFrame` | by name | including `Categorical` and `Enum`; call `.collect()` on a `LazyFrame` first |
-| pyarrow `Table` / `RecordBatch`, DuckDB results, anything with `__arrow_c_stream__` | by name | read without copying |
+| pyarrow `Table` / `RecordBatch`, DuckDB results, tables and record batches exposing the Arrow PyCapsule protocol | by name | read without importing PyArrow |
 | numpy 2-D array or list of rows | by position, in `model.feature_names` order | typed arrays are fastest; lists and object arrays are read value by value, like single rows |
 | `dict` of 1-D arrays | by name | |
 
 Extra columns are ignored. Missing values can be `None`, `NaN`, `pd.NA` or nulls.
+For a model without features, the first column in a mapping provides the row count.
 
 Integers stay exact (Python and numpy ints, and integer columns of every input type),
 so on a categorical feature an ID-like code such as `12345678901234567` finds its
@@ -85,6 +86,8 @@ features and scores them as unknown on continuous ones.
 
 Batch methods release the GIL. With `parallel=True` (the default) they use every core
 for batches large enough to gain; pass `parallel=False` to stay on one thread.
+Keep input buffers and their views read-only for the duration of a scoring call
+when sharing the input across threads.
 
 Measured on an Apple M5 against `interpret` 0.7.8 (see `BENCHMARKS.md` in the
 repository):

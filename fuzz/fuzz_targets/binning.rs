@@ -37,7 +37,13 @@ fn python_str(x: f64) -> String {
         return (if x > 0.0 { "inf" } else { "-inf" }).into();
     }
     let x = x + 0.0;
-    let sci = format!("{:e}", x.abs());
+    // Search for the fewest decimal places that round-trip. Fixed precision
+    // uses ties-to-even, unlike Rust's shortest formatter on decimal ties.
+    let magnitude = x.abs();
+    let sci = (0..=16)
+        .map(|places| format!("{magnitude:.places$e}"))
+        .find(|s| s.parse::<f64>().unwrap() == magnitude)
+        .unwrap();
     let (m, e) = sci.split_once('e').unwrap();
     let digits: String = m.chars().filter(|c| *c != '.').collect();
     let e: i32 = e.parse().unwrap();
@@ -66,7 +72,9 @@ fn numeric_category_bin(cats: &[String], x: f64) -> usize {
 }
 
 fn text_category_bin(cats: &[String], s: &str) -> usize {
-    cats.iter().position(|c| c == s).map_or(cats.len() + 1, |i| i + 1)
+    cats.iter().position(|c| c == s)
+        .or_else(|| cats.iter().position(|c| c == s.trim_end_matches('\0')))
+        .map_or(cats.len() + 1, |i| i + 1)
 }
 
 fuzz_target!(|input: Input| {
@@ -119,19 +127,20 @@ fuzz_target!(|input: Input| {
     // Arbitrary text: a category by exact match, and a number if it parses.
     let texts: Vec<String> = input.texts.into_iter().take(500).collect();
     let rows: Vec<Vec<Value<'_>>> = texts.iter().map(|s| vec![Value::Text(s); 2]).collect();
-    let want: Vec<f64> = texts
-        .iter()
-        .map(|s| {
-            let x = match s.trim().parse::<f64>() {
-                Ok(x) => continuous_bin(&cuts, x) as f64,
-                Err(_) => x_unknown,
-            };
-            x + 1000.0 * text_category_bin(&cats, s) as f64
-        })
-        .collect();
     let got = row_by_row(&m, &rows);
-    assert_same(&got, &want, "texts, row by row");
+    let categorical: Vec<f64> = texts.iter().map(|s| 1000.0 * text_category_bin(&cats, s) as f64).collect();
+    for ((s, &got), &categorical) in texts.iter().zip(&got).zip(&categorical) {
+        // Rust's ordinary parser is an independent reference on this subset.
+        // The unit tests cover Python's digit separators and Unicode digits.
+        let text = s.trim_end_matches('\0').trim();
+        if text.is_ascii() && !text.contains('_') {
+            let want = text.parse::<f64>().map_or(x_unknown, |x| continuous_bin(&cuts, x) as f64);
+            assert_eq!(got, want + categorical);
+        }
+    }
     let opt: Vec<Option<&str>> = texts.iter().map(|s| Some(s.as_str())).collect();
+    let missing = vec![None; texts.len()];
+    assert_same(&batch(&m, &[Column::Texts(&missing), Column::Texts(&opt)]), &categorical, "text categories");
     assert_same(&batch(&m, &[Column::Texts(&opt), Column::Texts(&opt)]), &got, "texts, batch");
 
     // Integers: exact digits on the categorical feature, nearest float on the
