@@ -89,7 +89,8 @@ Robustness checks:
 - The release workflow runs all of these, including the comparisons with
   `interpret`, on every built wheel, and fails if any test is skipped.
 - `fuzz/` holds [cargo-fuzz](https://rust-fuzz.github.io/book/) targets for the
-  loader, binning and scoring consistency. CI fuzzes each for 60 seconds; the weekly
+  loader (raw bytes, and model files broken field by field), binning and scoring
+  consistency. CI fuzzes each for 60 seconds; the weekly
   workflow for 20 minutes. See [fuzz/README.md](fuzz/README.md).
 - Mutation testing with [cargo-mutants](https://mutants.rs) runs weekly and must
   catch every mutant (`cargo mutants -p ebm`; skipped functions are listed with
