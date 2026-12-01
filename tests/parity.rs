@@ -125,6 +125,7 @@ fn check(name: &str) {
             Prediction::Value(v) => {
                 assert_close(&[v], &floats(&predictions[i]), "predict", i, input)
             }
+            other => panic!("unexpected prediction {other:?}"),
         }
     }
 }
@@ -230,6 +231,7 @@ fn check_batch(name: &str, mode: Mode) {
             Some(p)
         }
         Task::Regression => None,
+        other => panic!("unexpected task {other:?}"),
     };
 
     // The multi-core methods must give bit-identical results.

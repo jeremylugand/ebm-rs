@@ -131,6 +131,7 @@ pub fn check_loaded_model(m: &Ebm) {
                 }
             }
             Task::Regression => assert!(m.predict_proba(row).is_err()),
+            other => panic!("unexpected task {other:?}"),
         }
     }
 

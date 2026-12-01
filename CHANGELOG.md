@@ -12,15 +12,19 @@ All notable changes to this project are listed here. The format follows
 
 - Load and score InterpretML single-class classifiers and two-class models that
   use the `mlogit` link. Rust callers can match on `Link::Monoclassification`.
+- Rust: `Link::name()` gives the link's name as written in the model JSON.
 - A structure-aware fuzz target for the model loader (`model_json`), run in CI
   and weekly.
 
 ### Changed
 
-- **Breaking (Rust):** `Link` has a new variant, `Monoclassification`, so an
-  exhaustive `match` on `Link` needs a new arm. Model files with invalid score
-  dimensions, class counts, duplicate feature names or ambiguous bins, which
-  could load before, are now rejected (see Fixed).
+- **Breaking (Rust):** `Link`, `Task`, `Prediction` and `ClassLabel` are now
+  `#[non_exhaustive]`, so a `match` on them needs a wildcard arm (`_ => ...`).
+  This lets future releases add a link, task or label type without breaking your
+  code again. `Link` also has a new variant, `Monoclassification`.
+- **Breaking:** model files with invalid score dimensions, class counts,
+  duplicate feature names or ambiguous bins, which could load before, are now
+  rejected (see Fixed).
 - `predict_proba` on a regression model now says so and points to `predict`
   (the error was "this operation needs a classification model").
 - Rust's `decision_function_batch_into` and `decision_function_batch_par_into`

@@ -50,6 +50,7 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(p.unwrap().len(), classes.len());
             }
             Task::Regression => assert!(m.predict_proba(row).is_err()),
+            other => panic!("unexpected task {other:?}"),
         }
     }
 

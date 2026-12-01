@@ -75,6 +75,7 @@ pub enum FeatureKind {
 
 /// The link function that maps an additive score to a prediction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Link {
     /// Regression; the prediction is the score.
     Identity,
@@ -89,6 +90,17 @@ pub enum Link {
 }
 
 impl Link {
+    /// The link's name in `interpret`'s JSON (`"logit"`, `"identity"`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            Link::Identity => "identity",
+            Link::Log => "log",
+            Link::Monoclassification => "monoclassification",
+            Link::Logit => "logit",
+            Link::Mlogit => "mlogit",
+        }
+    }
+
     fn parse(name: &str) -> Result<Self> {
         Ok(match name {
             "identity" => Link::Identity,
@@ -103,6 +115,7 @@ impl Link {
 
 /// What the model predicts.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Task {
     /// Classification over these classes, in the model's order.
     Classification {
@@ -115,6 +128,7 @@ pub enum Task {
 
 /// The result of [`Ebm::predict`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Prediction<'m> {
     /// The most likely class, for a classifier.
     Class(&'m ClassLabel),
@@ -1000,7 +1014,20 @@ mod tests {
         }
     }
 
-    use super::{Cuts, decimal_digit, interpret_exp};
+    use super::{Cuts, Link, decimal_digit, interpret_exp};
+
+    #[test]
+    fn link_names_round_trip() {
+        for link in [
+            Link::Identity,
+            Link::Log,
+            Link::Monoclassification,
+            Link::Logit,
+            Link::Mlogit,
+        ] {
+            assert_eq!(Link::parse(link.name()).unwrap(), link);
+        }
+    }
 
     #[test]
     fn exp_uses_interpretml_cutoffs_exclusively() {

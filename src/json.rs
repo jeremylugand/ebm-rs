@@ -89,6 +89,7 @@ pub(crate) struct RawTerm {
 /// A class label as stored by `interpret` (ints, strings, floats or bools).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum ClassLabel {
     /// A boolean label.
     Bool(bool),

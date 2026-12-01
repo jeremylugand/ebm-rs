@@ -219,6 +219,7 @@ fn class_to_py(py: Python<'_>, c: &ClassLabel) -> PyResult<Py<PyAny>> {
         ClassLabel::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
         ClassLabel::Float(x) => x.into_pyobject(py)?.into_any().unbind(),
         ClassLabel::Str(s) => s.into_pyobject(py)?.into_any().unbind(),
+        other => return Err(value_error(format!("unsupported class label {other:?}"))),
     })
 }
 
@@ -296,6 +297,7 @@ impl Model {
                 .map(|c| class_to_py(py, c))
                 .collect::<PyResult<_>>()?,
             Task::Regression => Vec::new(),
+            other => return Err(value_error(format!("unsupported task {other:?}"))),
         };
         Ok(Model {
             inner: Arc::new(ebm),
@@ -438,7 +440,7 @@ impl Model {
                                 Prediction::Class(c) => {
                                     classes.iter().position(|x| std::ptr::eq(x, *c)).unwrap() as i64
                                 }
-                                Prediction::Value(_) => unreachable!(),
+                                _ => unreachable!("a classifier predicts classes"),
                             })
                             .collect(),
                     ),
@@ -447,10 +449,11 @@ impl Model {
                             .iter()
                             .map(|p| match p {
                                 Prediction::Value(v) => *v,
-                                Prediction::Class(_) => unreachable!(),
+                                _ => unreachable!("a regressor predicts values"),
                             })
                             .collect(),
                     ),
+                    _ => unreachable!("the bindings rejected this task when loading the model"),
                 }
             }
         })
@@ -469,6 +472,7 @@ impl Model {
                     let index = classes.iter().position(|c| std::ptr::eq(c, class)).unwrap();
                     Output::Classes(repeat_output(&[index as i64], n)?)
                 }
+                _ => unreachable!("predictions are classes or values"),
             },
             Op::Explain => Output::Floats(Vec::new()),
         })
@@ -895,7 +899,7 @@ impl Model {
             Task::Classification { .. } => {
                 Some(self.classes.iter().map(|c| c.clone_ref(py)).collect())
             }
-            Task::Regression => None,
+            _ => None,
         }
     }
 
@@ -904,18 +908,13 @@ impl Model {
         match self.inner.task() {
             Task::Classification { .. } => "classification",
             Task::Regression => "regression",
+            _ => unreachable!("the bindings rejected this task when loading the model"),
         }
     }
 
     #[getter]
     fn link(&self) -> &'static str {
-        match self.inner.link() {
-            Link::Identity => "identity",
-            Link::Log => "log",
-            Link::Monoclassification => "monoclassification",
-            Link::Logit => "logit",
-            Link::Mlogit => "mlogit",
-        }
+        self.inner.link().name()
     }
 
     #[getter]
@@ -952,6 +951,7 @@ impl Model {
                     let i = classes.iter().position(|x| std::ptr::eq(x, c)).unwrap();
                     Ok(self.classes[i].clone_ref(py))
                 }
+                _ => unreachable!("predictions are classes or values"),
             }
         })
     }
