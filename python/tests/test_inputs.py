@@ -99,14 +99,24 @@ def test_single_row_mapping_and_masked_values(m: ebm_rs.Ebm) -> None:
     assert m.decision_function_one(row) == 1.0
     assert m.predict_one(row) == 1.0
     assert m.explain_one(row) == {"x": 1.0, "c": 0.0}
+    assert m.decision_function_one([b"0.5", b"a"]) == 11.0
 
 
-def test_pandas_series_is_a_positional_row(m: ebm_rs.Ebm) -> None:
+def test_single_row_list_subclass_keeps_custom_indexing(m: ebm_rs.Ebm) -> None:
+    class Row(list[Any]):
+        def __getitem__(self, index: Any) -> Any:
+            return 2.5 if index == 0 else super().__getitem__(index)
+
+    assert m.decision_function_one(Row([0.5, "a"])) == 13.0
+
+
+def test_pandas_series_as_top_level_input_is_rejected(m: ebm_rs.Ebm) -> None:
     pd = pytest.importorskip("pandas")
-    for index in (["c", "x"], [1, 0]):
-        row = pd.Series([0.5, "a"], index=index)
-        assert m.predict_one(row) == 11.0
-        np.testing.assert_array_equal(m.predict([row]), [11.0])
+    row = pd.Series([0.5, "a"], index=["c", "x"])
+    for predict in (m.predict_one, m.predict):
+        with pytest.raises(ValueError, match="pandas Series is unsupported"):
+            predict(row)
+    np.testing.assert_array_equal(m.predict([row]), [11.0])
 
 
 def test_scalar_text_is_not_a_row_or_column(m: ebm_rs.Ebm) -> None:

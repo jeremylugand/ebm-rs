@@ -167,8 +167,14 @@ class Ebm:
 
     def _score(self, op: _Op, X: Any, parallel: bool) -> np.ndarray:
         X = _plain_array(X)
-        if _is_pandas_frame(X):
-            return self._model.score_columns(op, self._pandas_specs(X), parallel, len(X))
+        pd = sys.modules.get("pandas")
+        if pd is not None:
+            if isinstance(X, pd.DataFrame):
+                return self._model.score_columns(op, self._pandas_specs(X), parallel, len(X))
+            if isinstance(X, pd.Series):
+                raise ValueError(
+                    "a pandas Series is unsupported as input; pass a DataFrame or rows"
+                )
         if isinstance(X, np.ndarray):
             return self._model.score_columns(op, self._numpy_specs(X), parallel, len(X))
         if isinstance(X, Mapping):
@@ -383,8 +389,3 @@ def _without_polars_nulls(X: Any) -> Any:
 
     nulls = [name for name, dtype in X.schema.items() if dtype == pl.Null]
     return X.with_columns(pl.col(nulls).cast(pl.Float64)) if nulls else X
-
-
-def _is_pandas_frame(X: Any) -> bool:
-    pd = sys.modules.get("pandas")
-    return pd is not None and isinstance(X, pd.DataFrame)

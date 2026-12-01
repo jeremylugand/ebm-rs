@@ -207,6 +207,8 @@ fn not_rows() -> PyErr {
 #[pyclass(frozen, module = "ebm_rs._ebm_rs", name = "Model")]
 struct Model {
     inner: Arc<Ebm>,
+    /// Reused Python keys for single-row dictionary lookups.
+    feature_keys: Vec<Py<PyString>>,
     /// Class labels as Python objects (empty for regression).
     classes: Vec<Py<PyAny>>,
 }
@@ -284,6 +286,10 @@ impl Model {
     }
 
     fn new(py: Python<'_>, ebm: Ebm) -> PyResult<Self> {
+        let feature_keys = ebm
+            .feature_names()
+            .map(|name| PyString::new(py, name).unbind())
+            .collect();
         let classes = match ebm.task() {
             Task::Classification { classes } => classes
                 .iter()
@@ -293,6 +299,7 @@ impl Model {
         };
         Ok(Model {
             inner: Arc::new(ebm),
+            feature_keys,
             classes,
         })
     }
@@ -301,48 +308,59 @@ impl Model {
     fn row<'py>(&self, row: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let n = self.inner.n_features();
         if let Ok(d) = row.cast::<PyDict>() {
+            let mut items = Vec::with_capacity(n);
+            for key in &self.feature_keys {
+                let key = key.bind(row.py());
+                let value = d.get_item(key)?.ok_or_else(|| {
+                    PyKeyError::new_err(format!(
+                        "row has no value for feature '{}'",
+                        key.to_string_lossy()
+                    ))
+                })?;
+                items.push(value);
+            }
+            return Ok(items);
+        }
+        let check_len = |len| {
+            if len == n {
+                Ok(())
+            } else {
+                Err(PyValueError::new_err(format!(
+                    "row has {len} values but the model has {n} features"
+                )))
+            }
+        };
+        if let Ok(list) = row.cast_exact::<PyList>() {
+            check_len(list.len())?;
+            return Ok(list.iter().collect());
+        }
+        if let Ok(tuple) = row.cast_exact::<PyTuple>() {
+            check_len(tuple.len())?;
+            return Ok(tuple.iter().collect());
+        }
+        if let Ok(mapping) = row.cast::<PyMapping>() {
             return self
                 .inner
                 .feature_names()
-                .map(|name| {
-                    d.get_item(name)?.ok_or_else(|| {
-                        PyKeyError::new_err(format!("row has no value for feature '{name}'"))
-                    })
-                })
+                .map(|name| mapping.get_item(name))
                 .collect();
         }
-        let is_list_or_tuple = row.is_instance_of::<PyList>() || row.is_instance_of::<PyTuple>();
-        if !is_list_or_tuple {
-            if let Ok(mapping) = row.cast::<PyMapping>() {
-                return self
-                    .inner
-                    .feature_names()
-                    .map(|name| mapping.get_item(name))
-                    .collect();
-            }
-            if row.is_instance_of::<PyString>() || row.is_instance_of::<PyBytes>() {
-                return Err(PyTypeError::new_err(
-                    "expected a row of feature values, got text",
+        if row.is_instance_of::<PyString>() || row.is_instance_of::<PyBytes>() {
+            return Err(PyTypeError::new_err(
+                "expected a row of feature values, got text",
+            ));
+        }
+        let ty = row.get_type();
+        if ty.name()?.to_str()? == "Series" {
+            let module = ty.module()?;
+            let module = module.to_str()?;
+            if module == "pandas" || module.starts_with("pandas.") {
+                return Err(PyValueError::new_err(
+                    "a pandas Series is unsupported as input; pass a list or dict",
                 ));
             }
         }
-        let len = row.len()?;
-        if len != n {
-            return Err(PyValueError::new_err(format!(
-                "row has {len} values but the model has {n} features"
-            )));
-        }
-        if !is_list_or_tuple {
-            let ty = row.get_type();
-            if ty.name()?.to_str()? == "Series" {
-                let module = ty.module()?;
-                let module = module.to_str()?;
-                if module == "pandas" || module.starts_with("pandas.") {
-                    let iloc = row.getattr("iloc")?;
-                    return (0..n).map(|i| iloc.get_item(i)).collect();
-                }
-            }
-        }
+        check_len(row.len()?)?;
         (0..n).map(|i| row.get_item(i)).collect()
     }
 
@@ -353,12 +371,22 @@ impl Model {
         f: impl FnOnce(&[Value<'_>]) -> PyResult<T>,
     ) -> PyResult<T> {
         let items = self.row(row)?;
-        let reads = items
-            .iter()
-            .enumerate()
-            .map(|(j, o)| read_value(o, self.categorical(j)))
-            .collect::<PyResult<Vec<_>>>()?;
-        let values: Vec<Value<'_>> = reads.iter().map(Read::value).collect();
+        let mut values = Vec::with_capacity(items.len());
+        let mut owned_text = Vec::new();
+        for (j, item) in items.iter().enumerate() {
+            let value = match read_value(item, self.categorical(j))? {
+                Read::Value(value) => value,
+                Read::Text(text) => {
+                    // Set the reference once the strings are in their final storage.
+                    owned_text.push((j, text));
+                    Value::Missing
+                }
+            };
+            values.push(value);
+        }
+        for (j, text) in &owned_text {
+            values[*j] = Value::Text(text);
+        }
         f(&values)
     }
 
