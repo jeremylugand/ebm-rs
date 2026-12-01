@@ -38,3 +38,10 @@ path = "fuzz_targets/consistency.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "model_json"
+path = "fuzz_targets/model_json.rs"
+test = false
+doc = false
+bench = false

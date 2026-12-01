@@ -1,6 +1,6 @@
 //! Helpers shared by the fuzz targets.
 
-use ebm::{Column, Ebm, Value};
+use ebm::{Column, Ebm, Task, Value};
 use serde_json::{Value as Json, json};
 
 /// A float as interpret writes it in JSON: a number, or `"nan"`/`"+inf"`/`"-inf"`.
@@ -17,7 +17,12 @@ pub fn json_float(x: f64) -> Json {
 }
 
 /// A model file around `outputs`, `intercept`, `features` and `terms`.
-pub fn model_json(output: Json, intercept: &[f64], features: Vec<Json>, terms: Vec<Json>) -> String {
+pub fn model_json(
+    output: Json,
+    intercept: &[f64],
+    features: Vec<Json>,
+    terms: Vec<Json>,
+) -> String {
     json!({
         "version": "1.0",
         "ebm": {
@@ -67,4 +72,75 @@ pub fn batch(m: &Ebm, columns: &[Column<'_>]) -> Vec<f64> {
     let par = m.decision_function_batch_par(columns).expect("valid batch");
     assert_same(&par, &seq, "parallel vs sequential");
     seq
+}
+
+/// Checks a model that loaded: it scores every kind of value, row by row and
+/// in a batch, without panicking and with consistent outputs.
+pub fn check_loaded_model(m: &Ebm) {
+    let n = m.n_features();
+    let k = m.n_scores();
+    let n_terms = m.term_names().count();
+    let rows: Vec<Vec<Value<'_>>> = [
+        Value::Missing,
+        Value::Number(0.0),
+        Value::Number(-0.0),
+        Value::Number(f64::NAN),
+        Value::Number(f64::INFINITY),
+        Value::Number(-1e300),
+        Value::from(i64::MAX),
+        Value::Text(""),
+        Value::Text("a"),
+        Value::Text("1"),
+        Value::Text("never seen"),
+    ]
+    .iter()
+    .map(|&v| vec![v; n])
+    .collect();
+
+    let want = row_by_row(m, &rows);
+    assert_eq!(want.len(), rows.len() * k);
+    for row in &rows {
+        let score = m.decision_function(row).unwrap();
+        let e = m.explain(row).unwrap();
+        assert_eq!(e.intercept.len(), k);
+        assert_eq!(e.contributions.len(), n_terms);
+        for (c, s) in score.iter().enumerate() {
+            let sum = e.intercept[c] + e.contributions.iter().map(|t| t[c]).sum::<f64>();
+            if sum.is_finite() && s.is_finite() {
+                assert!(
+                    (sum - s).abs() <= 1e-9 * (1.0 + s.abs()),
+                    "explanation sums to {sum}, score is {s}"
+                );
+            }
+        }
+        // Predictions may refuse scores the link can't map (an error, never a
+        // panic); when they succeed they must be consistent.
+        let _ = m.predict(row);
+        match m.task() {
+            Task::Classification { classes } => {
+                let Ok(p) = m.predict_proba(row) else {
+                    continue;
+                };
+                assert!(!p.is_empty());
+                if classes.len() >= 2 {
+                    assert_eq!(p.len(), classes.len());
+                }
+                if p.iter().all(|x| x.is_finite()) {
+                    let total: f64 = p.iter().sum();
+                    assert!((total - 1.0).abs() < 1e-9, "probabilities sum to {total}");
+                }
+            }
+            Task::Regression => assert!(m.predict_proba(row).is_err()),
+        }
+    }
+
+    if n > 0 {
+        let columns = value_columns(&rows, n);
+        let cols: Vec<Column<'_>> = columns.iter().map(|c| Column::Values(c)).collect();
+        assert_same(&batch(m, &cols), &want, "batch vs rows");
+        assert_eq!(
+            m.explain_batch(&cols).unwrap().len(),
+            rows.len() * n_terms * k
+        );
+    }
 }
