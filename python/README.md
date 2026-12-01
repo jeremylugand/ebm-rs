@@ -89,16 +89,12 @@ for batches large enough to gain; pass `parallel=False` to stay on one thread.
 Keep input buffers and their views read-only for the duration of a scoring call
 when sharing the input across threads.
 
-Measured on an Apple M5 against `interpret` 0.7.8 (see `BENCHMARKS.md` in the
-repository):
+Against `interpret` 0.7.8 on an Apple M5 with 10 cores, given the same input: up to 45×
+faster on a single row, up to 6× on batches on one core, and up to 10× on large batches
+using every core. Details are in `BENCHMARKS.md` in the repository.
 
-- **One row:** `predict_proba_one` takes 0.5–1.5 µs, 195–290× faster than
-  `interpret`'s `predict_proba` on a 1-row DataFrame.
-- **100,000 rows on all cores:** 2.7–10.5× faster than `interpret`, depending on the
-  model and the input type.
-
-Use the `*_one` methods for single rows. Passing a 1-row DataFrame works, but pandas
-overhead then dominates, and it's only about 1.6× faster than `interpret`.
+For single rows, prefer the `*_one` methods (0.4–1 µs with a dict or a list) over a
+1-row DataFrame, where pandas overhead dominates.
 
 ## Building from source
 

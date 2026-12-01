@@ -12,8 +12,8 @@ Microsoft's [InterpretML](https://github.com/interpretml/interpret), **for Pytho
 Keep training with `interpret` as you do today, then predict with `ebm_rs`: same
 results to floating-point rounding, with a Rust core and Python bindings.
 
-- **Faster:** one row in 0.5–1.5 µs from Python, 195–290× faster than `interpret`;
-  100,000-row batches 2.7–10.5× faster, using every core.
+- **Faster:** up to 45× on a single row and up to 10× on large batches using every
+  core, given the same input as `interpret` (see [Performance](#performance)).
 - **Same answers:** scores, probabilities, predictions and per-term explanations match
   `interpret`, checked to 1e-12 on reference models and edge cases.
 - **Your data as is:** pandas, polars, pyarrow, numpy, dicts or single rows.
@@ -164,24 +164,18 @@ float64 exponential.
 
 ## Performance
 
-Compared with `interpret` 0.7.8 on an Apple M5.
+Against `interpret` 0.7.8 on an Apple M5 with 10 cores, both called from Python with the
+same input:
 
-**From Python:**
+- **Up to 45× faster** on a single row.
+- **Up to 6× faster** on batches, on one core.
+- **Up to 10× faster** on large batches, using every core where `interpret` uses one.
 
-- **One row:** `predict_proba_one` takes 0.5–1.5 µs, **195–290× faster** than
-  `interpret`'s `predict_proba` on a 1-row DataFrame.
-- **100,000 rows on all cores:** **2.7–10.5× faster**, depending on the model and the
-  input type (pandas, polars or numpy).
+Rewriting the service in Rust gains more: up to 840× on a single row (the input then
+differs, so it's not like for like).
 
-**From Rust:**
-
-| | one core | all 10 cores |
-|---|---|---|
-| **One row** | 130–310 ns per row, **350–840× faster** | 17–44M rows/s across threads, **640–1,040× faster** |
-| **Batches (1k–100k rows)** | **2.2–6.9× faster** | 100k rows in 0.7–1.7 ms, **2.2–3.1× faster** |
-
-On all cores, `interpret` runs as one process per core, timed in the best case for it.
-See [BENCHMARKS.md](BENCHMARKS.md) for the method and scaling charts.
+The details, per model and input type, and the method are in
+[BENCHMARKS.md](BENCHMARKS.md).
 
 ## Tests
 
