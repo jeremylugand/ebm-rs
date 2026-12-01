@@ -191,6 +191,14 @@ fn model_with_no_terms() {
 }
 
 #[test]
+fn repeated_category_is_allowed_within_one_bin() {
+    let mut j = base();
+    j["ebm"]["features"][1]["categories"] = json!([["a", ["b", "b", "c"], "10"]]);
+    let m = load(&j);
+    assert_eq!(score(&m, &[Value::Missing, Value::Text("b")]), 20.0);
+}
+
+#[test]
 fn batch_predict_proba_needs_a_classifier() {
     let m = load(&base());
     let x = [1.0];
@@ -265,6 +273,10 @@ fn malformed_models_are_rejected() {
         ("2 classes but 1 intercept values", |j| {
             j["ebm"]["outputs"] =
                 json!([{"task": "classification", "classes": [0, 1], "link": "mlogit"}]);
+        }),
+        ("link 'mlogit' is not valid for a 1-class model", |j| {
+            j["ebm"]["outputs"] =
+                json!([{"task": "classification", "classes": [0], "link": "mlogit"}]);
         }),
         (
             "link 'monoclassification' is not valid for a 2-class model",
@@ -530,6 +542,94 @@ fn extreme_scores_give_finite_probabilities() {
     let want = [1.0 / (1.0 + e), e / (1.0 + e), 0.0];
     for (g, w) in p.iter().zip(want) {
         assert!((g - w).abs() < 1e-15, "{p:?}");
+    }
+}
+
+#[test]
+fn monoclassification_validates_scores_in_rows_and_batches() {
+    let mut j = base();
+    j["ebm"]["outputs"] = json!([
+        {"task": "classification", "classes": ["only"], "link": "monoclassification"}
+    ]);
+    j["ebm"]["terms"] = json!([]);
+    let row = [Value::Missing, Value::Missing];
+    let columns = [Column::Numbers(&[f64::NAN; 2]), Column::Texts(&[None; 2])];
+    j["ebm"]["intercept"] = json!(["-inf"]);
+    let m = load(&j);
+    assert_eq!(m.link(), Link::Monoclassification);
+    assert_eq!(
+        m.predict(&row).unwrap(),
+        Prediction::Class(&ClassLabel::Str("only".into()))
+    );
+    assert_eq!(m.predict_proba(&row).unwrap(), [1.0]);
+    assert_eq!(m.predict_proba_batch(&columns).unwrap(), [1.0, 1.0]);
+
+    j["ebm"]["intercept"] = json!(["nan"]);
+    let m = load(&j);
+    assert!(matches!(m.predict_proba(&row).unwrap().as_slice(), [p] if p.is_nan()));
+    let probabilities = m.predict_proba_batch(&columns).unwrap();
+    assert_eq!(probabilities.len(), 2);
+    assert!(probabilities.iter().all(|p| p.is_nan()));
+
+    for score in [json!(0.0), json!("+inf")] {
+        j["ebm"]["intercept"] = json!([score]);
+        let m = load(&j);
+        assert!(matches!(m.predict_proba(&row), Err(Error::Format(_))));
+        assert!(matches!(
+            m.predict_proba_batch(&columns),
+            Err(Error::Format(_))
+        ));
+    }
+}
+
+#[test]
+fn two_class_mlogit_loads_and_returns_two_probabilities() {
+    let mut j = base();
+    j["ebm"]["outputs"] = json!([
+        {"task": "classification", "classes": ["left", "right"], "link": "mlogit"}
+    ]);
+    j["ebm"]["intercept"] = json!([0.0, 0.0]);
+    j["ebm"]["terms"] = json!([]);
+    let m = load(&j);
+    let row = [Value::Missing, Value::Missing];
+    assert_eq!(m.predict_proba(&row).unwrap(), [0.5, 0.5]);
+}
+
+#[test]
+fn multiclass_nonfinite_scores_match_interpretml() {
+    let mut j = base();
+    j["ebm"]["outputs"] = json!([
+        {"task": "classification", "classes": [0, 1, 2], "link": "mlogit"}
+    ]);
+    j["ebm"]["terms"] = json!([]);
+    let row = [Value::Missing, Value::Missing];
+    let columns = [Column::Numbers(&[f64::NAN]), Column::Texts(&[None])];
+    for (scores, want, label) in [
+        (json!(["+inf", 2.0, "-inf"]), [1.0, 0.0, 0.0], 0),
+        (json!([0.0, "+inf", "+inf"]), [0.0, 0.5, 0.5], 1),
+        (json!(["-inf", "-inf", "-inf"]), [1.0 / 3.0; 3], 0),
+        (json!([0.0, "nan", 1.0]), [f64::NAN; 3], 1),
+        (json!(["+inf", "nan", "nan"]), [f64::NAN; 3], 1),
+    ] {
+        j["ebm"]["intercept"] = scores;
+        let m = load(&j);
+        assert_eq!(
+            m.predict(&row).unwrap(),
+            Prediction::Class(&ClassLabel::Int(label))
+        );
+        for probabilities in [
+            m.predict_proba(&row).unwrap(),
+            m.predict_proba_batch(&columns).unwrap(),
+        ] {
+            assert_eq!(probabilities.len(), want.len());
+            for (p, expected) in probabilities.into_iter().zip(want) {
+                assert!(if expected.is_nan() {
+                    p.is_nan()
+                } else {
+                    p == expected
+                });
+            }
+        }
     }
 }
 

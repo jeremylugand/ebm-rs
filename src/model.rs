@@ -395,17 +395,17 @@ fn decimal_digit(c: char) -> Option<char> {
     if c.is_ascii() {
         return c.is_ascii_digit().then_some(c);
     }
-    let is_digit = |c| get_general_category(c) == GeneralCategory::DecimalNumber;
-    if !is_digit(c) {
-        return None;
-    }
     // Unicode decimal digits occur in consecutive sets of ten. Adjacent sets
     // (such as mathematical styles) can be treated as one run modulo ten.
-    let mut start = c as u32;
-    while char::from_u32(start - 1).is_some_and(is_digit) {
-        start -= 1;
-    }
-    char::from_u32(u32::from(b'0') + (c as u32 - start) % 10)
+    let codepoint = u32::from(c);
+    let start = (0..=codepoint)
+        .rev()
+        .take_while(|&code| {
+            char::from_u32(code)
+                .is_some_and(|c| get_general_category(c) == GeneralCategory::DecimalNumber)
+        })
+        .last()?;
+    char::from_u32(u32::from(b'0') + (codepoint - start) % 10)
 }
 
 #[derive(Debug, Clone)]
@@ -901,11 +901,11 @@ fn flatten_scores(
 }
 
 pub(crate) fn sigmoid(x: f64) -> f64 {
-    let e = interpret_exp(x);
-    if e == f64::INFINITY {
-        1.0
-    } else {
+    let e = interpret_exp(-x.abs());
+    if x.is_sign_negative() {
         e / (1.0 + e)
+    } else {
+        1.0 / (1.0 + e)
     }
 }
 
@@ -1000,7 +1000,29 @@ mod tests {
         }
     }
 
-    use super::Cuts;
+    use super::{Cuts, decimal_digit, interpret_exp};
+
+    #[test]
+    fn exp_uses_interpretml_cutoffs_exclusively() {
+        let lower = -708.25_f64;
+        let upper = 708.25_f64;
+        assert_eq!(interpret_exp(lower.next_down()), 0.0);
+        assert_eq!(interpret_exp(upper.next_up()), f64::INFINITY);
+        for score in [lower, lower.next_up(), 0.0, upper.next_down(), upper] {
+            assert_eq!(interpret_exp(score), score.exp());
+        }
+        assert!(interpret_exp(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn decimal_digits_include_adjacent_unicode_digit_sets() {
+        for (c, expected) in [('0', '0'), ('9', '9'), ('٠', '0'), ('𝟢', '0'), ('𝟡', '9')] {
+            assert_eq!(decimal_digit(c), Some(expected), "{c}");
+        }
+        for c in ['x', '²', 'Ⅳ'] {
+            assert_eq!(decimal_digit(c), None, "{c}");
+        }
+    }
 
     /// Small deterministic generator, so the test needs no dependencies.
     struct Lcg(u64);

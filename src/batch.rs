@@ -321,6 +321,7 @@ impl Ebm {
     fn for_each_chunk<T: Send>(
         &self,
         out: &mut [T],
+        rows: usize,
         width: usize,
         parallel: bool,
         f: impl Fn(usize, &mut Scratch, &mut [T]) + Sync,
@@ -328,14 +329,14 @@ impl Ebm {
         if out.is_empty() {
             return;
         }
-        let rows_per_chunk = CHUNK.min(out.len() / width);
+        let rows_per_chunk = CHUNK.min(rows);
         let new_scratch = || Scratch {
             bins: vec![0u32; self.slots.len() * CHUNK],
             scores: vec![0.0; CHUNK * self.n_scores()],
         };
         let step = rows_per_chunk * width;
         #[cfg(feature = "parallel")]
-        if self.use_threads(parallel, out.len(), width) {
+        if self.use_threads(parallel, rows) {
             use rayon::prelude::*;
             out.par_chunks_mut(step)
                 .enumerate()
@@ -351,12 +352,10 @@ impl Ebm {
         }
     }
 
-    /// Whether a parallel batch (`len` outputs, `width` per row) is big enough
-    /// to be worth spreading over threads. Only affects speed: both paths give
-    /// identical results.
+    /// Whether a parallel batch is big enough to benefit from threads.
+    /// Only affects speed: both paths give identical results.
     #[cfg(feature = "parallel")]
-    fn use_threads(&self, parallel: bool, len: usize, width: usize) -> bool {
-        let rows = len / width.max(1);
+    fn use_threads(&self, parallel: bool, rows: usize) -> bool {
         let work_per_row = self.used_slots.len().saturating_add(self.terms.len());
         parallel && rows.saturating_mul(work_per_row) >= PAR_MIN_WORK
     }
@@ -376,7 +375,7 @@ impl Ebm {
                 got: out.len(),
             });
         }
-        self.for_each_chunk(out, k, parallel, |start, scratch, chunk| {
+        self.for_each_chunk(out, n, k, parallel, |start, scratch, chunk| {
             self.score_chunk(&batch, start, &mut scratch.bins, chunk);
         });
         Ok(())
@@ -387,10 +386,7 @@ impl Ebm {
         let k = self.n_scores();
         let width = output_len(self.terms.len(), k)?;
         let mut out = output_buffer(n, width, 0.0)?;
-        if width == 0 {
-            return Ok(out);
-        }
-        self.for_each_chunk(&mut out, width, parallel, |start, scratch, chunk| {
+        self.for_each_chunk(&mut out, n, width, parallel, |start, scratch, chunk| {
             let rows = chunk.len() / width;
             self.bin_chunk(&batch, start, rows, &mut scratch.bins);
             let bins = &scratch.bins;
@@ -426,7 +422,7 @@ impl Ebm {
         // Binary models report both classes, like interpret.
         let width = if self.link == Link::Logit { 2 } else { k };
         let mut out = output_buffer(n, width, 0.0)?;
-        self.for_each_chunk(&mut out, width, parallel, |start, scratch, chunk| {
+        self.for_each_chunk(&mut out, n, width, parallel, |start, scratch, chunk| {
             let rows = chunk.len() / width;
             if self.link == Link::Logit {
                 let scores = &mut scratch.scores[..rows];
@@ -450,7 +446,7 @@ impl Ebm {
         let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
         let mut out = output_buffer(n, 1, Prediction::Value(0.0))?;
-        self.for_each_chunk(&mut out, 1, parallel, |start, scratch, chunk| {
+        self.for_each_chunk(&mut out, n, 1, parallel, |start, scratch, chunk| {
             let scores = &mut scratch.scores[..chunk.len() * k];
             self.score_chunk(&batch, start, &mut scratch.bins, scores);
             for (o, s) in chunk.iter_mut().zip(scores.chunks_exact(k)) {
