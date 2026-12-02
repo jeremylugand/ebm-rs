@@ -95,10 +95,10 @@ fn floats(xs: &[f64]) -> Json {
 
 /// Nest a row-major table back into arrays, one level per axis.
 fn nest(values: &[f64], shape: &[usize]) -> Json {
-    match shape.split_first() {
-        None => float(values[0]),
-        Some((_, [])) => floats(values),
-        Some((&n, rest)) => {
+    match shape {
+        [] | [_] => floats(values),
+        [n, rest @ ..] => {
+            let n = *n;
             let step = values.len() / n.max(1);
             Json::Array(
                 (0..n)
@@ -124,15 +124,9 @@ fn n_bags(extra: Option<&Map<String, Json>>, key: &str) -> Option<usize> {
 }
 
 /// Merge `extra` into `obj`, without overwriting what the model wrote.
-fn with_extra(
-    mut obj: Map<String, Json>,
-    extra: Option<&Map<String, Json>>,
-    skip: &[&str],
-) -> Json {
+fn with_extra(mut obj: Map<String, Json>, extra: Option<&Map<String, Json>>) -> Json {
     for (k, v) in extra.into_iter().flatten() {
-        if !skip.contains(&k.as_str()) {
-            obj.entry(k.clone()).or_insert_with(|| v.clone());
-        }
+        obj.entry(k.clone()).or_insert_with(|| v.clone());
     }
     Json::Object(obj)
 }
@@ -162,7 +156,7 @@ impl Ebm {
         if let Some(p) = self.link_param {
             output.insert("link_param".into(), float(p));
         }
-        let output = with_extra(output, extra.map(|e| &e.output), &[]);
+        let output = with_extra(output, extra.map(|e| &e.output));
 
         let features = self.features.iter().enumerate().map(|(i, f)| {
             let kind = match f.kind {
@@ -189,7 +183,7 @@ impl Ebm {
                 "categories"
             };
             obj.insert(key.into(), Json::Array(levels.collect()));
-            with_extra(obj, extra.and_then(|e| e.features.get(i)), &[])
+            with_extra(obj, extra.and_then(|e| e.features.get(i)))
         });
 
         let terms = self
@@ -221,7 +215,7 @@ impl Ebm {
                         obj.insert("standard_deviations".into(), nest(&zeros, &meta.shape));
                     }
                 }
-                with_extra(obj, term_extra, &[])
+                with_extra(obj, term_extra)
             });
 
         let mut ebm = object([
@@ -241,10 +235,10 @@ impl Ebm {
             };
             ebm.insert("bagged_intercept".into(), Json::Array(vec![one; n]));
         }
-        let ebm = with_extra(ebm, ebm_extra, &[]);
+        let ebm = with_extra(ebm, ebm_extra);
 
         let file = object([("version", json!(self.version)), ("ebm", ebm)]);
-        with_extra(file, extra.map(|e| &e.file), &[])
+        with_extra(file, extra.map(|e| &e.file))
     }
 
     /// Write the model as `interpret`'s JSON (the format of `ebm.to_json()`).

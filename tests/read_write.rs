@@ -439,3 +439,80 @@ fn bin_column_checks_its_inputs() {
         Err(Error::MaskLength { .. })
     ));
 }
+
+#[test]
+fn loaders_with_options_read_files_and_readers() {
+    let options = LoadOptions::new().keep_all_fields(true);
+    let text = full_model().to_string();
+    let path = std::env::temp_dir().join(format!("ebm-rs-load-with-{}.json", std::process::id()));
+    std::fs::write(&path, &text).unwrap();
+    let from_path = Ebm::from_path_with(&path, &options).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let from_reader = Ebm::from_reader_with(text.as_bytes(), &options).unwrap();
+    for m in [&from_path, &from_reader] {
+        assert!(m.term(0).unwrap().standard_deviations().is_some());
+        assert_eq!(
+            m.to_json_string().unwrap(),
+            from_path.to_json_string().unwrap()
+        );
+    }
+}
+
+#[test]
+fn edits_without_bags_add_no_bags() {
+    // A file with neither bags nor standard deviations, and no link_param.
+    let mut j = full_model();
+    j["ebm"]["outputs"][0] = json!({"task": "regression", "link": "identity"});
+    let ebm = j["ebm"].as_object_mut().unwrap();
+    ebm.remove("bagged_intercept");
+    for term in ebm["terms"].as_array_mut().unwrap() {
+        let term = term.as_object_mut().unwrap();
+        term.remove("bagged_scores");
+        term.remove("standard_deviations");
+    }
+    let options = LoadOptions::new().keep_all_fields(true);
+    let mut m = Ebm::from_json_str_with(&j.to_string(), &options).unwrap();
+    m.term_scores_mut(0).unwrap()[1] = 2.0;
+    m.intercept_mut()[0] = 1.0;
+
+    let written: Json = serde_json::from_str(&m.to_json_string().unwrap()).unwrap();
+    let ebm = &written["ebm"];
+    assert!(ebm["outputs"][0].get("link_param").is_none());
+    assert!(ebm.get("bagged_intercept").is_none());
+    assert!(ebm["terms"][0].get("bagged_scores").is_none());
+    assert!(ebm["terms"][0].get("standard_deviations").is_none());
+    assert_eq!(ebm["terms"][0]["scores"], json!([0.0, 2.0, 0.2, 0.3, 0.0]));
+    assert_eq!(ebm["intercept"], json!([1.0]));
+}
+
+#[test]
+fn edited_multiclass_intercept_rewrites_every_bag() {
+    let options = LoadOptions::new().keep_all_fields(true);
+    let mut m = Ebm::from_json_str_with(&fixture_text("multiclass"), &options).unwrap();
+    let n_scores = m.intercept_mut().len();
+    assert!(n_scores > 1);
+    m.intercept_mut().fill(0.5);
+    let written: Json = serde_json::from_str(&m.to_json_string().unwrap()).unwrap();
+    let bags = written["ebm"]["bagged_intercept"].as_array().unwrap();
+    assert!(!bags.is_empty());
+    for bag in bags {
+        assert_eq!(bag, &json!(vec![0.5; n_scores]));
+    }
+}
+
+#[test]
+fn class_labels_keep_their_type() {
+    for classes in [
+        json!([false, true]),
+        json!([0.5, 1.5]),
+        json!([0, 1]),
+        json!(["no", "yes"]),
+    ] {
+        let mut j = full_model();
+        j["ebm"]["outputs"][0] =
+            json!({"task": "classification", "classes": classes, "link": "logit"});
+        let m = Ebm::from_json_str(&j.to_string()).unwrap();
+        let written: Json = serde_json::from_str(&m.to_json_string().unwrap()).unwrap();
+        assert_eq!(written["ebm"]["outputs"][0]["classes"], classes);
+    }
+}
