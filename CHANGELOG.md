@@ -6,6 +6,29 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Rust: read a model's features, binning and terms, as `interpret` exposes
+  them in Python (`bins_`, `term_features_`, `term_scores_`, `intercept_`):
+  `Ebm::feature`, `Ebm::features`, `Ebm::term`, `Ebm::terms`, `Ebm::n_terms`,
+  with `FeatureRef`, `BinningRef` (bin layout, `bin`) and `TermRef` (features,
+  binning levels, shape, scores).
+- Rust: `BinningRef::bin_column` bins a whole column into `u8`, `u16` or `u32`
+  indexes (trait `BinIndex`), exactly as scoring does, in parallel with the
+  `parallel` feature.
+- Rust: change a model in place with `Ebm::term_scores_mut` and
+  `Ebm::intercept_mut` (table shapes stay fixed).
+- Rust: write a model back to `interpret`'s JSON with `Ebm::to_json_string`,
+  `Ebm::to_writer` and `Ebm::to_path`. Reloading gives bit-identical scores.
+- Rust: `LoadOptions::keep_all_fields` (with `Ebm::from_json_str_with`,
+  `from_reader_with`, `from_path_with`) keeps the fields scoring doesn't need
+  (standard deviations, bagged scores, histograms, ...): `TermRef::
+  standard_deviations` returns them, and written files keep them, so
+  `interpret` can read them back. Off by default, so loading for scoring
+  costs nothing more. When a term or the intercept was edited, its bags are
+  written as the edited values and its standard deviations as zeros.
+- `Error::BinIndexTooSmall`, for bins that don't fit the index type.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

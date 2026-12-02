@@ -1,7 +1,8 @@
 //! Raw serde mirror of the JSON written by `interpret`'s `EBMModel.to_json()`.
 //!
 //! Only the fields needed for inference are read; everything else (bagged
-//! scores, standard deviations, histograms, ...) is ignored.
+//! scores, standard deviations, histograms, ...) is ignored here, and read
+//! by `write::Extra` only when the caller asks to keep it.
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
@@ -27,6 +28,8 @@ pub(crate) struct RawOutput {
     #[serde(default, deserialize_with = "deserialize_classes")]
     pub classes: Option<Vec<ClassLabel>>,
     pub link: String,
+    #[serde(default)]
+    pub link_param: Option<JsonF64>,
 }
 
 fn deserialize_classes<'de, D>(d: D) -> Result<Option<Vec<ClassLabel>>, D::Error>

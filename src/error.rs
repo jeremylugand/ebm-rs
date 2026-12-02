@@ -62,6 +62,16 @@ pub enum Error {
         got: usize,
     },
 
+    /// The bin indexes of a binning don't fit in the integer type asked for
+    /// (see [`BinningRef::bin_column`](crate::BinningRef::bin_column)).
+    #[error("the binning has {n_bins} bins, more than this index type holds ({max_bins})")]
+    BinIndexTooSmall {
+        /// Number of bins of the binning.
+        n_bins: usize,
+        /// Number of bins the index type can hold.
+        max_bins: usize,
+    },
+
     /// The batch output is too large to allocate.
     #[error("prediction output is too large to allocate")]
     OutputTooLarge,

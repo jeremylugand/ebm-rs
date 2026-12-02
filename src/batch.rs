@@ -5,6 +5,7 @@
 //! then each term adds its scores to the whole chunk, using tight loops for
 //! one- and two-feature terms.
 
+use crate::access::BinIndex;
 use crate::error::{Error, Result};
 use crate::model::{Binning, Ebm, Link, Prediction, Task, Term, Value, number_key};
 
@@ -209,6 +210,36 @@ fn bin_column(
                 *o = b.bin(v) as u32;
             }
         }
+    }
+}
+
+/// Bin a whole column with `binning` into `out`, which the caller has
+/// checked: same length as `col`, and every bin fits in `B`.
+pub(crate) fn bin_column_into<B: BinIndex>(binning: &Binning, col: &Column<'_>, out: &mut [B]) {
+    let code_bins: Vec<u32> = match col {
+        Column::Codes { categories, .. } => {
+            categories.iter().map(|&v| binning.bin(v) as u32).collect()
+        }
+        _ => Vec::new(),
+    };
+    let chunk = |start: usize, out: &mut [B], buf: &mut [u32; CHUNK]| {
+        let buf = &mut buf[..out.len()];
+        bin_column(binning, col, &code_bins, start, buf);
+        for (o, &b) in out.iter_mut().zip(buf.iter()) {
+            *o = B::from_bin(b);
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if out.len() >= PAR_MIN_WORK {
+        use rayon::prelude::*;
+        out.par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each_init(|| [0u32; CHUNK], |buf, (i, o)| chunk(i * CHUNK, o, buf));
+        return;
+    }
+    let mut buf = [0u32; CHUNK];
+    for (i, o) in out.chunks_mut(CHUNK).enumerate() {
+        chunk(i * CHUNK, o, &mut buf);
     }
 }
 
