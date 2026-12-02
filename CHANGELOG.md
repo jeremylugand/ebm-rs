@@ -27,6 +27,10 @@ All notable changes to this project are listed here. The format follows
   `interpret` can read them back. Off by default, so loading for scoring
   costs nothing more. When a term or the intercept was edited, its bags are
   written as the edited values and its standard deviations as zeros.
+- Rust: `TermRef::bin_weights`, the training weight of each bin as
+  `interpret` records it (`bin_weights_`), with `keep_all_fields`. It lets a
+  model be shown with its exposure histogram and term importances without
+  any data.
 - `Error::BinIndexTooSmall`, for bins that don't fit the index type.
 
 ## [0.3.0] - 2026-12-01

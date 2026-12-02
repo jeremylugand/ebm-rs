@@ -516,3 +516,40 @@ fn class_labels_keep_their_type() {
         assert_eq!(written["ebm"]["outputs"][0]["classes"], classes);
     }
 }
+
+#[test]
+fn bin_weights_with_keep_all_fields() {
+    let options = LoadOptions::new().keep_all_fields(true);
+    let mut m = Ebm::from_json_str_with(&full_model().to_string(), &options).unwrap();
+    let weights = [1.0, 2.0, 3.0, 4.0, 0.0];
+    assert_eq!(m.term(0).unwrap().bin_weights(), Some(&weights[..]));
+    assert!(m.term(1).unwrap().bin_weights().is_none());
+    // Training weights don't depend on the scores: edits keep them.
+    m.term_scores_mut(0).unwrap()[1] = 9.0;
+    assert_eq!(m.term(0).unwrap().bin_weights(), Some(&weights[..]));
+
+    // Not kept by default, ignored when malformed.
+    let default = Ebm::from_json_str(&full_model().to_string()).unwrap();
+    assert!(default.term(0).unwrap().bin_weights().is_none());
+    let mut j = full_model();
+    j["ebm"]["terms"][0]["bin_weights"] = json!([1, 2, 3]);
+    let m = Ebm::from_json_str_with(&j.to_string(), &options).unwrap();
+    assert!(m.term(0).unwrap().bin_weights().is_none());
+}
+
+#[test]
+fn multiclass_bin_weights_have_no_class_axis() {
+    let options = LoadOptions::new().keep_all_fields(true);
+    let text = fixture_text("multiclass");
+    let m = Ebm::from_json_str(&text).unwrap();
+    let shape = m.term(0).unwrap().shape().to_vec();
+    assert!(m.n_scores() > 1 && shape.len() == 2);
+    let weights: Vec<f64> = (0..shape[0]).map(|i| i as f64).collect();
+    let mut j: Json = serde_json::from_str(&text).unwrap();
+    j["ebm"]["terms"][0]["bin_weights"] = json!(weights);
+    let m = Ebm::from_json_str_with(&j.to_string(), &options).unwrap();
+    assert_eq!(m.term(0).unwrap().bin_weights(), Some(weights.as_slice()));
+    // Written back unchanged.
+    let written: Json = serde_json::from_str(&m.to_json_string().unwrap()).unwrap();
+    assert_eq!(written["ebm"]["terms"][0]["bin_weights"], json!(weights));
+}

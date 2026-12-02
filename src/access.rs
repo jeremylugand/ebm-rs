@@ -184,6 +184,7 @@ pub struct TermRef<'m> {
     term: &'m Term,
     meta: &'m TermMeta,
     std_devs: Option<&'m [f64]>,
+    bin_weights: Option<&'m [f64]>,
 }
 
 impl<'m> TermRef<'m> {
@@ -223,6 +224,16 @@ impl<'m> TermRef<'m> {
     pub fn standard_deviations(&self) -> Option<&'m [f64]> {
         self.std_devs
     }
+
+    /// The total weight of the training samples in each bin (each cell of a
+    /// pair), as `interpret` records it in `bin_weights`: the shape of
+    /// [`scores`](Self::scores) without the class axis of multiclass models.
+    /// Edits don't change it. `None` unless the model was loaded with
+    /// [`LoadOptions::keep_all_fields`](crate::LoadOptions::keep_all_fields)
+    /// and the file has them.
+    pub fn bin_weights(&self) -> Option<&'m [f64]> {
+        self.bin_weights
+    }
 }
 
 impl Ebm {
@@ -260,14 +271,12 @@ impl Ebm {
     }
 
     fn term_ref<'m>(&'m self, index: usize, term: &'m Term) -> TermRef<'m> {
-        let std_devs = self
-            .extra
-            .as_ref()
-            .and_then(|e| e.standard_deviations(index));
+        let extra = self.extra.as_deref();
         TermRef {
             term,
             meta: &self.term_meta[index],
-            std_devs,
+            std_devs: extra.and_then(|e| e.standard_deviations(index)),
+            bin_weights: extra.and_then(|e| e.bin_weights(index)),
         }
     }
 

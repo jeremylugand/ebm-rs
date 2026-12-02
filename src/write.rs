@@ -26,6 +26,8 @@ pub(crate) struct Extra {
     terms: Vec<Map<String, Json>>,
     /// Parsed `standard_deviations` of each term, when present and well formed.
     std_devs: Vec<Option<Vec<f64>>>,
+    /// Parsed `bin_weights` of each term, when present and well formed.
+    bin_weights: Vec<Option<Vec<f64>>>,
 }
 
 /// Remove the keys the model itself writes, keeping the rest.
@@ -51,16 +53,25 @@ impl Extra {
             .iter()
             .map(|t| others(Some(t), &["term_features", "scores"]))
             .collect();
-        let std_devs = terms
-            .iter()
-            .zip(&model.term_meta)
-            .map(|(extra, meta)| {
-                let mut out = Vec::new();
-                let raw = extra.get("standard_deviations")?;
-                flatten_scores(raw, &meta.shape, &mut out).ok()?;
-                Some(out)
-            })
-            .collect();
+        // A table of `key` with this shape in each term, when well formed.
+        let tables = |key: &str, without_class_axis: bool| {
+            terms
+                .iter()
+                .zip(&model.term_meta)
+                .map(|(extra, meta)| {
+                    let mut shape = meta.shape.as_slice();
+                    if without_class_axis && model.n_scores() > 1 {
+                        shape = &shape[..shape.len() - 1];
+                    }
+                    let mut out = Vec::new();
+                    flatten_scores(extra.get(key)?, shape, &mut out).ok()?;
+                    Some(out)
+                })
+                .collect()
+        };
+        let std_devs = tables("standard_deviations", false);
+        // One weight per cell: multiclass models have no class axis here.
+        let bin_weights = tables("bin_weights", true);
         Ok(Extra {
             file: others(Some(&doc), &["version", "ebm"]),
             ebm: others(Some(ebm), &["outputs", "intercept", "features", "terms"]),
@@ -71,11 +82,16 @@ impl Extra {
             features,
             terms,
             std_devs,
+            bin_weights,
         })
     }
 
     pub(crate) fn standard_deviations(&self, term: usize) -> Option<&[f64]> {
         self.std_devs.get(term)?.as_deref()
+    }
+
+    pub(crate) fn bin_weights(&self, term: usize) -> Option<&[f64]> {
+        self.bin_weights.get(term)?.as_deref()
     }
 }
 
