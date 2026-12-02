@@ -6,6 +6,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::{Error, Result, format_err};
 use crate::json::{CategoryEntry, ClassLabel, JsonF64, RawFeature, RawFile, RawTerm};
+use crate::write::Extra;
 
 /// One input value for one feature.
 ///
@@ -160,6 +161,11 @@ pub(crate) enum Binning {
         /// Categories spelled the way interpret writes an integer (its exact
         /// digits), keyed by that integer.
         integers: HashMap<i128, usize>,
+        /// The category labels of each bin, in bin order: `categories[i]`
+        /// holds the labels of bin `i + 1`, as listed in the model file.
+        /// Boxed: only read for display and writing, so `Binning`, which
+        /// the scoring loops walk, stays about as small as before.
+        categories: Box<[Vec<String>]>,
         n_bins: usize,
     },
 }
@@ -192,6 +198,7 @@ impl Binning {
                 numeric,
                 integers,
                 n_bins,
+                ..
             } => {
                 let unknown = n_bins - 1;
                 match value {
@@ -287,6 +294,10 @@ impl Cuts {
 
     pub(crate) fn len(&self) -> usize {
         self.cuts.len()
+    }
+
+    pub(crate) fn as_slice(&self) -> &[f64] {
+        &self.cuts
     }
 
     /// Number of cuts `<= x`, for `x` that is not NaN.
@@ -440,6 +451,18 @@ pub(crate) struct Term {
     pub(crate) scores: Vec<f64>,
 }
 
+/// What a term's table describes, kept apart from [`Term`] so the scoring
+/// loops, which walk the terms for every row, don't load it.
+#[derive(Debug, Clone)]
+pub(crate) struct TermMeta {
+    /// Feature index of each axis.
+    pub(crate) features: Vec<usize>,
+    /// Binning level of each axis's feature.
+    pub(crate) levels: Vec<usize>,
+    /// Bins per axis, plus the class axis when `n_scores > 1`.
+    pub(crate) shape: Vec<usize>,
+}
+
 /// Rows with at most this many bin slots are binned into a stack buffer.
 const STACK_SLOTS: usize = 256;
 
@@ -453,9 +476,47 @@ pub struct Ebm {
     /// The slots some term reads; only these need binning.
     pub(crate) used_slots: Vec<usize>,
     pub(crate) terms: Vec<Term>,
+    /// One entry per term.
+    pub(crate) term_meta: Vec<TermMeta>,
     pub(crate) intercept: Vec<f64>,
     pub(crate) link: Link,
     pub(crate) task: Task,
+    /// The model file's format version, written back as is.
+    pub(crate) version: String,
+    /// The output's `link_param`, written back as is.
+    pub(crate) link_param: Option<f64>,
+    /// Terms changed through [`Ebm::term_scores_mut`] since loading.
+    pub(crate) edited_terms: Vec<bool>,
+    /// Whether the intercept was changed through [`Ebm::intercept_mut`].
+    pub(crate) intercept_edited: bool,
+    /// Fields scoring doesn't need, kept only with
+    /// [`LoadOptions::keep_all_fields`].
+    pub(crate) extra: Option<Box<Extra>>,
+}
+
+/// How to load a model. The default reads only what scoring needs.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct LoadOptions {
+    /// Also keep every field that scoring doesn't need (standard deviations,
+    /// bagged scores, histograms, bin weights, ...), so that
+    /// [`TermRef::standard_deviations`](crate::TermRef::standard_deviations)
+    /// is available and writing the model preserves them. Costs memory and
+    /// load time; off by default.
+    pub keep_all_fields: bool,
+}
+
+impl LoadOptions {
+    /// The default options: keep only what scoring needs.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set [`keep_all_fields`](Self::keep_all_fields).
+    pub fn keep_all_fields(mut self, keep: bool) -> Self {
+        self.keep_all_fields = keep;
+        self
+    }
 }
 
 impl Ebm {
@@ -478,6 +539,29 @@ impl Ebm {
         Self::from_raw(raw)
     }
 
+    /// Like [`from_path`](Self::from_path), with [`LoadOptions`].
+    pub fn from_path_with(path: impl AsRef<Path>, options: &LoadOptions) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        Self::from_reader_with(std::io::BufReader::new(file), options)
+    }
+
+    /// Like [`from_reader`](Self::from_reader), with [`LoadOptions`].
+    pub fn from_reader_with(mut reader: impl Read, options: &LoadOptions) -> Result<Self> {
+        let mut s = String::new();
+        reader.read_to_string(&mut s)?;
+        Self::from_json_str_with(&s, options)
+    }
+
+    /// Like [`from_json_str`](Self::from_json_str), with [`LoadOptions`].
+    pub fn from_json_str_with(s: &str, options: &LoadOptions) -> Result<Self> {
+        let mut model = Self::from_json_str(s)?;
+        if options.keep_all_fields {
+            // A second pass, so the default path stays as lean as before.
+            model.extra = Some(Box::new(Extra::read(s, &model)?));
+        }
+        Ok(model)
+    }
+
     fn from_raw(raw: RawFile) -> Result<Self> {
         if !raw.version.starts_with("1.") {
             return format_err(format!("unsupported JSON version '{}'", raw.version));
@@ -486,6 +570,7 @@ impl Ebm {
         let [output] = <[_; 1]>::try_from(ebm.outputs)
             .map_err(|o| Error::Format(format!("expected 1 output, found {}", o.len())))?;
         let link = Link::parse(&output.link)?;
+        let link_param = output.link_param.map(|JsonF64(x)| x);
         let intercept: Vec<f64> = ebm.intercept.iter().map(|v| v.0).collect();
         let n_scores = intercept.len();
 
@@ -546,11 +631,13 @@ impl Ebm {
             first_slot.push(slots.len());
             slots.extend((0..f.levels.len()).map(|level| (fi, level)));
         }
-        let terms = ebm
+        let (terms, term_meta): (Vec<_>, Vec<_>) = ebm
             .terms
             .into_iter()
             .map(|t| build_term(t, &features, &first_slot, &by_name, n_scores))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
 
         let mut used = vec![false; slots.len()];
         for term in &terms {
@@ -559,15 +646,22 @@ impl Ebm {
             }
         }
         let used_slots = (0..slots.len()).filter(|&s| used[s]).collect();
+        let edited_terms = vec![false; terms.len()];
 
         Ok(Ebm {
             features,
             slots,
             used_slots,
             terms,
+            term_meta,
             intercept,
             link,
             task,
+            version: raw.version,
+            link_param,
+            edited_terms,
+            intercept_edited: false,
+            extra: None,
         })
     }
 
@@ -821,11 +915,19 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
                     })
                     .collect();
                 // missing + categories + unknown
+                let categories = level
+                    .into_iter()
+                    .map(|entry| match entry {
+                        CategoryEntry::One(s) => vec![s],
+                        CategoryEntry::Many(v) => v,
+                    })
+                    .collect::<Box<[_]>>();
                 Ok(Binning::Categorical {
                     lookup,
                     numeric,
                     integers,
-                    n_bins: level.len() + 2,
+                    n_bins: categories.len() + 2,
+                    categories,
                 })
             })
             .collect::<Result<_>>()?
@@ -846,7 +948,7 @@ fn build_term(
     first_slot: &[usize],
     by_name: &HashMap<&str, usize>,
     n_scores: usize,
-) -> Result<Term> {
+) -> Result<(Term, TermMeta)> {
     let name = raw.term_features.join(" & ");
     let n_dims = raw.term_features.len();
     if n_dims == 0 {
@@ -855,6 +957,8 @@ fn build_term(
 
     let mut shape = Vec::with_capacity(n_dims + 1);
     let mut picked = Vec::with_capacity(n_dims);
+    let mut term_features = Vec::with_capacity(n_dims);
+    let mut term_levels = Vec::with_capacity(n_dims);
     for fname in &raw.term_features {
         let &fi = by_name.get(fname.as_str()).ok_or_else(|| {
             Error::Format(format!("term '{name}' uses unknown feature '{fname}'"))
@@ -863,6 +967,8 @@ fn build_term(
         let level = levels.len().min(n_dims) - 1;
         shape.push(levels[level].n_bins());
         picked.push(first_slot[fi] + level);
+        term_features.push(fi);
+        term_levels.push(level);
     }
     if n_scores > 1 {
         shape.push(n_scores);
@@ -881,10 +987,16 @@ fn build_term(
     let mut scores = Vec::new();
     flatten_scores(&raw.scores, &shape, &mut scores)
         .map_err(|e| Error::Format(format!("term '{name}': {e}")))?;
-    Ok(Term { name, dims, scores })
+    let term = Term { name, dims, scores };
+    let meta = TermMeta {
+        features: term_features,
+        levels: term_levels,
+        shape,
+    };
+    Ok((term, meta))
 }
 
-fn flatten_scores(
+pub(crate) fn flatten_scores(
     v: &serde_json::Value,
     shape: &[usize],
     out: &mut Vec<f64>,

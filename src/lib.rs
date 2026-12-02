@@ -30,12 +30,15 @@
 
 #![warn(missing_docs)]
 
+mod access;
 mod batch;
 mod error;
 mod json;
 mod model;
+mod write;
 
+pub use access::{BinIndex, BinLayout, BinningRef, FeatureRef, TermRef};
 pub use batch::Column;
 pub use error::{Error, Result};
 pub use json::ClassLabel;
-pub use model::{Ebm, Explanation, FeatureKind, Link, Prediction, Task, Value};
+pub use model::{Ebm, Explanation, FeatureKind, Link, LoadOptions, Prediction, Task, Value};
