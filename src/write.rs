@@ -100,7 +100,7 @@ fn float(x: f64) -> Json {
     match serde_json::Number::from_f64(x) {
         Some(n) => Json::Number(n),
         None if x.is_nan() => json!("nan"),
-        None if x > 0.0 => json!("+inf"),
+        None if x == f64::INFINITY => json!("+inf"),
         None => json!("-inf"),
     }
 }
