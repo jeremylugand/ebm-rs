@@ -33,6 +33,13 @@ All notable changes to this project are listed here. The format follows
   any data.
 - `Error::BinIndexTooSmall`, for bins that don't fit the index type.
 
+### Security
+
+- Require `serde_json` 1.0.157 or later, which fixes RUSTSEC-2026-0649
+  (deserializing `RawValue` from a map skipped JSON validation) and
+  RUSTSEC-2026-0650 (parsing a `Value` from untrusted input could overflow
+  the stack). The crate uses both when loading a model file.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
