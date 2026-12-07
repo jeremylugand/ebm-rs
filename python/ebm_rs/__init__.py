@@ -25,7 +25,7 @@ from numpy.typing import NDArray
 from ._ebm_rs import Model as _Model
 
 __all__ = ["Ebm"]
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 _Op = Literal["decision_function", "predict_proba", "predict", "explain"]
 # One column of a batch, as the compiled module expects it.

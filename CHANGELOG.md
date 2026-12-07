@@ -6,6 +6,17 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-07
+
+### Security
+
+- Require `serde_json` 1.0.157 or later, which fixes RUSTSEC-2026-0649
+  (deserializing `RawValue` from a map skipped JSON validation) and
+  RUSTSEC-2026-0650 (parsing a `Value` from untrusted input could overflow
+  the stack). The crate uses both when loading a model file. The Python
+  wheels embed `serde_json`, so Python users need this release to get the
+  fixes.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
@@ -182,7 +193,8 @@ First release.
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
 
-[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.2...v0.2.3
