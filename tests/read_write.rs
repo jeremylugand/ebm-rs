@@ -177,6 +177,8 @@ fn features_binning_and_terms_are_readable() {
     assert!(x.binning(2).is_none());
 
     let c = m.feature(1).unwrap();
+    assert_eq!((c.index(), c.name()), (1, "c"));
+    assert!(m.features().enumerate().all(|(i, f)| f.index() == i));
     assert_eq!(
         c.binning(0).unwrap().layout(),
         BinLayout::Categorical {
@@ -312,12 +314,18 @@ fn file_round_trip() {
 
 #[test]
 fn bin_column_matches_single_values() {
+    // Several chunks on the calling thread, then enough rows for the
+    // parallel path; neither a multiple of the chunk size.
+    for n in [1_300, 70_001] {
+        check_bin_column(n);
+    }
+}
+
+fn check_bin_column(n: usize) {
     let m = Ebm::from_json_str(&full_model().to_string()).unwrap();
     let x = m.feature(0).unwrap().binning(0).unwrap();
     let c = m.feature(1).unwrap().binning(0).unwrap();
 
-    // Long enough to take the parallel path, with chunk edges.
-    let n = 70_001;
     let xs: Vec<f64> = (0..n)
         .map(|i| {
             if i % 7 == 0 {
@@ -438,6 +446,36 @@ fn bin_column_checks_its_inputs() {
         x.bin_column(col, &mut wide),
         Err(Error::MaskLength { .. })
     ));
+}
+
+#[test]
+fn u8_bins_fit_exactly_256_bins() {
+    // `cuts` cut points make `cuts + 3` bins: missing, the intervals, unknown.
+    for (cuts, fits) in [(253u32, true), (254, false)] {
+        let mut j = full_model();
+        let cut_points: Vec<f64> = (0..cuts).map(f64::from).collect();
+        j["ebm"]["features"][0]["cuts"] = json!([cut_points]);
+        j["ebm"]["terms"][0] =
+            json!({"term_features": ["x"], "scores": vec![0.0; cuts as usize + 3]});
+        j["ebm"]["terms"].as_array_mut().unwrap().truncate(2);
+        let m = Ebm::from_json_str(&j.to_string()).unwrap();
+        let x = m.feature(0).unwrap().binning(0).unwrap();
+
+        let mut out = [0u8; 2];
+        let result = x.bin_column(Column::Texts(&[Some("unknown"), None]), &mut out);
+        if fits {
+            result.unwrap();
+            assert_eq!(out, [255, 0]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::BinIndexTooSmall {
+                    n_bins: 257,
+                    max_bins: 256
+                })
+            ));
+        }
+    }
 }
 
 #[test]

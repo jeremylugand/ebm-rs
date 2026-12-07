@@ -230,7 +230,7 @@ pub(crate) fn bin_column_into<B: BinIndex>(binning: &Binning, col: &Column<'_>, 
         }
     };
     #[cfg(feature = "parallel")]
-    if out.len() >= PAR_MIN_WORK {
+    if column_uses_threads(out.len()) {
         use rayon::prelude::*;
         out.par_chunks_mut(CHUNK)
             .enumerate()
@@ -241,6 +241,13 @@ pub(crate) fn bin_column_into<B: BinIndex>(binning: &Binning, col: &Column<'_>, 
     for (i, o) in out.chunks_mut(CHUNK).enumerate() {
         chunk(i * CHUNK, o, &mut buf);
     }
+}
+
+/// Whether binning a column of `rows` values is worth spreading over threads.
+/// Only affects speed: both paths give identical results.
+#[cfg(feature = "parallel")]
+fn column_uses_threads(rows: usize) -> bool {
+    rows >= PAR_MIN_WORK
 }
 
 /// Add `term`'s scores for one chunk. `bins` holds `CHUNK` entries per slot
