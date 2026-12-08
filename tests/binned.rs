@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use ebm::{Binned, Column, Ebm, Error, Value};
+use ebm::{BinColumn, Binned, Column, Ebm, Error, Value};
 use serde_json::{Value as Json, json};
 
 const FIXTURES: &[&str] = &[
@@ -55,25 +55,29 @@ fn bits(xs: &[f64]) -> Vec<u64> {
 }
 
 /// Binned scores and contributions equal the batch methods' bit for bit.
-fn check_against_batch<B: ebm::BinIndex>(m: &Ebm, columns: &[Column<'_>]) {
-    let binned: Binned<B> = m.bin_columns(columns).unwrap();
+fn check_against_batch(m: &Ebm, columns: &[Column<'_>]) {
+    let binned = m.bin_columns(columns).unwrap();
+    check_binned(m, columns, &binned);
+}
+
+fn check_binned(m: &Ebm, columns: &[Column<'_>], binned: &Binned) {
     let n = columns[0].len();
     assert_eq!(binned.n_rows(), n);
 
     let want = m.decision_function_batch(columns).unwrap();
     assert_eq!(
-        bits(&m.decision_function_binned(&binned).unwrap()),
+        bits(&m.decision_function_binned(binned).unwrap()),
         bits(&want)
     );
     let mut into = vec![f64::NAN; want.len()];
-    m.decision_function_binned_into(&binned, &mut into).unwrap();
+    m.decision_function_binned_into(binned, &mut into).unwrap();
     assert_eq!(bits(&into), bits(&want));
 
     let k = m.n_scores();
     let n_terms = m.n_terms();
     let explained = m.explain_batch(columns).unwrap();
     for t in 0..n_terms {
-        let got = m.term_contributions_binned(t, &binned).unwrap();
+        let got = m.term_contributions_binned(t, binned).unwrap();
         let want: Vec<f64> = (0..n)
             .flat_map(|r| {
                 let at = (r * n_terms + t) * k;
@@ -92,8 +96,7 @@ fn binned_scores_match_the_batch_methods() {
         for n in [rows.len(), 70_001] {
             let values = value_columns(&rows, n);
             let columns: Vec<Column> = values.iter().map(|v| Column::Values(v)).collect();
-            check_against_batch::<u16>(&m, &columns);
-            check_against_batch::<u32>(&m, &columns);
+            check_against_batch(&m, &columns);
         }
     }
 }
@@ -103,17 +106,26 @@ fn binned_columns_match_bin_column() {
     let (m, rows) = fixture("breast_cancer");
     let values = value_columns(&rows, rows.len());
     let columns: Vec<Column> = values.iter().map(|v| Column::Values(v)).collect();
-    let binned: Binned<u16> = m.bin_columns(&columns).unwrap();
+    let binned = m.bin_columns(&columns).unwrap();
     let term = m.term(0).unwrap();
     let (feature, level) = (term.features()[0], term.binning_levels()[0]);
-    let mut want = vec![0u16; rows.len()];
+    let mut want = vec![0u32; rows.len()];
     m.feature(feature)
         .unwrap()
         .binning(level)
         .unwrap()
         .bin_column(columns[feature], &mut want)
         .unwrap();
-    assert_eq!(binned.column(feature, level), Some(&want[..]));
+    // More than 256 bins: u16.
+    let got = binned.column(feature, level).unwrap();
+    assert!(matches!(got, BinColumn::U16(_)));
+    assert_eq!(got.len(), rows.len());
+    assert!(!got.is_empty());
+    let got: Vec<u32> = (0..rows.len())
+        .map(|r| got.get(r).unwrap() as u32)
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(binned.column(feature, level).unwrap().get(rows.len()), None);
     assert!(binned.column(m.n_features(), 0).is_none());
 }
 
@@ -150,7 +162,7 @@ fn several_chunks_on_the_calling_thread() {
     let x: Vec<f64> = (0..n).map(|i| (i % 7) as f64 / 2.0).collect();
     let labels = [Some("a"), Some("b"), None, Some("z")];
     let c: Vec<Option<&str>> = (0..n).map(|i| labels[i % 4]).collect();
-    check_against_batch::<u8>(&m, &[Column::Numbers(&x), Column::Texts(&c)]);
+    check_against_batch(&m, &[Column::Numbers(&x), Column::Texts(&c)]);
 }
 
 #[test]
@@ -159,7 +171,7 @@ fn edited_scores_are_used_without_binning_again() {
     let x = [0.5, 1.2, 2.5, f64::NAN];
     let c = [Some("a"), Some("b"), None, Some("z")];
     let columns = [Column::Numbers(&x), Column::Texts(&c)];
-    let binned: Binned<u8> = m.bin_columns(&columns).unwrap();
+    let binned = m.bin_columns(&columns).unwrap();
 
     m.term_scores_mut(0).unwrap()[1] = 100.0;
     m.intercept_mut()[0] = -1.0;
@@ -184,7 +196,7 @@ fn binned_data_is_refused_by_a_model_with_another_binning() {
     let x = [0.5];
     let c = [Some("a")];
     let columns = [Column::Numbers(&x), Column::Texts(&c)];
-    let binned: Binned<u8> = m.bin_columns(&columns).unwrap();
+    let binned = m.bin_columns(&columns).unwrap();
 
     // One more cut on x's first level: more bins, so the bins don't fit.
     let mut other = small_model();
@@ -220,7 +232,7 @@ fn binned_methods_check_their_arguments() {
     let x = [0.5, 1.5];
     let c = [Some("a"), None];
     let columns = [Column::Numbers(&x), Column::Texts(&c)];
-    let binned: Binned<u8> = m.bin_columns(&columns).unwrap();
+    let binned = m.bin_columns(&columns).unwrap();
 
     let mut short = [0.0];
     assert!(matches!(
@@ -245,35 +257,201 @@ fn binned_methods_check_their_arguments() {
         })
     ));
     assert!(matches!(
-        m.bin_columns::<u8>(&columns[..1]),
+        m.bin_columns(&columns[..1]),
         Err(Error::RowLength { .. })
     ));
 
-    // 253 cuts make 256 bins, which fit u8 exactly; 254 make 257.
-    let with_cuts = |n: u32| {
-        let mut j = small_model();
-        let cuts: Vec<f64> = (0..n).map(f64::from).collect();
-        j["ebm"]["features"][0]["cuts"][0] = json!(cuts);
-        j["ebm"]["terms"][0]["scores"] = json!(vec![0.0; n as usize + 3]);
-        load(&j)
-    };
-    let fits: Binned<u8> = with_cuts(253).bin_columns(&columns).unwrap();
-    assert_eq!(fits.n_rows(), 2);
-    let wide = with_cuts(254);
-    assert!(matches!(
-        wide.bin_columns::<u8>(&columns),
-        Err(Error::BinIndexTooSmall {
-            n_bins: 257,
-            max_bins: 256
-        })
-    ));
-    let binned: Binned<u16> = wide.bin_columns(&columns).unwrap();
-    assert_eq!(binned.n_rows(), 2);
-
     // An empty batch scores to nothing.
-    let empty: Binned<u8> = m
+    let empty = m
         .bin_columns(&[Column::Numbers(&[]), Column::Texts(&[])])
         .unwrap();
+    assert_eq!(empty.memory_size(), 0);
+    assert!(empty.column(0, 0).unwrap().is_empty());
     assert!(m.decision_function_binned(&empty).unwrap().is_empty());
     assert!(m.term_contributions_binned(1, &empty).unwrap().is_empty());
+}
+
+/// `small_model` with `n` cuts on x's first level, so `n + 3` bins.
+fn with_cuts(n: u32) -> Ebm {
+    let mut j = small_model();
+    let cuts: Vec<f64> = (0..n).map(f64::from).collect();
+    j["ebm"]["features"][0]["cuts"][0] = json!(cuts);
+    let scores: Vec<f64> = (0..n + 3).map(|i| f64::from(i).sin()).collect();
+    j["ebm"]["terms"][0]["scores"] = json!(scores);
+    load(&j)
+}
+
+#[test]
+fn each_column_takes_the_smallest_type_for_its_bins() {
+    let x: Vec<f64> = (0..300).map(|i| f64::from(i) - 10.5).collect();
+    let labels = [Some("a"), Some("b"), None, Some("z")];
+    let c: Vec<Option<&str>> = (0..300).map(|i| labels[i % 4]).collect();
+    let columns = [Column::Numbers(&x), Column::Texts(&c)];
+
+    // 253 cuts make 256 bins, which fit u8 exactly; 254 make 257.
+    let fits = with_cuts(253).bin_columns(&columns).unwrap();
+    assert!(matches!(fits.column(0, 0), Some(BinColumn::U8(_))));
+    let wide = with_cuts(254);
+    let binned = wide.bin_columns(&columns).unwrap();
+    let Some(BinColumn::U16(bins)) = binned.column(0, 0) else {
+        panic!("x's first level has 257 bins");
+    };
+    assert_eq!(bins[299], 255);
+    // The pair's columns keep u8: x's second level and c.
+    assert!(matches!(binned.column(0, 1), Some(BinColumn::U8(_))));
+    assert!(matches!(binned.column(1, 0), Some(BinColumn::U8(_))));
+    assert_eq!(binned.memory_size(), 300 * (2 + 1 + 1));
+    check_binned(&wide, &columns, &binned);
+
+    // 65_536 bins fit u16, 65_537 need u32.
+    for (cuts, is_u32) in [(65_533, false), (65_534, true)] {
+        let m = with_cuts(cuts);
+        let x: Vec<f64> = (0..300).map(|i| f64::from(i) * 300.0).collect();
+        let columns = [Column::Numbers(&x), Column::Texts(&c)];
+        let binned = m.bin_columns(&columns).unwrap();
+        let column = binned.column(0, 0).unwrap();
+        assert_eq!(matches!(column, BinColumn::U32(_)), is_u32, "{cuts} cuts");
+        assert!(matches!(column, BinColumn::U16(_) | BinColumn::U32(_)));
+        let width = if is_u32 { 4 } else { 2 };
+        assert_eq!(binned.memory_size(), 300 * (width + 1 + 1));
+        check_binned(&m, &columns, &binned);
+    }
+}
+
+/// The fixture's rows up to `n`, split in batches of the given sizes.
+fn batches<'a>(values: &'a [Vec<Value<'a>>], sizes: &[usize]) -> Vec<(usize, Vec<Column<'a>>)> {
+    let mut first = 0;
+    sizes
+        .iter()
+        .map(|&size| {
+            let batch = values
+                .iter()
+                .map(|v| Column::Values(&v[first..first + size]))
+                .collect();
+            first += size;
+            (first - size, batch)
+        })
+        .collect()
+}
+
+#[test]
+fn batches_binned_in_any_order_match_one_batch() {
+    for name in FIXTURES {
+        let (m, rows) = fixture(name);
+        // Small batches, then batches large enough for threads.
+        for sizes in [&[3, 0, 1, 7, 50][..], &[60_000, 1, 25_000]] {
+            let n: usize = sizes.iter().sum();
+            let values = value_columns(&rows, n);
+            let columns: Vec<Column> = values.iter().map(|v| Column::Values(v)).collect();
+            let mut binned = m.new_binned(n).unwrap();
+            assert_eq!(binned.n_rows(), n);
+            for (first_row, batch) in batches(&values, sizes).iter().rev() {
+                m.bin_columns_into(&mut binned, *first_row, batch).unwrap();
+            }
+            check_binned(&m, &columns, &binned);
+        }
+    }
+}
+
+#[test]
+fn rows_not_binned_yet_are_missing() {
+    let m = load(&small_model());
+    let x = [0.5, 1.2];
+    let c = [Some("a"), Some("b")];
+    let mut binned = m.new_binned(4).unwrap();
+    m.bin_columns_into(&mut binned, 1, &[Column::Numbers(&x), Column::Texts(&c)])
+        .unwrap();
+    let missing = [f64::NAN];
+    let none = [None];
+    let all = m
+        .decision_function_batch(&[
+            Column::Numbers(&[f64::NAN, 0.5, 1.2, f64::NAN]),
+            Column::Texts(&[None, Some("a"), Some("b"), None]),
+        ])
+        .unwrap();
+    assert_eq!(
+        bits(&m.decision_function_binned(&binned).unwrap()),
+        bits(&all)
+    );
+    // Binning the same rows again overwrites them.
+    m.bin_columns_into(
+        &mut binned,
+        1,
+        &[Column::Numbers(&missing), Column::Texts(&none)],
+    )
+    .unwrap();
+    assert_eq!(binned.column(0, 0).unwrap().get(1), Some(0));
+    assert_eq!(binned.column(0, 0).unwrap().get(2), Some(2));
+}
+
+#[test]
+fn bin_columns_into_refuses_rows_that_dont_fit() {
+    let m = load(&small_model());
+    let x = [0.5, 1.2];
+    let c = [Some("a"), Some("b")];
+    let columns = [Column::Numbers(&x), Column::Texts(&c)];
+    let mut binned = m.new_binned(3).unwrap();
+    m.bin_columns_into(&mut binned, 1, &columns).unwrap();
+    let before = binned.clone();
+    let scores = m.decision_function_binned(&binned).unwrap();
+
+    for first_row in [2, 3, usize::MAX] {
+        assert!(
+            matches!(
+                m.bin_columns_into(&mut binned, first_row, &columns),
+                Err(Error::BinnedRows { first_row: f, rows: 2, n_rows: 3 }) if f == first_row
+            ),
+            "first row {first_row}"
+        );
+    }
+    let err = m.bin_columns_into(&mut binned, 2, &columns).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "2 rows from row 2 don't fit in binned data of 3 rows"
+    );
+    // An empty batch fits anywhere up to the end.
+    m.bin_columns_into(&mut binned, 3, &[Column::Numbers(&[]), Column::Texts(&[])])
+        .unwrap();
+    assert!(matches!(
+        m.bin_columns_into(&mut binned, 0, &columns[..1]),
+        Err(Error::RowLength { .. })
+    ));
+    let x3 = [0.5, 1.2, 2.5];
+    assert!(matches!(
+        m.bin_columns_into(&mut binned, 0, &[Column::Numbers(&x3), Column::Texts(&c)]),
+        Err(Error::ColumnLength { .. })
+    ));
+
+    // Data from a model with other bins is refused too.
+    let mut other = with_cuts(5).new_binned(3).unwrap();
+    assert!(matches!(
+        m.bin_columns_into(&mut other, 0, &columns),
+        Err(Error::BinnedMismatch)
+    ));
+
+    assert_eq!(
+        bits(&m.decision_function_binned(&binned).unwrap()),
+        bits(&scores)
+    );
+    for (f, l) in [(0, 0), (0, 1), (1, 0)] {
+        assert_eq!(binned.column(f, l), before.column(f, l));
+    }
+}
+
+#[test]
+fn binnings_no_term_reads_are_not_stored() {
+    // Without the pair, nothing reads x's second level or c.
+    let mut j = small_model();
+    j["ebm"]["terms"].as_array_mut().unwrap().pop();
+    let m = load(&j);
+    let x = [0.5, 1.2, 2.5];
+    let c = [Some("a"), None, Some("b")];
+    let columns = [Column::Numbers(&x), Column::Texts(&c)];
+    let binned = m.bin_columns(&columns).unwrap();
+    assert!(binned.column(0, 0).is_some());
+    assert!(binned.column(0, 1).is_none());
+    assert!(binned.column(1, 0).is_none());
+    assert_eq!(binned.memory_size(), 3);
+    check_binned(&m, &columns, &binned);
+    assert!(m.new_binned(10).unwrap().column(1, 0).is_none());
 }

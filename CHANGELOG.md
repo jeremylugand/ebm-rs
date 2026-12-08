@@ -6,6 +6,23 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Rust: fill one `Binned` batch by batch, without gathering the raw columns
+  first: `Ebm::new_binned(n_rows)` then `Ebm::bin_columns_into(&mut binned,
+  first_row, columns)` for each batch, in any order. Rows that don't fit fail
+  with the new `Error::BinnedRows`.
+- Rust: `Binned::memory_size`, the bytes its bin indexes take.
+
+### Changed
+
+- **Breaking (Rust):** `Binned` is no longer generic over its index type: each
+  binning is stored in the smallest of `u8`, `u16` and `u32` that holds its
+  bins, so interactions take one byte per row even when a main term needs
+  two. `bin_columns` takes no type parameter and no longer fails with
+  `BinIndexTooSmall`; `Binned::column` returns a `BinColumn` (`U8`, `U16` or
+  `U32` slice) instead of `&[B]`.
+
 ## [0.4.0] - 2026-12-08
 
 Models can now be inspected, edited and saved back in `interpret`'s format,

@@ -77,6 +77,18 @@ pub enum Error {
     #[error("the data was binned by a model with a different binning")]
     BinnedMismatch,
 
+    /// A batch doesn't fit in the rows of a [`Binned`](crate::Binned) (see
+    /// [`Ebm::bin_columns_into`](crate::Ebm::bin_columns_into)).
+    #[error("{rows} rows from row {first_row} don't fit in binned data of {n_rows} rows")]
+    BinnedRows {
+        /// The first row the batch was to fill.
+        first_row: usize,
+        /// The batch's number of rows.
+        rows: usize,
+        /// The binned data's number of rows.
+        n_rows: usize,
+    },
+
     /// There is no term at this index.
     #[error("no term {index}: the model has {n_terms} terms")]
     NoSuchTerm {

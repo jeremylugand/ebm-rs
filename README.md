@@ -125,18 +125,29 @@ The `parallel` feature, on by default, provides the `_par` methods. Turn it off 
 ### Bin once, score many times
 
 To score the same rows again and again (while editing a model's scores, for example),
-bin them once with `bin_columns`, into `u8`, `u16` or `u32` bin indexes, then score the
-binned rows. Results are bit-identical to the batch methods.
+bin them once with `bin_columns`, then score the binned rows. Each binning is stored in
+the smallest integer type that holds its bins (`u8` up to 256 bins, as interactions
+usually have, then `u16` or `u32`). Results are bit-identical to the batch methods.
 
 ```rust
-use ebm::Binned;
-
-let binned: Binned<u16> = model.bin_columns(&columns)?;
+let binned = model.bin_columns(&columns)?;
 let scores = model.decision_function_binned(&binned)?;   // n_rows × n_scores
 let age = model.term_contributions_binned(0, &binned)?;  // one term, n_rows × n_scores
 
 model.term_scores_mut(0).unwrap()[3] = 0.25;             // edit, then rescore
 let scores = model.decision_function_binned(&binned)?;   // no binning again
+```
+
+Rows that arrive in batches (Arrow record batches, Parquet row groups) fill one `Binned`
+without first gathering the raw columns:
+
+```rust
+let mut binned = model.new_binned(n_rows)?;
+let mut first_row = 0;
+for batch in &batches {
+    model.bin_columns_into(&mut binned, first_row, batch)?;
+    first_row += batch[0].len();
+}
 ```
 
 On 1M rows of a 40-term model (Apple M5, 10 cores), binning takes 12 ms, then scoring
