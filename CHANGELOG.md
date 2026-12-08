@@ -6,6 +6,15 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+Models can now be inspected, edited and saved back in `interpret`'s format,
+from Rust and from Python; binned data can be scored without binning again;
+the crate reads Arrow record batches; and scoring is faster, notably on text
+columns and for explanations. Breaking changes affect only Rust code using
+`Explanation` or `decision_function_into` (see Changed). Python code keeps
+working, except that `Ebm.load` raises `FileNotFoundError` for a missing file.
+
 ### Added
 
 - Rust: read a model's features, binning and terms, as `interpret` exposes
@@ -278,7 +287,8 @@ First release.
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
 
-[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.3...v0.2.4
