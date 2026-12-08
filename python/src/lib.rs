@@ -13,12 +13,17 @@
 //!
 //! Batch scoring releases the GIL.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow_array::RecordBatch;
-use ebm::{ClassLabel, Column, Ebm, FeatureKind, Link, Prediction, Task, Value};
-use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1};
-use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
+use ebm::{
+    BinLayout, ClassLabel, Column, Ebm, FeatureKind, Link, LoadOptions, Prediction, Task, TermRef,
+    Value,
+};
+use numpy::{
+    IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+};
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMapping, PySequence, PySet, PyString,
@@ -190,6 +195,55 @@ fn read_value<'a>(obj: &'a Bound<'_, PyAny>, categorical: bool) -> PyResult<Read
     Ok(Read::Text(obj.str()?.to_str()?.to_owned()))
 }
 
+/// Whether feature `j` of `m` is nominal or ordinal.
+fn categorical(m: &Ebm, j: usize) -> bool {
+    m.feature_kind(j)
+        .is_some_and(|k| k != FeatureKind::Continuous)
+}
+
+/// I/O errors as Python's `OSError` subclasses (`FileNotFoundError`, ...),
+/// others as `ValueError`.
+fn file_error(e: ebm::Error) -> PyErr {
+    match e {
+        ebm::Error::Io(e) => e.into(),
+        e => value_error(e),
+    }
+}
+
+/// A shape as Python prints a tuple: `(5,)`, `(5, 4)`.
+fn shape_str(shape: &[usize]) -> String {
+    match shape {
+        [n] => format!("({n},)"),
+        _ => format!(
+            "({})",
+            shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Term `index` of `m`, or `IndexError`.
+fn term_at(m: &Ebm, index: usize) -> PyResult<TermRef<'_>> {
+    m.term(index).ok_or_else(|| {
+        PyIndexError::new_err(format!(
+            "term index {index} is out of range for a model with {} terms",
+            m.n_terms()
+        ))
+    })
+}
+
+fn shaped(py: Python<'_>, values: &[f64], shape: &[usize]) -> PyResult<Py<PyAny>> {
+    Ok(values
+        .to_vec()
+        .into_pyarray(py)
+        .reshape(shape)?
+        .into_any()
+        .unbind())
+}
+
 fn not_rows() -> PyErr {
     PyValueError::new_err(
         "expected a list of rows (rows x features); use the *_one methods for a single row",
@@ -199,7 +253,9 @@ fn not_rows() -> PyErr {
 /// The scored model, shared by every Python thread.
 #[pyclass(frozen, module = "ebm_rs._ebm_rs", name = "Model")]
 struct Model {
-    inner: Arc<Ebm>,
+    /// Edits swap in a changed copy when a batch is still scoring the old
+    /// one (copy on write), so scoring never holds the lock.
+    inner: RwLock<Arc<Ebm>>,
     /// Reused Python keys for single-row dictionary lookups.
     feature_keys: Vec<Py<PyString>>,
     /// Class labels as Python objects (empty for regression).
@@ -232,6 +288,19 @@ fn repeat_output<T: Copy>(row: &[T], n: usize) -> ebm::Result<Vec<T>> {
 }
 
 impl Model {
+    /// The model as it is now. Take it once per call: an edit from another
+    /// thread then can't change the model halfway through.
+    fn ebm(&self) -> Arc<Ebm> {
+        Arc::clone(&self.inner.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Change the model. `f` must not run Python code: another thread
+    /// waiting for the lock would hold the GIL.
+    fn edit<T>(&self, f: impl FnOnce(&mut Ebm) -> T) -> T {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        f(Arc::make_mut(&mut guard))
+    }
+
     /// Score prepared columns without the GIL and shape the result.
     fn score_prepared(
         &self,
@@ -273,8 +342,9 @@ impl Model {
             })
             .collect();
         let n = columns.first().map_or(n_rows, Column::len);
+        let m = self.ebm();
         let out = py
-            .detach(|| self.run(op, &columns, parallel, n))
+            .detach(|| Self::run(&m, op, &columns, parallel, n))
             .map_err(value_error)?;
         self.to_numpy(py, op, out, n)
     }
@@ -293,15 +363,15 @@ impl Model {
             other => return Err(value_error(format!("unsupported task {other:?}"))),
         };
         Ok(Model {
-            inner: Arc::new(ebm),
+            inner: RwLock::new(Arc::new(ebm)),
             feature_keys,
             classes,
         })
     }
 
     /// The row's values in feature order, from a mapping or a sequence.
-    fn row<'py>(&self, row: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        let n = self.inner.n_features();
+    fn row<'py>(&self, m: &Ebm, row: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        let n = m.n_features();
         if let Ok(d) = row.cast::<PyDict>() {
             let mut items = Vec::with_capacity(n);
             for key in &self.feature_keys {
@@ -334,8 +404,7 @@ impl Model {
             return Ok(tuple.iter().collect());
         }
         if let Ok(mapping) = row.cast::<PyMapping>() {
-            return self
-                .inner
+            return m
                 .feature_names()
                 .map(|name| mapping.get_item(name))
                 .collect();
@@ -362,14 +431,15 @@ impl Model {
     /// Run `f` on the row converted to `Value`s.
     fn with_row<T>(
         &self,
+        m: &Ebm,
         row: &Bound<'_, PyAny>,
         f: impl FnOnce(&[Value<'_>]) -> PyResult<T>,
     ) -> PyResult<T> {
-        let items = self.row(row)?;
+        let items = self.row(m, row)?;
         let mut values = Vec::with_capacity(items.len());
         let mut owned_text = Vec::new();
         for (j, item) in items.iter().enumerate() {
-            let value = match read_value(item, self.categorical(j))? {
+            let value = match read_value(item, categorical(m, j))? {
                 Read::Value(value) => value,
                 Read::Text(text) => {
                     // Set the reference once the strings are in their final storage.
@@ -385,13 +455,6 @@ impl Model {
         f(&values)
     }
 
-    /// Whether feature `j` is nominal or ordinal.
-    fn categorical(&self, j: usize) -> bool {
-        self.inner
-            .feature_kind(j)
-            .is_some_and(|k| k != FeatureKind::Continuous)
-    }
-
     fn scores_to_py(&self, py: Python<'_>, scores: &[f64]) -> PyResult<Py<PyAny>> {
         Ok(if scores.len() == 1 {
             scores[0].into_pyobject(py)?.into_any().unbind()
@@ -402,16 +465,15 @@ impl Model {
 
     /// Score prepared columns; called without the GIL.
     fn run(
-        &self,
+        m: &Ebm,
         op: Op,
         columns: &[Column<'_>],
         parallel: bool,
         n_rows: usize,
     ) -> ebm::Result<Output> {
         if columns.is_empty() && n_rows > 0 {
-            return self.run_without_features(op, n_rows);
+            return Self::run_without_features(m, op, n_rows);
         }
-        let m = &*self.inner;
         Ok(match (op, parallel) {
             (Op::DecisionFunction, true) => Output::Floats(m.decision_function_batch_par(columns)?),
             (Op::DecisionFunction, false) => Output::Floats(m.decision_function_batch(columns)?),
@@ -452,14 +514,14 @@ impl Model {
         })
     }
 
-    fn run_without_features(&self, op: Op, n: usize) -> ebm::Result<Output> {
+    fn run_without_features(m: &Ebm, op: Op, n: usize) -> ebm::Result<Output> {
         Ok(match op {
-            Op::DecisionFunction => Output::Floats(repeat_output(self.inner.intercept(), n)?),
-            Op::PredictProba => Output::Floats(repeat_output(&self.inner.predict_proba(&[])?, n)?),
-            Op::Predict => match self.inner.predict(&[])? {
+            Op::DecisionFunction => Output::Floats(repeat_output(m.intercept(), n)?),
+            Op::PredictProba => Output::Floats(repeat_output(&m.predict_proba(&[])?, n)?),
+            Op::Predict => match m.predict(&[])? {
                 Prediction::Value(value) => Output::Floats(repeat_output(&[value], n)?),
                 Prediction::Class(class) => {
-                    let Task::Classification { classes } = self.inner.task() else {
+                    let Task::Classification { classes } = m.task() else {
                         unreachable!()
                     };
                     let index = classes.iter().position(|c| std::ptr::eq(c, class)).unwrap();
@@ -473,18 +535,19 @@ impl Model {
 
     /// Values per row of the result of `op`.
     fn width(&self, op: Op) -> usize {
-        let k = self.inner.n_scores();
+        let m = self.ebm();
+        let k = m.n_scores();
         match op {
             Op::DecisionFunction => k,
             Op::PredictProba => {
-                if self.inner.link() == Link::Logit {
+                if m.link() == Link::Logit {
                     2
                 } else {
                     k
                 }
             }
             Op::Predict => 1,
-            Op::Explain => self.inner.term_names().count() * k,
+            Op::Explain => m.n_terms() * k,
         }
     }
 
@@ -492,12 +555,13 @@ impl Model {
     /// (n, k) for multiclass scores and probabilities, (n, terms[, k]) for
     /// explanations.
     fn to_numpy(&self, py: Python<'_>, op: Op, out: Output, n: usize) -> PyResult<Py<PyAny>> {
-        let k = self.inner.n_scores();
+        let m = self.ebm();
+        let k = m.n_scores();
         let shape: Vec<usize> = match op {
             Op::Predict => vec![n],
             Op::PredictProba => vec![n, self.width(op)],
-            Op::Explain if k == 1 => vec![n, self.inner.term_names().count()],
-            Op::Explain => vec![n, self.inner.term_names().count(), k],
+            Op::Explain if k == 1 => vec![n, m.n_terms()],
+            Op::Explain => vec![n, m.n_terms(), k],
             _ if self.width(op) == 1 => vec![n],
             _ => vec![n, self.width(op)],
         };
@@ -614,44 +678,67 @@ fn parse_spec<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Spec<'py>> {
 
 /// Score one record batch, with feature columns matched by name.
 fn score_record_batch(
-    model: &Model,
+    m: &Ebm,
     op: Op,
     batch: &RecordBatch,
     parallel: bool,
 ) -> Result<Output, String> {
-    model
-        .inner
-        .with_arrow_columns(batch, |columns| {
-            model.run(op, columns, parallel, batch.num_rows())
-        })
-        .map_err(|e| e.to_string())
+    m.with_arrow_columns(batch, |columns| {
+        Model::run(m, op, columns, parallel, batch.num_rows())
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[pymethods]
 impl Model {
     /// Load a model from the JSON written by interpret's `ebm.to_json(path)`.
+    /// With `keep_all_fields`, also keep what scoring doesn't need (bagged
+    /// scores, standard deviations, bin weights, ...) so it is written back.
     #[staticmethod]
-    fn from_json_path(py: Python<'_>, path: std::path::PathBuf) -> PyResult<Self> {
-        let ebm = py.detach(|| Ebm::from_path(&path)).map_err(value_error)?;
+    #[pyo3(signature = (path, keep_all_fields = false))]
+    fn from_json_path(
+        py: Python<'_>,
+        path: std::path::PathBuf,
+        keep_all_fields: bool,
+    ) -> PyResult<Self> {
+        let options = LoadOptions::new().keep_all_fields(keep_all_fields);
+        let ebm = py
+            .detach(|| Ebm::from_path_with(&path, &options))
+            .map_err(file_error)?;
         Model::new(py, ebm)
     }
 
     /// Load a model from a JSON string in interpret's `to_json` format.
     #[staticmethod]
-    fn from_json_str(py: Python<'_>, json: &str) -> PyResult<Self> {
-        let ebm = Ebm::from_json_str(json).map_err(value_error)?;
+    #[pyo3(signature = (json, keep_all_fields = false))]
+    fn from_json_str(py: Python<'_>, json: &str, keep_all_fields: bool) -> PyResult<Self> {
+        let options = LoadOptions::new().keep_all_fields(keep_all_fields);
+        let ebm = Ebm::from_json_str_with(json, &options).map_err(value_error)?;
         Model::new(py, ebm)
+    }
+
+    /// The model in interpret's JSON format, edits included.
+    fn to_json_str(&self, py: Python<'_>) -> PyResult<String> {
+        let m = self.ebm();
+        py.detach(|| m.to_json_string()).map_err(value_error)
+    }
+
+    /// Write the model in interpret's JSON format, edits included.
+    fn save(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+        let m = self.ebm();
+        py.detach(|| m.to_path(&path)).map_err(file_error)
     }
 
     #[getter]
     fn feature_names(&self) -> Vec<String> {
-        self.inner.feature_names().map(String::from).collect()
+        self.ebm().feature_names().map(String::from).collect()
     }
 
     #[getter]
     fn feature_types(&self) -> Vec<&'static str> {
-        (0..self.inner.n_features())
-            .map(|i| match self.inner.feature_kind(i).unwrap() {
+        let m = self.ebm();
+        (0..m.n_features())
+            .map(|i| match m.feature_kind(i).unwrap() {
                 FeatureKind::Continuous => "continuous",
                 FeatureKind::Nominal => "nominal",
                 FeatureKind::Ordinal => "ordinal",
@@ -661,12 +748,12 @@ impl Model {
 
     #[getter]
     fn term_names(&self) -> Vec<String> {
-        self.inner.term_names().map(String::from).collect()
+        self.ebm().term_names().map(String::from).collect()
     }
 
     #[getter]
     fn classes(&self, py: Python<'_>) -> Option<Vec<Py<PyAny>>> {
-        match self.inner.task() {
+        match self.ebm().task() {
             Task::Classification { .. } => {
                 Some(self.classes.iter().map(|c| c.clone_ref(py)).collect())
             }
@@ -676,7 +763,7 @@ impl Model {
 
     #[getter]
     fn task(&self) -> &'static str {
-        match self.inner.task() {
+        match self.ebm().task() {
             Task::Classification { .. } => "classification",
             Task::Regression => "regression",
             _ => unreachable!("the bindings rejected this task when loading the model"),
@@ -685,45 +772,157 @@ impl Model {
 
     #[getter]
     fn link(&self) -> &'static str {
-        self.inner.link().name()
+        self.ebm().link().name()
     }
 
     #[getter]
     fn intercept(&self) -> Vec<f64> {
-        self.inner.intercept().to_vec()
+        self.ebm().intercept().to_vec()
     }
 
     #[getter]
     fn n_scores(&self) -> usize {
-        self.inner.n_scores()
+        self.ebm().n_scores()
+    }
+
+    // ---- reading and editing ------------------------------------------
+
+    /// Each feature's binnings, one per level, as interpret's `bins_`: the
+    /// cut points of a continuous feature as an array, a dict from label to
+    /// bin index (from 1) for a categorical one.
+    #[getter]
+    fn bins(&self, py: Python<'_>) -> PyResult<Vec<Vec<Py<PyAny>>>> {
+        let m = self.ebm();
+        m.features()
+            .map(|f| {
+                (0..f.n_levels())
+                    .map(|level| {
+                        let binning = f.binning(level).expect("level is in range");
+                        Ok(match binning.layout() {
+                            BinLayout::Continuous { cuts } => {
+                                cuts.to_vec().into_pyarray(py).into_any().unbind()
+                            }
+                            BinLayout::Categorical { categories } => {
+                                let bins = PyDict::new(py);
+                                for (i, labels) in categories.iter().enumerate() {
+                                    for label in labels {
+                                        bins.set_item(label, i + 1)?;
+                                    }
+                                }
+                                bins.into_any().unbind()
+                            }
+                            other => {
+                                return Err(value_error(format!("unsupported binning {other:?}")));
+                            }
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The feature index of each axis of each term.
+    #[getter]
+    fn term_features(&self) -> Vec<Vec<usize>> {
+        self.ebm().terms().map(|t| t.features().to_vec()).collect()
+    }
+
+    /// The binning level each axis of each term uses.
+    #[getter]
+    fn term_binning_levels(&self) -> Vec<Vec<usize>> {
+        self.ebm()
+            .terms()
+            .map(|t| t.binning_levels().to_vec())
+            .collect()
+    }
+
+    /// A copy of a term's score table, shaped as interpret's `term_scores_`.
+    fn term_scores(&self, py: Python<'_>, term: usize) -> PyResult<Py<PyAny>> {
+        let m = self.ebm();
+        let t = term_at(&m, term)?;
+        shaped(py, t.scores(), t.shape())
+    }
+
+    /// A copy of a term's standard deviations, or `None` if the model wasn't
+    /// loaded with `keep_all_fields` or the file has none.
+    fn standard_deviations(&self, py: Python<'_>, term: usize) -> PyResult<Option<Py<PyAny>>> {
+        let m = self.ebm();
+        let t = term_at(&m, term)?;
+        t.standard_deviations()
+            .map(|v| shaped(py, v, t.shape()))
+            .transpose()
+    }
+
+    /// A copy of a term's training bin weights (no class axis), or `None` if
+    /// the model wasn't loaded with `keep_all_fields` or the file has none.
+    fn bin_weights(&self, py: Python<'_>, term: usize) -> PyResult<Option<Py<PyAny>>> {
+        let m = self.ebm();
+        let t = term_at(&m, term)?;
+        let axes = &t.shape()[..t.features().len()];
+        t.bin_weights().map(|v| shaped(py, v, axes)).transpose()
+    }
+
+    /// Replace a term's score table with an array of the same shape.
+    fn set_term_scores(&self, term: usize, scores: PyReadonlyArrayDyn<'_, f64>) -> PyResult<()> {
+        let m = self.ebm();
+        let t = term_at(&m, term)?;
+        if scores.shape() != t.shape() {
+            return Err(PyValueError::new_err(format!(
+                "term {term} ('{}') has scores of shape {}, got shape {}",
+                t.name(),
+                shape_str(t.shape()),
+                shape_str(scores.shape())
+            )));
+        }
+        // Row-major whatever the array's memory layout.
+        let values: Vec<f64> = scores.as_array().iter().copied().collect();
+        drop(m);
+        self.edit(|m| {
+            m.term_scores_mut(term)
+                .expect("the term exists")
+                .copy_from_slice(&values);
+        });
+        Ok(())
+    }
+
+    /// Replace the intercept: one value per score.
+    fn set_intercept(&self, values: Vec<f64>) -> PyResult<()> {
+        let k = self.ebm().n_scores();
+        if values.len() != k {
+            return Err(PyValueError::new_err(format!(
+                "the model has {k} intercept values, got {}",
+                values.len()
+            )));
+        }
+        self.edit(|m| m.intercept_mut().copy_from_slice(&values));
+        Ok(())
     }
 
     // ---- single rows --------------------------------------------------
 
     fn decision_function_one(&self, py: Python<'_>, row: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let scores = self.with_row(row, |v| {
-            self.inner.decision_function(v).map_err(value_error)
-        })?;
+        let m = self.ebm();
+        let scores = self.with_row(&m, row, |v| m.decision_function(v).map_err(value_error))?;
         self.scores_to_py(py, &scores)
     }
 
     fn predict_proba_one(&self, row: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
-        self.with_row(row, |v| self.inner.predict_proba(v).map_err(value_error))
+        let m = self.ebm();
+        self.with_row(&m, row, |v| m.predict_proba(v).map_err(value_error))
     }
 
     fn predict_one(&self, py: Python<'_>, row: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.with_row(row, |v| {
-            match self.inner.predict(v).map_err(value_error)? {
-                Prediction::Value(x) => Ok(x.into_pyobject(py)?.into_any().unbind()),
-                Prediction::Class(c) => {
-                    let Task::Classification { classes } = self.inner.task() else {
-                        unreachable!()
-                    };
-                    let i = classes.iter().position(|x| std::ptr::eq(x, c)).unwrap();
-                    Ok(self.classes[i].clone_ref(py))
-                }
-                _ => unreachable!("predictions are classes or values"),
+        let m = self.ebm();
+        self.with_row(&m, row, |v| match m.predict(v).map_err(value_error)? {
+            Prediction::Value(x) => Ok(x.into_pyobject(py)?.into_any().unbind()),
+            Prediction::Class(c) => {
+                let Task::Classification { classes } = m.task() else {
+                    unreachable!()
+                };
+                let i = classes.iter().position(|x| std::ptr::eq(x, c)).unwrap();
+                Ok(self.classes[i].clone_ref(py))
             }
+            _ => unreachable!("predictions are classes or values"),
         })
     }
 
@@ -732,9 +931,10 @@ impl Model {
         py: Python<'py>,
         row: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let exp = self.with_row(row, |v| self.inner.explain(v).map_err(value_error))?;
+        let m = self.ebm();
+        let exp = self.with_row(&m, row, |v| m.explain(v).map_err(value_error))?;
         let out = PyDict::new(py);
-        for (name, c) in self.inner.term_names().zip(&exp.contributions) {
+        for (name, c) in m.term_names().zip(&exp.contributions) {
             if out.contains(name)? {
                 return Err(PyValueError::new_err(format!(
                     "more than one term is named '{name}'; use explain for contributions by position"
@@ -760,7 +960,8 @@ impl Model {
         n_rows: usize,
     ) -> PyResult<Py<PyAny>> {
         let op = Op::parse(op)?;
-        let n_features = self.inner.n_features();
+        let m = self.ebm();
+        let n_features = m.n_features();
         if specs.len() != n_features {
             return Err(PyValueError::new_err(format!(
                 "got {} columns but the model has {n_features} features",
@@ -776,7 +977,7 @@ impl Model {
             .iter()
             .enumerate()
             .map(|(j, s)| {
-                let categorical = self.categorical(j);
+                let categorical = categorical(&m, j);
                 Ok(match s {
                     Spec::Numbers(a) => Prepared::Numbers(a.as_slice().map_err(value_error)?),
                     Spec::Integers(a, mask) => Prepared::Integers(
@@ -810,7 +1011,8 @@ impl Model {
         parallel: bool,
     ) -> PyResult<Py<PyAny>> {
         let op = Op::parse(op)?;
-        let n_features = self.inner.n_features();
+        let m = self.ebm();
+        let n_features = m.n_features();
         let rows = rows
             .cast::<PySequence>()
             .map_err(|_| PyTypeError::new_err("rows must be a list or tuple of rows"))?;
@@ -843,7 +1045,7 @@ impl Model {
         let prepared = columns
             .iter()
             .enumerate()
-            .map(|(j, c)| object_column(c, self.categorical(j)).map(Prepared::Objects))
+            .map(|(j, c)| object_column(c, categorical(&m, j)).map(Prepared::Objects))
             .collect::<PyResult<Vec<_>>>()?;
         self.score_prepared(py, op, &prepared, parallel, n_rows)
     }
@@ -861,6 +1063,7 @@ impl Model {
         let op = Op::parse(op)?;
         let (mut batches, schema) = table.into_inner();
         let n: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let m = self.ebm();
         let out = py
             .detach(|| {
                 if batches.is_empty() {
@@ -869,13 +1072,13 @@ impl Model {
                 let mut floats = Vec::new();
                 let mut classes = Vec::new();
                 for batch in &batches {
-                    match score_record_batch(self, op, batch, parallel)? {
+                    match score_record_batch(&m, op, batch, parallel)? {
                         Output::Floats(v) => floats.extend(v),
                         Output::Classes(v) => classes.extend(v),
                     }
                 }
-                let is_classes = matches!(op, Op::Predict)
-                    && matches!(self.inner.task(), Task::Classification { .. });
+                let is_classes =
+                    matches!(op, Op::Predict) && matches!(m.task(), Task::Classification { .. });
                 Ok::<_, String>(if is_classes {
                     Output::Classes(classes)
                 } else {
@@ -904,8 +1107,8 @@ impl Model {
         format!(
             "Model(task='{}', features={}, terms={})",
             self.task(),
-            self.inner.n_features(),
-            self.inner.term_names().count()
+            self.ebm().n_features(),
+            self.ebm().term_names().count()
         )
     }
 }

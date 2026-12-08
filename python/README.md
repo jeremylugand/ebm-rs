@@ -52,6 +52,35 @@ model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
 model.explain_one([42, "blue", 3])  # {"age": ..., "color": ..., "age & color": ...}
 ```
 
+## Inspecting and editing a model
+
+The model's binning and score tables are available as in `interpret`, and can be
+changed and saved back in `interpret`'s JSON format:
+
+```python
+model = Ebm.load("model.json", keep_all_fields=True)
+
+model.bins  # interpret's bins_: cuts, or {category: bin} per feature
+model.term_features  # [(0,), (1,), (0, 1), ...]
+model.term_scores("age")  # interpret's term_scores_[i], by index or name
+model.bin_weights("age")  # training weight per bin (needs keep_all_fields)
+
+scores = model.term_scores("age").copy()  # arrays are read-only copies
+scores[-1] = 0.0  # e.g. neutralize unknown values
+model.set_term_scores("age", scores)
+model.set_intercept(model.intercept + 0.1)
+model.save("edited.json")  # or model.to_json()
+```
+
+Bin 0 of each axis holds missing values and the last bin unknown ones. Scores keep
+their shape when edited. An edit applies at once to later calls; a batch already
+scoring in another thread finishes with the model it started with.
+
+`keep_all_fields=True` keeps what scoring doesn't need (bagged scores, standard
+deviations, bin weights, histograms), so that a saved model keeps them too. The
+edited terms are then saved with every bag set to the new scores and standard
+deviations of zero. Without it, `standard_deviations` and `bin_weights` return `None`.
+
 ## Inputs
 
 | input | columns matched | notes |

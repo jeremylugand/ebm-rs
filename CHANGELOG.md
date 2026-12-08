@@ -40,6 +40,21 @@ All notable changes to this project are listed here. The format follows
   category, nulls as missing), which now live in the crate. New errors:
   `Error::MissingColumn`, `Error::DuplicateColumn`,
   `Error::UnsupportedColumn`.
+- Python: read, edit and save models. `Ebm.bins`, `term_features`,
+  `term_binning_levels`, `term_scores(term)`, `standard_deviations(term)` and
+  `bin_weights(term)` give `interpret`'s `bins_`, `term_features_`,
+  `term_scores_`, `standard_deviations_` and `bin_weights_` (terms by index or
+  name; arrays are read-only copies). `set_term_scores(term, scores)` and
+  `set_intercept(values)` change the model; a batch scoring in another thread
+  keeps the model it started with. `to_json()` and `save(path)` write it back
+  in `interpret`'s format. `load`, `from_json` and `from_interpret` take
+  `keep_all_fields=True` to keep standard deviations, bin weights and the
+  other fields scoring doesn't need.
+
+### Changed
+
+- Python: `Ebm.load` raises `FileNotFoundError` (or another `OSError`) when
+  the file can't be read, instead of `ValueError`.
 
 ## [0.3.1] - 2026-12-07
 
