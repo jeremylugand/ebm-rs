@@ -155,6 +155,8 @@ pub trait BinIndex: Copy + Send + Sync + sealed::Sealed {
     const MAX: usize;
     #[doc(hidden)]
     fn from_bin(bin: u32) -> Self;
+    #[doc(hidden)]
+    fn index(self) -> usize;
 }
 
 mod sealed {
@@ -172,6 +174,10 @@ macro_rules! bin_index {
             fn from_bin(bin: u32) -> Self {
                 // Callers check that every bin fits first.
                 bin as $t
+            }
+            #[inline(always)]
+            fn index(self) -> usize {
+                self as usize
             }
         }
     )*};

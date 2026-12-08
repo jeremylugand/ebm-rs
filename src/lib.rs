@@ -32,6 +32,7 @@
 
 mod access;
 mod batch;
+mod binned;
 mod error;
 mod json;
 mod model;
@@ -39,6 +40,7 @@ mod write;
 
 pub use access::{BinIndex, BinLayout, BinningRef, FeatureRef, TermRef};
 pub use batch::Column;
+pub use binned::Binned;
 pub use error::{Error, Result};
 pub use json::ClassLabel;
 pub use model::{Ebm, Explanation, FeatureKind, Link, LoadOptions, Prediction, Task, Value};
