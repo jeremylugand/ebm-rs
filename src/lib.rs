@@ -38,6 +38,8 @@ mod binned;
 mod error;
 mod json;
 mod model;
+#[cfg(feature = "train")]
+pub mod train;
 mod write;
 
 pub use access::{BinIndex, BinLayout, BinningRef, FeatureRef, TermRef};

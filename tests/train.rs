@@ -1,0 +1,379 @@
+//! Training models in Rust (feature `train`).
+#![cfg(feature = "train")]
+
+use ebm::train::{EbmTrainer, Target};
+use ebm::{ClassLabel, Column, Ebm, Error, FeatureKind, Link, Task};
+
+/// A deterministic stream of floats in [0, 1).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+const COLORS: [&str; 4] = ["red", "green", "blue", "violet"];
+
+/// Rows with a continuous feature `x` (5% missing), a nominal `color`
+/// and a noise feature, plus each row's true additive score.
+struct Synthetic {
+    x: Vec<f64>,
+    color: Vec<Option<&'static str>>,
+    noise: Vec<f64>,
+    score: Vec<f64>,
+}
+
+impl Synthetic {
+    fn new(n: usize, seed: u64) -> Self {
+        let mut rng = Lcg(seed);
+        let mut s = Synthetic {
+            x: Vec::new(),
+            color: Vec::new(),
+            noise: Vec::new(),
+            score: Vec::new(),
+        };
+        for _ in 0..n {
+            let x = rng.next() * 10.0;
+            let missing = rng.next() < 0.05;
+            let c = (rng.next() * 4.0) as usize;
+            let effect_x = if missing { 1.0 } else { (x - 5.0) * 0.4 };
+            let effect_c = [0.0, 1.0, -1.0, 0.5][c];
+            s.x.push(if missing { f64::NAN } else { x });
+            s.color.push(Some(COLORS[c]));
+            s.noise.push(rng.next());
+            s.score.push(effect_x + effect_c);
+        }
+        s
+    }
+
+    fn columns(&self) -> [Column<'_>; 3] {
+        [
+            Column::Numbers(&self.x),
+            Column::Texts(&self.color),
+            Column::Numbers(&self.noise),
+        ]
+    }
+}
+
+const NAMES: [&str; 3] = ["x", "color", "noise"];
+
+fn fast(trainer: EbmTrainer) -> EbmTrainer {
+    trainer.outer_bags(4).max_rounds(2000)
+}
+
+fn binary_labels(data: &Synthetic, seed: u64) -> Vec<ClassLabel> {
+    let mut rng = Lcg(seed);
+    data.score
+        .iter()
+        .map(|&s| {
+            let p = 1.0 / (1.0 + (-s).exp());
+            ClassLabel::Int(i64::from(rng.next() < p))
+        })
+        .collect()
+}
+
+fn mean(xs: impl Iterator<Item = f64>) -> f64 {
+    let (mut sum, mut n) = (0.0, 0.0);
+    for x in xs {
+        sum += x;
+        n += 1.0;
+    }
+    sum / n
+}
+
+#[test]
+fn regression_recovers_additive_shapes() {
+    let train = Synthetic::new(4000, 1);
+    let mut rng = Lcg(2);
+    let y: Vec<f64> = train
+        .score
+        .iter()
+        .map(|s| s + (rng.next() - 0.5) * 0.5)
+        .collect();
+    let model = fast(EbmTrainer::regressor())
+        .fit(&NAMES, &train.columns(), Target::Values(&y))
+        .unwrap();
+    assert_eq!(model.link(), Link::Identity);
+    assert_eq!(model.task(), &Task::Regression);
+    assert_eq!(model.feature_kind(0), Some(FeatureKind::Continuous));
+    assert_eq!(model.feature_kind(1), Some(FeatureKind::Nominal));
+
+    let test = Synthetic::new(2000, 3);
+    let pred = model.decision_function_batch(&test.columns()).unwrap();
+    let mse = mean(pred.iter().zip(&test.score).map(|(p, s)| (p - s).powi(2)));
+    let var = {
+        let m = mean(test.score.iter().copied());
+        mean(test.score.iter().map(|s| (s - m).powi(2)))
+    };
+    assert!(mse < 0.03 * var, "mse {mse}, variance {var}");
+
+    // The color shape: red 0, green 1, blue -1, violet 0.5, up to a constant.
+    let color = model.term(1).unwrap().scores().to_vec();
+    let bin = |c: &str| model.feature(1).unwrap().binning(0).unwrap().bin(c.into());
+    let red = color[bin("red")];
+    for (c, effect) in [("green", 1.0), ("blue", -1.0), ("violet", 0.5)] {
+        let got = color[bin(c)] - red;
+        assert!((got - effect).abs() < 0.1, "{c}: {got} vs {effect}");
+    }
+    // The noise term stays small.
+    let noise = model.term(2).unwrap().scores();
+    assert!(noise.iter().all(|s| s.abs() < 0.1), "{noise:?}");
+}
+
+#[test]
+fn binary_classification_beats_the_prior() {
+    let train = Synthetic::new(5000, 4);
+    let labels = binary_labels(&train, 5);
+    let model = fast(EbmTrainer::classifier())
+        .fit(&NAMES, &train.columns(), Target::Classes(&labels))
+        .unwrap();
+    assert_eq!(model.link(), Link::Logit);
+    assert_eq!(
+        model.task(),
+        &Task::Classification {
+            classes: vec![ClassLabel::Int(0), ClassLabel::Int(1)]
+        }
+    );
+
+    let test = Synthetic::new(5000, 6);
+    let test_labels = binary_labels(&test, 7);
+    let proba = model.predict_proba_batch(&test.columns()).unwrap();
+    let log_loss = |p1: &dyn Fn(usize) -> f64| {
+        mean((0..test_labels.len()).map(|i| {
+            let p = p1(i).clamp(1e-15, 1.0 - 1e-15);
+            if test_labels[i] == ClassLabel::Int(1) {
+                -p.ln()
+            } else {
+                -(1.0 - p).ln()
+            }
+        }))
+    };
+    let model_loss = log_loss(&|i| proba[2 * i + 1]);
+    let best_loss = log_loss(&|i| 1.0 / (1.0 + (-test.score[i]).exp()));
+    let prior = mean(
+        test_labels
+            .iter()
+            .map(|l| f64::from(*l == ClassLabel::Int(1))),
+    );
+    let prior_loss = log_loss(&|_| prior);
+    // Close to the true model, far from the prior.
+    assert!(
+        model_loss < best_loss + 0.01,
+        "{model_loss} vs best {best_loss}"
+    );
+    assert!(
+        model_loss < prior_loss - 0.1,
+        "{model_loss} vs prior {prior_loss}"
+    );
+}
+
+#[test]
+fn multiclass_learns_each_class() {
+    let train = Synthetic::new(3000, 8);
+    let class_of = |s: f64| match s {
+        s if s < -0.5 => "low",
+        s if s < 0.8 => "mid",
+        _ => "high",
+    };
+    let labels: Vec<ClassLabel> = train
+        .score
+        .iter()
+        .map(|&s| ClassLabel::Str(class_of(s).into()))
+        .collect();
+    let model = fast(EbmTrainer::classifier())
+        .fit(&NAMES, &train.columns(), Target::Classes(&labels))
+        .unwrap();
+    assert_eq!(model.link(), Link::Mlogit);
+    assert_eq!(model.n_scores(), 3);
+
+    let test = Synthetic::new(2000, 9);
+    let preds = model.predict_batch(&test.columns()).unwrap();
+    let accuracy = mean(preds.iter().zip(&test.score).map(|(p, &s)| {
+        let expected = ClassLabel::Str(class_of(s).into());
+        f64::from(matches!(p, ebm::Prediction::Class(c) if **c == expected))
+    }));
+    assert!(accuracy > 0.85, "accuracy {accuracy}");
+}
+
+#[test]
+fn same_seed_same_model() {
+    let data = Synthetic::new(1000, 10);
+    let labels = binary_labels(&data, 11);
+    let fit = |seed| {
+        fast(EbmTrainer::classifier())
+            .random_state(seed)
+            .fit(&NAMES, &data.columns(), Target::Classes(&labels))
+            .unwrap()
+            .to_json_string()
+            .unwrap()
+    };
+    assert_eq!(fit(1), fit(1));
+    assert_ne!(fit(1), fit(2));
+}
+
+#[test]
+fn trained_model_round_trips_through_json() {
+    let data = Synthetic::new(800, 12);
+    let labels = binary_labels(&data, 13);
+    let model = fast(EbmTrainer::classifier())
+        .fit(&NAMES, &data.columns(), Target::Classes(&labels))
+        .unwrap();
+    let back = Ebm::from_json_str(&model.to_json_string().unwrap()).unwrap();
+    assert_eq!(
+        model.decision_function_batch(&data.columns()).unwrap(),
+        back.decision_function_batch(&data.columns()).unwrap()
+    );
+    // What interpret keeps of the bags is there too.
+    let term = model.term(0).unwrap();
+    assert_eq!(
+        term.standard_deviations().unwrap().len(),
+        term.scores().len()
+    );
+    let weights = term.bin_weights().unwrap();
+    assert_eq!(weights.iter().sum::<f64>(), 800.0);
+}
+
+#[test]
+fn terms_are_centered_on_the_training_data() {
+    let data = Synthetic::new(1500, 14);
+    let y: Vec<f64> = data.score.clone();
+    let model = fast(EbmTrainer::regressor())
+        .fit(&NAMES, &data.columns(), Target::Values(&y))
+        .unwrap();
+    for term in model.terms() {
+        let weights = term.bin_weights().unwrap();
+        let mean: f64 = term
+            .scores()
+            .iter()
+            .zip(weights)
+            .map(|(s, w)| s * w)
+            .sum::<f64>()
+            / weights.iter().sum::<f64>();
+        assert!(mean.abs() < 1e-9, "{}: {mean}", term.name());
+    }
+    // The intercept is then the mean residual: predictions are unbiased.
+    let pred = model.decision_function_batch(&data.columns()).unwrap();
+    let bias = mean(pred.iter().zip(&y).map(|(p, y)| p - y));
+    assert!(bias.abs() < 1e-9, "{bias}");
+}
+
+#[test]
+fn sample_weights_count_like_repeated_rows() {
+    let data = Synthetic::new(600, 15);
+    let y: Vec<f64> = data.score.clone();
+    let weights: Vec<f64> = (0..600).map(|i| f64::from(i % 3 + 1)).collect();
+    let model = fast(EbmTrainer::regressor())
+        .fit_weighted(&NAMES, &data.columns(), Target::Values(&y), &weights)
+        .unwrap();
+    let total: f64 = model.term(0).unwrap().bin_weights().unwrap().iter().sum();
+    assert_eq!(total, weights.iter().sum::<f64>());
+}
+
+#[test]
+fn feature_kinds_can_be_chosen() {
+    let data = Synthetic::new(300, 16);
+    let y = data.score.clone();
+    let codes: Vec<i64> = (0..300).map(|i| i % 5).collect();
+    let columns = [
+        Column::Numbers(&data.x),
+        Column::Integers {
+            values: &codes,
+            missing: None,
+        },
+    ];
+    let model = fast(EbmTrainer::regressor())
+        .feature_kinds(&[None, Some(FeatureKind::Nominal)])
+        .fit(&["x", "code"], &columns, Target::Values(&y))
+        .unwrap();
+    assert_eq!(model.feature_kind(1), Some(FeatureKind::Nominal));
+    // Integer categories are spelled as their digits, so they score as integers.
+    assert_eq!(model.feature(1).unwrap().binning(0).unwrap().n_bins(), 7);
+    let one = model.decision_function(&[ebm::Value::Number(5.0), ebm::Value::Integer(3)]);
+    let two = model.decision_function(&[ebm::Value::Number(5.0), ebm::Value::Text("3")]);
+    assert_eq!(one.unwrap(), two.unwrap());
+}
+
+#[test]
+fn bad_input_is_an_error() {
+    let x = [1.0, 2.0, 3.0];
+    let cols = [Column::Numbers(&x)];
+    let y = [1.0, 2.0, 3.0];
+    let labels = [ClassLabel::Int(0), ClassLabel::Int(1), ClassLabel::Int(0)];
+    let single = [ClassLabel::Int(1), ClassLabel::Int(1), ClassLabel::Int(1)];
+    let mixed = [
+        ClassLabel::Int(0),
+        ClassLabel::Str("a".into()),
+        ClassLabel::Int(0),
+    ];
+    let training_error = |r: Result<Ebm, Error>| matches!(r, Err(Error::Training(_)));
+
+    let reg = EbmTrainer::regressor();
+    let clf = EbmTrainer::classifier();
+    assert!(training_error(reg.fit(
+        &["x"],
+        &cols,
+        Target::Classes(&labels)
+    )));
+    assert!(training_error(clf.fit(&["x"], &cols, Target::Values(&y))));
+    assert!(training_error(clf.fit(
+        &["x"],
+        &cols,
+        Target::Classes(&single)
+    )));
+    assert!(training_error(clf.fit(
+        &["x"],
+        &cols,
+        Target::Classes(&mixed)
+    )));
+    assert!(training_error(reg.fit(
+        &["x", "y"],
+        &cols,
+        Target::Values(&y)
+    )));
+    assert!(training_error(reg.fit(
+        &["x"],
+        &cols,
+        Target::Values(&y[..2])
+    )));
+    assert!(training_error(reg.fit(
+        &["x"],
+        &cols,
+        Target::Values(&[1.0, f64::NAN, 2.0])
+    )));
+    let texts = [Some("1"), Some("two"), None];
+    assert!(training_error(
+        reg.clone()
+            .feature_kinds(&[Some(FeatureKind::Continuous)])
+            .fit(&["x"], &[Column::Texts(&texts)], Target::Values(&y))
+    ));
+    assert!(training_error(
+        reg.clone()
+            .feature_kinds(&[Some(FeatureKind::Ordinal)])
+            .fit(&["x"], &cols, Target::Values(&y))
+    ));
+    assert!(training_error(reg.clone().outer_bags(0).fit(
+        &["x"],
+        &cols,
+        Target::Values(&y)
+    )));
+}
+
+#[test]
+fn tiny_and_degenerate_data_train() {
+    // Constant feature, all-missing feature, two rows.
+    let constant = [1.0, 1.0];
+    let missing = [f64::NAN, f64::NAN];
+    let labels = [ClassLabel::Bool(false), ClassLabel::Bool(true)];
+    let cols = [Column::Numbers(&constant), Column::Numbers(&missing)];
+    let model = EbmTrainer::classifier()
+        .outer_bags(2)
+        .fit(&["c", "m"], &cols, Target::Classes(&labels))
+        .unwrap();
+    let p = model.predict_proba_batch(&cols).unwrap();
+    assert!(p.iter().all(|p| p.is_finite()));
+}

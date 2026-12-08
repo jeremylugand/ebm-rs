@@ -1,0 +1,726 @@
+//! Training Explainable Boosting Machines in Rust, without `interpret`
+//! (feature `train`, experimental).
+//!
+//! The trainer follows `interpret`'s algorithm and defaults: quantile
+//! binning, outer bags with a validation split each, cyclic smoothing rounds
+//! with random splits, then greedy boosting of the term with the largest
+//! gain, early stopping on the validation rows, and bagged term scores
+//! averaged and centered. The result is an ordinary [`Ebm`], with the
+//! standard deviations, bagged scores and bin weights that `interpret`
+//! writes, so it can be scored, explained, edited and saved like a model
+//! exported from Python.
+//!
+//! It doesn't reproduce `interpret`'s models bit for bit (the random streams
+//! differ, among other details), but aims at the same accuracy.
+//!
+//! ```
+//! use ebm::train::{EbmTrainer, Target};
+//! use ebm::{ClassLabel, Column};
+//!
+//! let age = [25.0, 32.0, 47.0, 51.0, 62.0, 23.0, 44.0, 36.0];
+//! let color = [Some("red"), Some("blue"), None, Some("red"),
+//!              Some("blue"), Some("red"), Some("blue"), Some("red")];
+//! let bought: Vec<ClassLabel> =
+//!     [0, 0, 1, 1, 1, 0, 1, 0].into_iter().map(ClassLabel::Int).collect();
+//!
+//! let model = EbmTrainer::classifier()
+//!     .outer_bags(2)
+//!     .min_samples_leaf(1)
+//!     .fit(
+//!         &["age", "color"],
+//!         &[Column::Numbers(&age), Column::Texts(&color)],
+//!         Target::Classes(&bought),
+//!     )?;
+//! let proba = model.predict_proba_batch(&[Column::Numbers(&age), Column::Texts(&color)])?;
+//! # Ok::<(), ebm::Error>(())
+//! ```
+//!
+//! Not supported yet: interaction terms, ordinal features, monotone
+//! constraints, inner bags, objectives other than RMSE and log loss.
+
+mod bin;
+mod boost;
+mod fastmath;
+mod rng;
+
+use std::cmp::Ordering;
+
+use serde_json::{Map, Value as Json, json};
+
+use crate::batch::Column;
+use crate::error::{Error, Result};
+use crate::json::ClassLabel;
+use crate::model::{Ebm, FeatureKind, LoadOptions};
+use crate::write::{class_label, float, floats, nest};
+
+use bin::{BinnedFeature, Binning};
+use boost::{BagModel, Data, Labels, Objective, Params, Role};
+use rng::Rng;
+
+/// What the model learns to predict, one entry per row.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum Target<'a> {
+    /// Values to regress on (for [`EbmTrainer::regressor`]).
+    Values(&'a [f64]),
+    /// Class labels (for [`EbmTrainer::classifier`]). Classes are ordered
+    /// like `interpret` orders them: sorted. All labels must be of the same
+    /// kind (all integers, all strings, ...).
+    Classes(&'a [ClassLabel]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskKind {
+    Classification,
+    Regression,
+}
+
+/// Trains an [`Ebm`]. Start from [`classifier`](Self::classifier) or
+/// [`regressor`](Self::regressor), which hold `interpret`'s defaults, change
+/// settings with the builder methods, then call [`fit`](Self::fit).
+#[derive(Debug, Clone)]
+pub struct EbmTrainer {
+    task: TaskKind,
+    max_bins: usize,
+    validation_size: f64,
+    outer_bags: usize,
+    random_state: u64,
+    feature_kinds: Vec<Option<FeatureKind>>,
+    params: Params,
+}
+
+macro_rules! setters {
+    ($($(#[$doc:meta])* $name:ident: $ty:ty => $($field:ident).+;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(mut self, value: $ty) -> Self {
+            self.$($field).+ = value;
+            self
+        }
+    )*};
+}
+
+impl EbmTrainer {
+    /// A classifier, with the defaults of `interpret`'s
+    /// `ExplainableBoostingClassifier`.
+    pub fn classifier() -> Self {
+        EbmTrainer {
+            task: TaskKind::Classification,
+            max_bins: 1024,
+            validation_size: 0.15,
+            outer_bags: 14,
+            random_state: 42,
+            feature_kinds: Vec::new(),
+            params: Params {
+                learning_rate: 0.015,
+                greedy_ratio: 10.0,
+                cyclic_progress: 0.0,
+                smoothing_rounds: 75,
+                max_rounds: 50_000,
+                early_stopping_rounds: 100,
+                early_stopping_tolerance: 1e-5,
+                min_samples_leaf: 4,
+                min_hessian: 1e-4,
+                reg_lambda: 0.0,
+                max_delta_step: 0.0,
+                gain_scale: 5.0,
+                min_cat_samples: 10,
+                cat_smooth: 10.0,
+            },
+        }
+    }
+
+    /// A regressor (squared error), with the defaults of `interpret`'s
+    /// `ExplainableBoostingRegressor`.
+    pub fn regressor() -> Self {
+        let mut this = Self::classifier();
+        this.task = TaskKind::Regression;
+        this.params.learning_rate = 0.04;
+        this.params.smoothing_rounds = 500;
+        this.params.min_hessian = 0.0;
+        this
+    }
+
+    setters! {
+        /// Most bins per continuous feature (default 1024).
+        max_bins: usize => max_bins;
+        /// Rows held out of each bag for early stopping: a fraction below 1,
+        /// or a number of rows from 1 up (default 0.15). 0 turns early
+        /// stopping off.
+        validation_size: f64 => validation_size;
+        /// Number of bags, each trained on its own split of the rows; the
+        /// model averages them (default 14).
+        outer_bags: usize => outer_bags;
+        /// Seed of every random choice: the same seed and data give the same
+        /// model (default 42).
+        random_state: u64 => random_state;
+        /// Step size of each boosting update (default 0.015 for classifiers,
+        /// 0.04 for regressors).
+        learning_rate: f64 => params.learning_rate;
+        /// Greedy steps per cyclic round, as a multiple of the number of
+        /// terms (default 10). 0 boosts every term in turn.
+        greedy_ratio: f64 => params.greedy_ratio;
+        /// Initial rounds that split at random, which smooths the shapes
+        /// (default 75 for classifiers, 500 for regressors).
+        smoothing_rounds: usize => params.smoothing_rounds;
+        /// Most rounds over all terms (default 50,000).
+        max_rounds: usize => params.max_rounds;
+        /// Stop when this many rounds bring no improvement on the validation
+        /// rows (default 100). 0 turns early stopping off.
+        early_stopping_rounds: usize => params.early_stopping_rounds;
+        /// Smallest relative improvement counted by early stopping (default 1e-5).
+        early_stopping_tolerance: f64 => params.early_stopping_tolerance;
+        /// Fewest training rows on each side of a split (default 4).
+        min_samples_leaf: usize => params.min_samples_leaf;
+        /// Smallest hessian sum on each side of a split (default 1e-4 for
+        /// classifiers, 0 for regressors).
+        min_hessian: f64 => params.min_hessian;
+        /// L2 regularization of the leaf values (default 0).
+        reg_lambda: f64 => params.reg_lambda;
+        /// Largest leaf value before the learning rate, 0 for no limit (default 0).
+        max_delta_step: f64 => params.max_delta_step;
+        /// How much the gain of nominal features is scaled up when picking the
+        /// next term to boost (default 5).
+        gain_scale: f64 => params.gain_scale;
+        /// Fewest rows for a category to be split on its own; rarer
+        /// categories are grouped (default 10).
+        min_cat_samples: usize => params.min_cat_samples;
+        /// Smoothing of the gradient ratio that orders categories (default 10).
+        cat_smooth: f64 => params.cat_smooth;
+    }
+
+    /// How each feature is binned, in feature order; `None` picks the kind
+    /// from the column: numbers are continuous, text is nominal, and mixed
+    /// values are continuous when they are all numbers. By default, every
+    /// feature is picked from its column.
+    pub fn feature_kinds(mut self, kinds: &[Option<FeatureKind>]) -> Self {
+        self.feature_kinds = kinds.to_vec();
+        self
+    }
+
+    /// Train a model on these features (one column per feature) and target.
+    pub fn fit(
+        &self,
+        feature_names: &[&str],
+        columns: &[Column<'_>],
+        target: Target<'_>,
+    ) -> Result<Ebm> {
+        let n = columns.first().map_or(target_len(&target), Column::len);
+        self.fit_weighted(feature_names, columns, target, &vec![1.0; n])
+    }
+
+    /// Like [`fit`](Self::fit), with a weight per row.
+    pub fn fit_weighted(
+        &self,
+        feature_names: &[&str],
+        columns: &[Column<'_>],
+        target: Target<'_>,
+        sample_weight: &[f64],
+    ) -> Result<Ebm> {
+        let n_rows = sample_weight.len();
+        self.check(feature_names, columns, &target, sample_weight)?;
+
+        // Labels and objective.
+        let (labels, objective, classes) = match (self.task, target) {
+            (TaskKind::Regression, Target::Values(y)) => {
+                (Labels::Values(y.to_vec()), Objective::Rmse, None)
+            }
+            (TaskKind::Classification, Target::Classes(y)) => {
+                let (classes, codes) = encode_classes(y)?;
+                let objective = match classes.len() {
+                    1 => {
+                        return Err(Error::Training(
+                            "the target has a single class; at least two are needed".into(),
+                        ));
+                    }
+                    2 => Objective::Binary,
+                    k => Objective::Multiclass(k),
+                };
+                (Labels::Classes(codes), objective, Some(classes))
+            }
+            (TaskKind::Regression, Target::Classes(_)) => {
+                return Err(Error::Training(
+                    "a regressor needs Target::Values, not class labels".into(),
+                ));
+            }
+            (TaskKind::Classification, Target::Values(_)) => {
+                return Err(Error::Training(
+                    "a classifier needs Target::Classes, not values".into(),
+                ));
+            }
+        };
+
+        // Binning.
+        let features: Vec<BinnedFeature> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                let kind = self
+                    .feature_kinds
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| bin::default_kind(column));
+                bin::bin_feature(feature_names[i], column, kind, self.max_bins)
+            })
+            .collect::<Result<_>>()?;
+        let terms: Vec<Vec<usize>> = (0..features.len()).map(|i| vec![i]).collect();
+
+        let data = Data {
+            features: &features,
+            terms: &terms,
+            objective,
+            labels: &labels,
+            weights: sample_weight,
+        };
+
+        // Bags, trained independently (in parallel with the `parallel` feature).
+        let train_bag = |bag: usize| -> BagModel {
+            let mut rng = Rng::fork(self.random_state, bag as u64 + 1);
+            let roles = self.split(&labels, n_rows, &mut rng);
+            let intercept = data.base_scores((0..n_rows).filter(|&r| roles[r] == Role::Train));
+            boost::boost_bag(&data, &self.params, &roles, intercept, &mut rng)
+        };
+        #[cfg(feature = "parallel")]
+        let bags: Vec<BagModel> = {
+            use rayon::prelude::*;
+            (0..self.outer_bags)
+                .into_par_iter()
+                .map(train_bag)
+                .collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let bags: Vec<BagModel> = (0..self.outer_bags).map(train_bag).collect();
+
+        let model = finish(&data, bags);
+        to_ebm(&features, &terms, objective, classes.as_deref(), &model)
+    }
+
+    fn check(
+        &self,
+        feature_names: &[&str],
+        columns: &[Column<'_>],
+        target: &Target<'_>,
+        sample_weight: &[f64],
+    ) -> Result<()> {
+        let err = |msg: String| Err(Error::Training(msg));
+        let n_rows = sample_weight.len();
+        if feature_names.len() != columns.len() {
+            return err(format!(
+                "{} feature names for {} columns",
+                feature_names.len(),
+                columns.len()
+            ));
+        }
+        for (i, name) in feature_names.iter().enumerate() {
+            if feature_names[..i].contains(name) {
+                return err(format!("duplicate feature name '{name}'"));
+            }
+        }
+        for (i, column) in columns.iter().enumerate() {
+            if column.len() != n_rows {
+                return err(format!(
+                    "column {i} has {} rows, but there are {n_rows} weights",
+                    column.len()
+                ));
+            }
+            if let Column::Integers {
+                values,
+                missing: Some(missing),
+            } = column
+                && missing.len() != values.len()
+            {
+                return Err(Error::MaskLength {
+                    column: i,
+                    values: values.len(),
+                    mask: missing.len(),
+                });
+            }
+        }
+        if target_len(target) != n_rows {
+            return err(format!(
+                "the target has {} rows, but there are {n_rows} weights",
+                target_len(target)
+            ));
+        }
+        if n_rows == 0 {
+            return err("there are no rows".into());
+        }
+        if let Target::Values(y) = target
+            && y.iter().any(|y| !y.is_finite())
+        {
+            return err("the target has values that are NaN or infinite".into());
+        }
+        if sample_weight.iter().any(|w| !w.is_finite() || *w < 0.0) {
+            return err("sample weights must be finite and not negative".into());
+        }
+        if sample_weight.iter().sum::<f64>() <= 0.0 {
+            return err("sample weights sum to zero".into());
+        }
+        if self.outer_bags == 0 {
+            return err("outer_bags must be at least 1".into());
+        }
+        if self.max_bins < 2 {
+            return err("max_bins must be at least 2".into());
+        }
+        let p = &self.params;
+        if !(p.learning_rate > 0.0 && p.learning_rate.is_finite()) {
+            return err("learning_rate must be positive".into());
+        }
+        if !(self.validation_size >= 0.0 && self.validation_size.is_finite()) {
+            return err("validation_size must be 0 or more".into());
+        }
+        Ok(())
+    }
+
+    /// Hold out `validation_size` of the rows for validation, stratified by
+    /// class for classification.
+    fn split(&self, labels: &Labels, n_rows: usize, rng: &mut Rng) -> Vec<Role> {
+        let mut roles = vec![Role::Train; n_rows];
+        let fraction = if self.validation_size < 1.0 {
+            self.validation_size
+        } else {
+            (self.validation_size / n_rows as f64).min(1.0)
+        };
+        if fraction <= 0.0 {
+            return roles;
+        }
+        let strata: Vec<Vec<usize>> = match labels {
+            Labels::Values(_) => vec![(0..n_rows).collect()],
+            Labels::Classes(y) => {
+                let n_classes = y.iter().max().map_or(0, |&m| m as usize + 1);
+                let mut strata = vec![Vec::new(); n_classes];
+                for (r, &c) in y.iter().enumerate() {
+                    strata[c as usize].push(r);
+                }
+                strata
+            }
+        };
+        for mut rows in strata {
+            rng.shuffle(&mut rows);
+            let n_val = (rows.len() as f64 * fraction).round() as usize;
+            // Keep at least one training row in each class.
+            let n_val = n_val.min(rows.len().saturating_sub(1));
+            for &r in &rows[..n_val] {
+                roles[r] = Role::Validation;
+            }
+        }
+        roles
+    }
+}
+
+fn target_len(target: &Target<'_>) -> usize {
+    match target {
+        Target::Values(y) => y.len(),
+        Target::Classes(y) => y.len(),
+    }
+}
+
+/// Sorted distinct classes, and each row's index among them.
+fn encode_classes(y: &[ClassLabel]) -> Result<(Vec<ClassLabel>, Vec<u32>)> {
+    fn rank(label: &ClassLabel) -> u8 {
+        match label {
+            ClassLabel::Bool(_) => 0,
+            ClassLabel::Int(_) => 1,
+            ClassLabel::Float(_) => 2,
+            ClassLabel::Str(_) => 3,
+        }
+    }
+    fn cmp(a: &ClassLabel, b: &ClassLabel) -> Ordering {
+        match (a, b) {
+            (ClassLabel::Bool(a), ClassLabel::Bool(b)) => a.cmp(b),
+            (ClassLabel::Int(a), ClassLabel::Int(b)) => a.cmp(b),
+            (ClassLabel::Float(a), ClassLabel::Float(b)) => a.total_cmp(b),
+            (ClassLabel::Str(a), ClassLabel::Str(b)) => a.cmp(b),
+            _ => rank(a).cmp(&rank(b)),
+        }
+    }
+    if let Some(first) = y.first()
+        && y.iter().any(|l| rank(l) != rank(first))
+    {
+        return Err(Error::Training(
+            "class labels mix kinds (integers, strings, ...)".into(),
+        ));
+    }
+    if y.iter()
+        .any(|l| matches!(l, ClassLabel::Float(x) if !x.is_finite()))
+    {
+        return Err(Error::Training(
+            "class labels must not be NaN or infinite".into(),
+        ));
+    }
+    let mut classes = y.to_vec();
+    classes.sort_by(cmp);
+    classes.dedup_by(|a, b| cmp(a, b) == Ordering::Equal);
+    let codes = y
+        .iter()
+        .map(|l| {
+            classes
+                .binary_search_by(|c| cmp(c, l))
+                .expect("every label is a class") as u32
+        })
+        .collect();
+    Ok((classes, codes))
+}
+
+/// The averaged model, and what `interpret` keeps of the bags.
+struct Model {
+    intercept: Vec<f64>,
+    bagged_intercept: Vec<Vec<f64>>,
+    term_scores: Vec<Vec<f64>>,
+    standard_deviations: Vec<Vec<f64>>,
+    /// Per term, per bag.
+    bagged_scores: Vec<Vec<Vec<f64>>>,
+    /// Per term: the training weight in each bin.
+    bin_weights: Vec<Vec<f64>>,
+}
+
+/// Center every bag's terms (their weighted mean goes to the intercept),
+/// average the bags, and fit the intercept to the whole training set, as
+/// `interpret` does after boosting.
+fn finish(data: &Data<'_>, mut bags: Vec<BagModel>) -> Model {
+    let k = data.objective.n_scores();
+    let n_terms = data.terms.len();
+    let bin_weights: Vec<Vec<f64>> = data
+        .terms
+        .iter()
+        .map(|t| {
+            let f = &data.features[t[0]];
+            let mut w = vec![0.0; f.n_bins];
+            for (r, &b) in f.bins.iter().enumerate() {
+                w[b as usize] += data.weights[r];
+            }
+            w
+        })
+        .collect();
+
+    for bag in &mut bags {
+        for (scores, weights) in bag.term_scores.iter_mut().zip(&bin_weights) {
+            for c in 0..k {
+                let (mut sum, mut total) = (0.0, 0.0);
+                for (b, &w) in weights.iter().enumerate() {
+                    let s = scores[b * k + c];
+                    if s.is_finite() {
+                        sum += s * w;
+                        total += w;
+                    }
+                }
+                if total > 0.0 {
+                    let mean = sum / total;
+                    bag.intercept[c] += mean;
+                    for b in 0..weights.len() {
+                        scores[b * k + c] -= mean;
+                    }
+                }
+            }
+        }
+    }
+
+    let n_bags = bags.len() as f64;
+    let mean_of = |values: &mut dyn Iterator<Item = f64>| values.sum::<f64>() / n_bags;
+    let mut intercept: Vec<f64> = (0..k)
+        .map(|c| mean_of(&mut bags.iter().map(|b| b.intercept[c])))
+        .collect();
+    let mut term_scores = Vec::with_capacity(n_terms);
+    let mut standard_deviations = Vec::with_capacity(n_terms);
+    for t in 0..n_terms {
+        let len = bags[0].term_scores[t].len();
+        let mean: Vec<f64> = (0..len)
+            .map(|i| mean_of(&mut bags.iter().map(|b| b.term_scores[t][i])))
+            .collect();
+        let std: Vec<f64> = (0..len)
+            .map(|i| {
+                mean_of(&mut bags.iter().map(|b| (b.term_scores[t][i] - mean[i]).powi(2))).sqrt()
+            })
+            .collect();
+        term_scores.push(mean);
+        standard_deviations.push(std);
+    }
+    let mut bagged_intercept: Vec<Vec<f64>> = bags.iter().map(|b| b.intercept.clone()).collect();
+    let bagged_scores: Vec<Vec<Vec<f64>>> = (0..n_terms)
+        .map(|t| bags.iter().map(|b| b.term_scores[t].clone()).collect())
+        .collect();
+
+    // Fit the intercept to every row, with the terms fixed.
+    let n = data.n_rows();
+    let mut row_scores = vec![0.0; n * k];
+    for (t, term) in data.terms.iter().enumerate() {
+        let f = &data.features[term[0]];
+        for (r, &b) in f.bins.iter().enumerate() {
+            for c in 0..k {
+                row_scores[r * k + c] += term_scores[t][b as usize * k + c];
+            }
+        }
+    }
+    let change = fit_intercept(data, &row_scores, &intercept);
+    for c in 0..k {
+        intercept[c] += change[c];
+        for b in &mut bagged_intercept {
+            b[c] += change[c];
+        }
+    }
+    if k > 1 {
+        // Multiclass scores are defined up to a constant: zero the largest
+        // intercept, like interpret.
+        let zero = (0..k)
+            .max_by(|&a, &b| intercept[a].total_cmp(&intercept[b]))
+            .expect("k > 1");
+        let shift = intercept[zero];
+        for x in &mut intercept {
+            *x -= shift;
+        }
+        for b in &mut bagged_intercept {
+            let shift = b[zero];
+            for x in b.iter_mut() {
+                *x -= shift;
+            }
+        }
+    }
+
+    Model {
+        intercept,
+        bagged_intercept,
+        term_scores,
+        standard_deviations,
+        bagged_scores,
+        bin_weights,
+    }
+}
+
+/// How much to add to `intercept` to best fit every row, given the terms'
+/// scores of each row: the mean residual for RMSE; for log loss, 100 Newton
+/// steps of size 0.25, as `interpret`'s final intercept rounds.
+fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Vec<f64> {
+    let k = intercept.len();
+    let n = data.n_rows();
+    match data.labels {
+        Labels::Values(y) => {
+            let (mut sum, mut total) = (0.0, 0.0);
+            for r in 0..n {
+                sum += (y[r] - intercept[0] - row_scores[r]) * data.weights[r];
+                total += data.weights[r];
+            }
+            vec![sum / total]
+        }
+        Labels::Classes(y) => {
+            let mut change = vec![0.0; k];
+            let mut s = vec![0.0; k];
+            let mut p = vec![0.0; k];
+            for _ in 0..100 {
+                let mut g = vec![0.0; k];
+                let mut h = vec![0.0; k];
+                for r in 0..n {
+                    for c in 0..k {
+                        s[c] = row_scores[r * k + c] + intercept[c] + change[c];
+                    }
+                    let w = data.weights[r];
+                    if k == 1 {
+                        let q = boost::sigmoid(s[0]);
+                        g[0] += (q - f64::from(y[r])) * w;
+                        h[0] += q * (1.0 - q) * w;
+                    } else {
+                        boost::softmax(&s, &mut p);
+                        for c in 0..k {
+                            g[c] += (p[c] - f64::from(c as u32 == y[r])) * w;
+                            h[c] += p[c] * (1.0 - p[c]) * w;
+                        }
+                    }
+                }
+                for c in 0..k {
+                    if h[c] > 0.0 {
+                        change[c] -= 0.25 * g[c] / h[c];
+                    }
+                }
+            }
+            change
+        }
+    }
+}
+
+/// Build the model as `interpret`'s JSON, and load it.
+fn to_ebm(
+    features: &[BinnedFeature],
+    terms: &[Vec<usize>],
+    objective: Objective,
+    classes: Option<&[ClassLabel]>,
+    model: &Model,
+) -> Result<Ebm> {
+    let k = objective.n_scores();
+    let mut output = Map::new();
+    match classes {
+        Some(classes) => {
+            output.insert("task".into(), json!("classification"));
+            output.insert(
+                "classes".into(),
+                Json::Array(classes.iter().map(class_label).collect()),
+            );
+        }
+        None => {
+            output.insert("task".into(), json!("regression"));
+        }
+    }
+    let link = match objective {
+        Objective::Rmse => "identity",
+        Objective::Binary => "logit",
+        Objective::Multiclass(_) => "mlogit",
+    };
+    output.insert("link".into(), json!(link));
+    output.insert("link_param".into(), float(f64::NAN));
+
+    let features_json: Vec<Json> = features
+        .iter()
+        .map(|f| match &f.binning {
+            Binning::Continuous(cuts) => json!({
+                "name": f.name,
+                "type": "continuous",
+                "cuts": [floats(cuts)],
+            }),
+            Binning::Nominal(categories) => json!({
+                "name": f.name,
+                "type": "nominal",
+                "categories": [categories],
+            }),
+        })
+        .collect();
+    debug_assert!(features.iter().all(|f| f.kind() != FeatureKind::Ordinal));
+
+    let terms_json: Vec<Json> = terms
+        .iter()
+        .enumerate()
+        .map(|(t, feats)| {
+            let mut shape: Vec<usize> = feats.iter().map(|&f| features[f].n_bins).collect();
+            let weights_shape = shape.clone();
+            if k > 1 {
+                shape.push(k);
+            }
+            let bagged: Vec<Json> = model.bagged_scores[t]
+                .iter()
+                .map(|s| nest(s, &shape))
+                .collect();
+            json!({
+                "term_features": feats.iter().map(|&f| features[f].name.as_str()).collect::<Vec<_>>(),
+                "scores": nest(&model.term_scores[t], &shape),
+                "standard_deviations": nest(&model.standard_deviations[t], &shape),
+                "bagged_scores": bagged,
+                "bin_weights": nest(&model.bin_weights[t], &weights_shape),
+            })
+        })
+        .collect();
+
+    let bagged_intercept: Vec<Json> = model
+        .bagged_intercept
+        .iter()
+        .map(|b| if k == 1 { float(b[0]) } else { floats(b) })
+        .collect();
+    let doc = json!({
+        "version": "1.0",
+        "ebm": {
+            "outputs": [output],
+            "intercept": floats(&model.intercept),
+            "bagged_intercept": bagged_intercept,
+            "features": features_json,
+            "terms": terms_json,
+        },
+    });
+    let text = serde_json::to_string(&doc)?;
+    Ebm::from_json_str_with(&text, &LoadOptions::new().keep_all_fields(true))
+}

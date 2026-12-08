@@ -1,0 +1,378 @@
+//! Turning raw feature columns into bin indexes, the way `interpret` lays
+//! them out: bin 0 holds missing values, then the intervals between cuts (or
+//! the categories), and the last bin is for unknown values, which never
+//! occur in training data.
+
+use std::collections::HashMap;
+
+use crate::batch::Column;
+use crate::error::{Error, Result};
+use crate::model::{FeatureKind, Value, interpret_float_str, parse_float};
+
+/// How one feature was binned.
+#[derive(Debug, Clone)]
+pub(crate) enum Binning {
+    /// Cut points, sorted and strictly increasing.
+    Continuous(Vec<f64>),
+    /// Category names, in bin order (`categories[i]` is bin `i + 1`).
+    Nominal(Vec<String>),
+}
+
+/// One feature of the training data, binned.
+#[derive(Debug, Clone)]
+pub(crate) struct BinnedFeature {
+    pub name: String,
+    pub binning: Binning,
+    /// Bins including the missing and unknown bins.
+    pub n_bins: usize,
+    /// One bin index per row.
+    pub bins: Vec<u32>,
+}
+
+impl BinnedFeature {
+    pub fn is_nominal(&self) -> bool {
+        matches!(self.binning, Binning::Nominal(_))
+    }
+
+    pub fn kind(&self) -> FeatureKind {
+        match self.binning {
+            Binning::Continuous(_) => FeatureKind::Continuous,
+            Binning::Nominal(_) => FeatureKind::Nominal,
+        }
+    }
+}
+
+/// The kind `interpret` would pick for a column of this type, when the
+/// caller didn't choose: numbers are continuous, text is nominal, and a
+/// column of mixed values is continuous only when every value is a number.
+pub(crate) fn default_kind(column: &Column<'_>) -> FeatureKind {
+    match column {
+        Column::Numbers(_) | Column::Integers { .. } => FeatureKind::Continuous,
+        Column::Texts(_) | Column::Codes { .. } => FeatureKind::Nominal,
+        Column::Values(values) => {
+            if values
+                .iter()
+                .all(|v| matches!(v, Value::Missing | Value::Number(_) | Value::Integer(_)))
+            {
+                FeatureKind::Continuous
+            } else {
+                FeatureKind::Nominal
+            }
+        }
+    }
+}
+
+/// Bin one column.
+pub(crate) fn bin_feature(
+    name: &str,
+    column: &Column<'_>,
+    kind: FeatureKind,
+    max_bins: usize,
+) -> Result<BinnedFeature> {
+    match kind {
+        FeatureKind::Continuous => {
+            let values = numbers(name, column)?;
+            let cuts = quantile_cuts(&values, max_bins);
+            let bins = values
+                .iter()
+                .map(|&x| continuous_bin(&cuts, x) as u32)
+                .collect();
+            Ok(BinnedFeature {
+                name: name.to_owned(),
+                n_bins: cuts.len() + 3,
+                binning: Binning::Continuous(cuts),
+                bins,
+            })
+        }
+        FeatureKind::Nominal => {
+            let (codes, names) = categories(column);
+            // Bin order: by numeric value when every category spells a number,
+            // else alphabetical. Only affects display: nominal bins have no order.
+            let mut order: Vec<usize> = (0..names.len()).collect();
+            let numeric: Option<Vec<f64>> = names.iter().map(|n| parse_float(n)).collect();
+            match numeric {
+                Some(xs) => order.sort_by(|&a, &b| xs[a].total_cmp(&xs[b])),
+                None => order.sort_by(|&a, &b| names[a].cmp(&names[b])),
+            }
+            let mut bin_of = vec![0u32; names.len()];
+            for (pos, &code) in order.iter().enumerate() {
+                bin_of[code] = pos as u32 + 1;
+            }
+            let bins = codes
+                .iter()
+                .map(|&c| if c == u32::MAX { 0 } else { bin_of[c as usize] })
+                .collect();
+            let categories: Vec<String> = order.into_iter().map(|i| names[i].clone()).collect();
+            Ok(BinnedFeature {
+                name: name.to_owned(),
+                n_bins: categories.len() + 2,
+                binning: Binning::Nominal(categories),
+                bins,
+            })
+        }
+        FeatureKind::Ordinal => Err(Error::Training(format!(
+            "feature '{name}': ordinal features are not supported yet; use nominal"
+        ))),
+    }
+}
+
+/// A column's values as numbers (NaN for missing). Text must parse as a number.
+fn numbers(name: &str, column: &Column<'_>) -> Result<Vec<f64>> {
+    let not_a_number = |s: &str| {
+        Error::Training(format!(
+            "feature '{name}' is continuous but has the value '{s}', which is not a number"
+        ))
+    };
+    let value = |v: &Value<'_>| -> Result<f64> {
+        Ok(match *v {
+            Value::Missing => f64::NAN,
+            Value::Number(x) => x,
+            Value::Integer(n) => n as f64,
+            Value::Text(s) => parse_float(s).ok_or_else(|| not_a_number(s))?,
+        })
+    };
+    Ok(match column {
+        Column::Numbers(xs) => xs.to_vec(),
+        Column::Integers { values, missing } => values
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                if missing.is_some_and(|m| m[i]) {
+                    f64::NAN
+                } else {
+                    n as f64
+                }
+            })
+            .collect(),
+        Column::Texts(texts) => texts
+            .iter()
+            .map(|t| match t {
+                None => Ok(f64::NAN),
+                Some(s) => parse_float(s).ok_or_else(|| not_a_number(s)),
+            })
+            .collect::<Result<_>>()?,
+        Column::Values(values) => values.iter().map(value).collect::<Result<_>>()?,
+        Column::Codes { codes, categories } => {
+            let table = categories.iter().map(value).collect::<Result<Vec<_>>>()?;
+            codes
+                .iter()
+                .map(|&c| {
+                    usize::try_from(c)
+                        .ok()
+                        .and_then(|c| table.get(c).copied())
+                        .unwrap_or(f64::NAN)
+                })
+                .collect()
+        }
+    })
+}
+
+/// A category's name, spelled as `interpret` spells it; `None` if missing.
+fn category_name(v: &Value<'_>) -> Option<String> {
+    match *v {
+        Value::Missing => None,
+        Value::Number(x) if x.is_nan() => None,
+        Value::Number(x) => Some(interpret_float_str(x)),
+        Value::Integer(n) => Some(n.to_string()),
+        Value::Text(s) => Some(s.trim_end_matches('\0').to_owned()),
+    }
+}
+
+/// A column's values as category codes (`u32::MAX` for missing), and the
+/// name of each code, in order of first appearance.
+fn categories(column: &Column<'_>) -> (Vec<u32>, Vec<String>) {
+    let mut ids: HashMap<String, u32> = HashMap::new();
+    let mut names = Vec::new();
+    let mut code = |name: Option<String>| -> u32 {
+        match name {
+            None => u32::MAX,
+            Some(name) => *ids.entry(name).or_insert_with_key(|k| {
+                names.push(k.clone());
+                names.len() as u32 - 1
+            }),
+        }
+    };
+    let codes = match column {
+        Column::Numbers(xs) => xs
+            .iter()
+            .map(|&x| code(category_name(&Value::Number(x))))
+            .collect(),
+        Column::Integers { values, missing } => values
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                if missing.is_some_and(|m| m[i]) {
+                    u32::MAX
+                } else {
+                    code(Some(n.to_string()))
+                }
+            })
+            .collect(),
+        Column::Texts(texts) => texts
+            .iter()
+            .map(|t| code(t.map(|s| s.trim_end_matches('\0').to_owned())))
+            .collect(),
+        Column::Values(values) => values.iter().map(|v| code(category_name(v))).collect(),
+        Column::Codes {
+            codes: raw,
+            categories,
+        } => {
+            let table: Vec<Option<String>> = categories.iter().map(category_name).collect();
+            raw.iter()
+                .map(|&c| {
+                    let name = usize::try_from(c)
+                        .ok()
+                        .and_then(|c| table.get(c).cloned())
+                        .flatten();
+                    code(name)
+                })
+                .collect()
+        }
+    };
+    (codes, names)
+}
+
+/// The bin of `x` given sorted cuts: 0 for NaN, else 1 + the number of cuts
+/// `<= x` (a value equal to a cut belongs to the upper bin).
+pub(crate) fn continuous_bin(cuts: &[f64], x: f64) -> usize {
+    if x.is_nan() {
+        0
+    } else {
+        cuts.partition_point(|&c| c <= x) + 1
+    }
+}
+
+/// A cut between two consecutive distinct values `lo < hi`, such that `lo`
+/// falls below it and `hi` at or above it.
+fn cut_between(lo: f64, hi: f64) -> f64 {
+    let mid = lo / 2.0 + hi / 2.0;
+    if mid.is_finite() && lo < mid && mid <= hi {
+        mid
+    } else if hi.is_finite() {
+        hi
+    } else {
+        lo.next_up()
+    }
+}
+
+/// Cut points that split the values into at most `max_bins` bins holding
+/// about the same number of rows. Values that occur often get a bin of
+/// their own; a value is never split across bins.
+pub(crate) fn quantile_cuts(values: &[f64], max_bins: usize) -> Vec<f64> {
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|x| !x.is_nan()).collect();
+    sorted.sort_by(f64::total_cmp);
+    // Distinct values and the number of rows below each.
+    let mut uniques: Vec<f64> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    for (i, &x) in sorted.iter().enumerate() {
+        // -0.0 and 0.0 are the same value to the cuts.
+        if uniques.last() != Some(&x) {
+            uniques.push(x);
+            starts.push(i);
+        }
+    }
+    if uniques.len() <= 1 || max_bins <= 1 {
+        return Vec::new();
+    }
+    if uniques.len() <= max_bins {
+        return uniques
+            .windows(2)
+            .map(|w| cut_between(w[0], w[1]))
+            .collect();
+    }
+    let n = sorted.len();
+    let mut cuts = Vec::with_capacity(max_bins - 1);
+    let mut last_unique = 0;
+    for b in 1..max_bins {
+        // The row at this quantile, and the distinct value it holds.
+        let rank = b * n / max_bins;
+        let u = starts.partition_point(|&s| s <= rank) - 1;
+        // Start the next bin at whichever end of that value's run of rows
+        // is nearer the quantile.
+        let end = starts.get(u + 1).copied().unwrap_or(n);
+        let u = if rank - starts[u] > (end - starts[u]) / 2 && u + 1 < uniques.len() {
+            u + 1
+        } else {
+            u
+        };
+        if u > last_unique {
+            cuts.push(cut_between(uniques[u - 1], uniques[u]));
+            last_unique = u;
+        }
+    }
+    cuts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn few_values_get_a_bin_each() {
+        let cuts = quantile_cuts(&[3.0, 1.0, 2.0, 2.0, f64::NAN, 1.0], 10);
+        assert_eq!(cuts, vec![1.5, 2.5]);
+        assert_eq!(continuous_bin(&cuts, 1.0), 1);
+        assert_eq!(continuous_bin(&cuts, 1.5), 2);
+        assert_eq!(continuous_bin(&cuts, 3.0), 3);
+        assert_eq!(continuous_bin(&cuts, f64::NAN), 0);
+    }
+
+    #[test]
+    fn many_values_are_split_evenly() {
+        let values: Vec<f64> = (0..1000).map(f64::from).collect();
+        let cuts = quantile_cuts(&values, 10);
+        assert_eq!(cuts.len(), 9);
+        let mut counts = [0usize; 12];
+        for &x in &values {
+            counts[continuous_bin(&cuts, x)] += 1;
+        }
+        assert!(counts[1..11].iter().all(|&c| c == 100), "{counts:?}");
+    }
+
+    #[test]
+    fn a_frequent_value_is_not_split() {
+        let mut values = vec![5.0; 500];
+        values.extend((0..500).map(f64::from));
+        let cuts = quantile_cuts(&values, 8);
+        assert!(cuts.windows(2).all(|w| w[0] < w[1]));
+        let fives = continuous_bin(&cuts, 5.0);
+        assert!(
+            values
+                .iter()
+                .filter(|&&x| continuous_bin(&cuts, x) == fives)
+                .count()
+                >= 500
+        );
+    }
+
+    #[test]
+    fn cuts_separate_extreme_values() {
+        for (lo, hi) in [
+            (f64::NEG_INFINITY, 0.0),
+            (0.0, f64::INFINITY),
+            (f64::MAX, f64::INFINITY),
+            (-f64::MAX, f64::MAX),
+            (1.0, 1.0f64.next_up()),
+        ] {
+            let c = cut_between(lo, hi);
+            assert!(lo < c && c <= hi, "{lo} {hi} -> {c}");
+        }
+    }
+
+    #[test]
+    fn nominal_categories_spell_like_interpret() {
+        let values = [
+            Value::Number(2.0),
+            Value::Integer(10),
+            Value::Missing,
+            Value::Text("a"),
+        ];
+        let f = bin_feature("x", &Column::Values(&values), FeatureKind::Nominal, 10).unwrap();
+        match &f.binning {
+            Binning::Nominal(c) => assert_eq!(c, &["10", "2", "a"]),
+            _ => unreachable!(),
+        }
+        assert_eq!(f.bins, vec![2, 1, 0, 3]);
+        assert_eq!(f.n_bins, 5);
+    }
+}

@@ -435,7 +435,7 @@ pub(crate) fn interpret_float_str(x: f64) -> String {
     }
 }
 
-fn parse_float(s: &str) -> Option<f64> {
+pub(crate) fn parse_float(s: &str) -> Option<f64> {
     let t = s.trim_end_matches('\0').trim();
     if let Ok(value) = t.parse::<f64>() {
         return Some(value);
