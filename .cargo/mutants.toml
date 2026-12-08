@@ -10,4 +10,5 @@ exclude_re = [
     "binned_uses_threads", # parallel or sequential binned scoring
     "Cuts::bucket",       # any monotonic bucketing gives the same counts
     "Cuts::scan_linearly", # linear scan or binary search within a bucket
+    "with_row_buffer",    # which buffer size holds a row's bins
 ]

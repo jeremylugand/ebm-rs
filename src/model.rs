@@ -185,19 +185,26 @@ impl Explanation {
     }
 }
 
+/// The maps categories are looked up in, once per value scored. foldhash is
+/// several times faster than the default SipHash here (measured on 2M lookups:
+/// text 19 → 8 ms, integers 15 → 3 ms, floats 13 → 2.5 ms). SipHash's
+/// resistance to collision attacks isn't needed: the keys come from the model
+/// file, and the data being scored only looks keys up.
+pub(crate) type FastMap<K, V> = HashMap<K, V, foldhash::fast::FixedState>;
+
 #[derive(Debug, Clone)]
 pub(crate) enum Binning {
     Continuous {
         cuts: Cuts,
     },
     Categorical {
-        lookup: HashMap<String, usize>,
+        lookup: FastMap<String, usize>,
         /// Categories spelled the way interpret writes a float, keyed by that
         /// float's bits, so numeric input needs no string formatting.
-        numeric: HashMap<u64, usize>,
+        numeric: FastMap<u64, usize>,
         /// Categories spelled the way interpret writes an integer (its exact
         /// digits), keyed by that integer.
-        integers: HashMap<i128, usize>,
+        integers: FastMap<i128, usize>,
         /// The category labels of each bin, in bin order: `categories[i]`
         /// holds the labels of bin `i + 1`, as listed in the model file.
         /// Boxed: only read for display and writing, so `Binning`, which
@@ -370,7 +377,7 @@ impl Cuts {
 
 #[inline]
 pub(crate) fn categorical_text_bin(
-    lookup: &HashMap<String, usize>,
+    lookup: &FastMap<String, usize>,
     text: &str,
     unknown: usize,
 ) -> usize {
@@ -502,6 +509,39 @@ pub(crate) struct TermMeta {
 
 /// Rows with at most this many bin slots are binned into a stack buffer.
 const STACK_SLOTS: usize = 256;
+
+/// Pass `fill`'s `n` bin indexes to `f`, in the smallest stack buffer that
+/// holds them (zeroing the buffer is a good part of a small model's time per
+/// row: 80 → 63 ns for a 5-feature model with 32 entries instead of 256),
+/// or on the heap past [`STACK_SLOTS`]. Only affects speed.
+#[inline(always)]
+fn with_row_buffer<T>(
+    n: usize,
+    fill: impl FnOnce(&mut [usize]),
+    f: impl FnOnce(&[usize]) -> T,
+) -> T {
+    #[inline(always)]
+    fn on_stack<const N: usize, T>(
+        n: usize,
+        fill: impl FnOnce(&mut [usize]),
+        f: impl FnOnce(&[usize]) -> T,
+    ) -> T {
+        let mut buf = [0usize; N];
+        fill(&mut buf[..n]);
+        f(&buf[..n])
+    }
+    if n <= 32 {
+        on_stack::<32, T>(n, fill, f)
+    } else if n <= 64 {
+        on_stack::<64, T>(n, fill, f)
+    } else if n <= STACK_SLOTS {
+        on_stack::<STACK_SLOTS, T>(n, fill, f)
+    } else {
+        let mut buf = vec![0usize; n];
+        fill(&mut buf);
+        f(&buf)
+    }
+}
 
 /// An Explainable Boosting Machine loaded from `interpret`'s JSON export.
 #[derive(Debug, Clone)]
@@ -766,16 +806,7 @@ impl Ebm {
                 bins[slot] = self.features[fi].levels[level].bin(row[fi]);
             }
         };
-        let n = self.slots.len();
-        if n <= STACK_SLOTS {
-            let mut buf = [0usize; STACK_SLOTS];
-            fill(&mut buf[..n]);
-            f(&buf[..n])
-        } else {
-            let mut buf = vec![0usize; n];
-            fill(&mut buf);
-            f(&buf)
-        }
+        with_row_buffer(self.slots.len(), fill, f)
     }
 
     fn term_offset(term: &Term, bins: &[usize]) -> usize {
@@ -917,7 +948,7 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
             .ok_or_else(|| Error::Format(format!("feature '{}' has no categories", raw.name)))?;
         cats.into_iter()
             .map(|level| {
-                let mut lookup = HashMap::new();
+                let mut lookup = FastMap::default();
                 for (i, entry) in level.iter().enumerate() {
                     let names = match entry {
                         CategoryEntry::One(s) => std::slice::from_ref(s),
