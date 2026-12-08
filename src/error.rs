@@ -73,7 +73,7 @@ pub enum Error {
     },
 
     /// An Arrow record batch has no column for one of the model's features
-    /// (see [`Ebm::with_arrow_columns`](crate::Ebm::with_arrow_columns)).
+    /// (see `Ebm::with_arrow_columns`, feature `arrow`).
     #[error("input has no column named '{0}'")]
     MissingColumn(String),
 
