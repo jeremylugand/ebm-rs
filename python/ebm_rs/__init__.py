@@ -9,6 +9,14 @@ Train with `interpret`, then score with ebm-rs::
     p = model.predict_proba_one({"age": 42, "color": "blue"})
 
 Results match interpret's to floating-point rounding.
+
+Models can also be inspected, edited and saved back in interpret's format::
+
+    model = Ebm.load("model.json", keep_all_fields=True)
+    scores = model.term_scores("age").copy()
+    scores[1:3] = 0.0
+    model.set_term_scores("age", scores)
+    model.save("edited.json")  # same format as interpret's to_json
 """
 
 from __future__ import annotations
@@ -67,19 +75,44 @@ class Ebm:
     # ---- loading ----------------------------------------------------------
 
     @classmethod
-    def load(cls, path: str | os.PathLike[str]) -> Ebm:
-        """Load a model saved with interpret's ``ebm.to_json(path)``."""
-        return cls(_Model.from_json_path(os.fspath(path)))
+    def load(cls, path: str | os.PathLike[str], *, keep_all_fields: bool = False) -> Ebm:
+        """Load a model saved with interpret's ``ebm.to_json(path)``.
+
+        By default only what scoring needs is kept. With ``keep_all_fields``,
+        everything else in the file (bagged scores, standard deviations, bin
+        weights, histograms, ...) is kept too, so that :meth:`save` writes it
+        back and :meth:`standard_deviations` and :meth:`bin_weights` return it.
+        """
+        return cls(_Model.from_json_path(os.fspath(path), keep_all_fields))
 
     @classmethod
-    def from_json(cls, json_str: str) -> Ebm:
-        """Load a model from a JSON string in interpret's ``to_json`` format."""
-        return cls(_Model.from_json_str(json_str))
+    def from_json(cls, json_str: str, *, keep_all_fields: bool = False) -> Ebm:
+        """Load a model from a JSON string in interpret's ``to_json`` format.
+        See :meth:`load` for ``keep_all_fields``."""
+        return cls(_Model.from_json_str(json_str, keep_all_fields))
 
     @classmethod
-    def from_interpret(cls, ebm: Any) -> Ebm:
-        """Convert a fitted interpret ``ExplainableBoosting*`` model."""
-        return cls.from_json(json.dumps(ebm.to_jsonable(detail="minimal")))
+    def from_interpret(cls, ebm: Any, *, keep_all_fields: bool = False) -> Ebm:
+        """Convert a fitted interpret ``ExplainableBoosting*`` model.
+        See :meth:`load` for ``keep_all_fields``."""
+        detail = "all" if keep_all_fields else "minimal"
+        return cls.from_json(
+            json.dumps(ebm.to_jsonable(detail=detail)), keep_all_fields=keep_all_fields
+        )
+
+    # ---- saving -----------------------------------------------------------
+
+    def to_json(self) -> str:
+        """The model in interpret's JSON format, edits included."""
+        return self._model.to_json_str()
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write the model in interpret's JSON format, edits included.
+
+        Edited terms are written consistently: every bag holds the edited
+        scores and their standard deviations are zero.
+        """
+        self._model.save(os.fspath(path))
 
     # ---- metadata ---------------------------------------------------------
 
@@ -112,7 +145,88 @@ class Ebm:
 
     @property
     def intercept(self) -> np.ndarray:
+        """The intercept: one value per score (one per class for multiclass)."""
         return np.asarray(self._model.intercept)
+
+    # ---- reading and editing ----------------------------------------------
+
+    @property
+    def bins(self) -> list[list[np.ndarray | dict[str, int]]]:
+        """Each feature's binnings, one per level, as interpret's ``bins_``:
+        the cut points of a continuous feature, or a dict from category to
+        bin index for a nominal or ordinal one. Bin 0 holds missing values
+        and the last bin unknown ones."""
+        return self._model.bins
+
+    @property
+    def term_features(self) -> list[tuple[int, ...]]:
+        """The feature indexes of each term, as interpret's ``term_features_``."""
+        return [tuple(t) for t in self._model.term_features]
+
+    @property
+    def term_binning_levels(self) -> list[tuple[int, ...]]:
+        """The binning level (index into :attr:`bins`) each axis of each term uses."""
+        return [tuple(t) for t in self._model.term_binning_levels]
+
+    def term_scores(self, term: int | str) -> np.ndarray:
+        """A term's score table, by index or name, shaped as interpret's
+        ``term_scores_[term]``: one axis per feature (missing bin first,
+        unknown bin last), plus a class axis for multiclass models.
+
+        The array is a read-only copy: change a ``.copy()`` and pass it to
+        :meth:`set_term_scores`.
+        """
+        return _read_only(self._model.term_scores(self._term_index(term)))
+
+    def set_term_scores(self, term: int | str, scores: Any) -> None:
+        """Replace a term's score table (by index or name) with an array of
+        the same shape as :meth:`term_scores`. Zeros remove the term's effect.
+
+        Edits are atomic: a batch scoring in another thread uses the model as
+        it was when the batch started.
+        """
+        index = self._term_index(term)
+        self._model.set_term_scores(index, np.asarray(scores, dtype=np.float64))
+
+    def set_intercept(self, values: float | Any) -> None:
+        """Replace the intercept: a number, or one value per class for multiclass."""
+        arr = np.asarray(values, dtype=np.float64)
+        if arr.ndim > 1:
+            raise ValueError(f"the intercept must be 1-D, got shape {arr.shape}")
+        self._model.set_intercept(arr.reshape(-1).tolist())
+
+    def standard_deviations(self, term: int | str) -> np.ndarray | None:
+        """A term's standard deviations across bags, shaped as
+        :meth:`term_scores`, as interpret's ``standard_deviations_[term]``.
+        ``None`` unless the model was loaded with ``keep_all_fields=True``
+        (and the file has them). Zero after an edit."""
+        arr = self._model.standard_deviations(self._term_index(term))
+        return None if arr is None else _read_only(arr)
+
+    def bin_weights(self, term: int | str) -> np.ndarray | None:
+        """The total weight of the training samples in each bin of a term,
+        as interpret's ``bin_weights_[term]`` (no class axis). ``None``
+        unless the model was loaded with ``keep_all_fields=True`` (and the
+        file has them). Edits don't change them."""
+        arr = self._model.bin_weights(self._term_index(term))
+        return None if arr is None else _read_only(arr)
+
+    def _term_index(self, term: int | str) -> int:
+        names = self.term_names
+        if isinstance(term, str):
+            matches = [i for i, name in enumerate(names) if name == term]
+            if not matches:
+                raise KeyError(f"the model has no term named {term!r}")
+            if len(matches) > 1:
+                raise ValueError(f"more than one term is named {term!r}; pass its index")
+            return matches[0]
+        if isinstance(term, (bool, np.bool_)) or not isinstance(term, (int, np.integer)):
+            raise TypeError(f"term must be an index or a name, got {type(term).__name__}")
+        n = len(names)
+        index = int(term)
+        if not -n <= index < n:
+            raise IndexError(f"term index {index} is out of range for a model with {n} terms")
+        return index + n if index < 0 else index
 
     def __repr__(self) -> str:
         return (
@@ -317,6 +431,11 @@ class Ebm:
 
 
 _I64_MAX = np.iinfo(np.int64).max
+
+
+def _read_only(array: np.ndarray) -> np.ndarray:
+    array.flags.writeable = False
+    return array
 
 
 def _aligned(array: np.ndarray) -> np.ndarray:
