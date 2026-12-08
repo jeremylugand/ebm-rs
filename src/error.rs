@@ -86,6 +86,24 @@ pub enum Error {
         n_terms: usize,
     },
 
+    /// An Arrow record batch has no column for one of the model's features
+    /// (see `Ebm::with_arrow_columns`, feature `arrow`).
+    #[error("input has no column named '{0}'")]
+    MissingColumn(String),
+
+    /// An Arrow record batch has several columns with a feature's name.
+    #[error("input has more than one column named '{0}'")]
+    DuplicateColumn(String),
+
+    /// An Arrow column's type or values can't be read as feature values.
+    #[error("column '{name}': {reason}")]
+    UnsupportedColumn {
+        /// The column's name.
+        name: String,
+        /// Why it can't be read.
+        reason: String,
+    },
+
     /// The batch output is too large to allocate.
     #[error("prediction output is too large to allocate")]
     OutputTooLarge,

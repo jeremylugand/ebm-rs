@@ -144,6 +144,27 @@ the binned rows 2.8 ms and one term's contributions 0.14 ms, against 13 ms for
 `decision_function_batch_par`. These methods use every core for large batches when the
 `parallel` feature is on.
 
+### Arrow
+
+With the `arrow` feature, read the feature columns from an Arrow `RecordBatch` (from
+arrow-rs, Polars, DataFusion, Parquet files, ...), matched by name, then pass them to any
+batch method:
+
+```toml
+ebm = { version = "0.4", features = ["arrow"] }
+```
+
+```rust
+let proba = model.with_arrow_columns(&record_batch, |columns| {
+    model.predict_proba_batch_par(columns)
+})?;
+```
+
+Numbers, booleans, integers of any width (kept exact), text, decimals and dictionary
+columns are supported, with nulls as missing values: the same conversions the Python
+package applies to polars and pyarrow tables. The batch must come from the
+`arrow-array` version this crate depends on (60).
+
 ## How it works
 
 A trained EBM is a set of lookup tables:

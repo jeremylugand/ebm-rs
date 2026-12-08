@@ -13,16 +13,9 @@
 //!
 //! Batch scoring releases the GIL.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
-use arrow_array::cast::AsArray;
-use arrow_array::types::{
-    Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, Float64Type,
-    Int32Type, Int64Type, UInt64Type,
-};
-use arrow_array::{Array, ArrayRef, LargeStringArray, RecordBatch};
-use arrow_schema::{DataType, Schema};
+use arrow_array::RecordBatch;
 use ebm::{ClassLabel, Column, Ebm, FeatureKind, Link, Prediction, Task, Value};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
@@ -619,240 +612,18 @@ fn parse_spec<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Spec<'py>> {
     Err(PyTypeError::new_err("column spec must be a tuple"))
 }
 
-/// An Arrow column converted to something a `Column` can borrow.
-enum ArrowCol<'a> {
-    Numbers(Cow<'a, [f64]>),
-    Integers(Cow<'a, [i64]>, Option<Vec<bool>>),
-    Values(Vec<Value<'a>>),
-    Texts(Vec<Option<&'a str>>),
-    Codes(Vec<i32>, Vec<Value<'a>>),
-}
-
-impl ArrowCol<'_> {
-    fn as_column(&self) -> Column<'_> {
-        match self {
-            ArrowCol::Numbers(v) => Column::Numbers(v),
-            ArrowCol::Integers(values, missing) => Column::Integers {
-                values,
-                missing: missing.as_deref(),
-            },
-            ArrowCol::Values(v) => Column::Values(v),
-            ArrowCol::Texts(v) => Column::Texts(v),
-            ArrowCol::Codes(codes, categories) => Column::Codes { codes, categories },
-        }
-    }
-}
-
-/// Text and binary Arrow arrays as text; binary values must be ASCII, as for
-/// Python bytes. `None` if the array holds neither.
-fn arrow_strings(arr: &dyn Array) -> Option<Result<Vec<Option<&str>>, String>> {
-    fn ascii(b: Option<&[u8]>) -> Result<Option<&str>, String> {
-        b.map(|b| match std::str::from_utf8(b) {
-            Ok(s) if s.is_ascii() => Ok(s),
-            _ => Err("binary values must be ASCII, as for Python bytes".to_string()),
-        })
-        .transpose()
-    }
-    Some(match arr.data_type() {
-        DataType::Utf8 => Ok(arr.as_string::<i32>().iter().collect()),
-        DataType::LargeUtf8 => Ok(arr.as_string::<i64>().iter().collect()),
-        DataType::Utf8View => Ok(arr.as_string_view().iter().collect()),
-        DataType::Binary => arr.as_binary::<i32>().iter().map(ascii).collect(),
-        DataType::LargeBinary => arr.as_binary::<i64>().iter().map(ascii).collect(),
-        DataType::BinaryView => arr.as_binary_view().iter().map(ascii).collect(),
-        _ => return None,
-    })
-}
-
-fn arrow_numbers(arr: &dyn Array) -> Result<Cow<'_, [f64]>, String> {
-    if let DataType::Float64 = arr.data_type() {
-        let a = arr.as_primitive::<Float64Type>();
-        if a.null_count() == 0 {
-            return Ok(Cow::Borrowed(a.values()));
-        }
-    }
-    let cast = arrow_cast::cast(arr, &DataType::Float64).map_err(|e| e.to_string())?;
-    let a = cast.as_primitive::<Float64Type>();
-    Ok(Cow::Owned(
-        (0..a.len())
-            .map(|i| if a.is_null(i) { f64::NAN } else { a.value(i) })
-            .collect(),
-    ))
-}
-
-/// An integer Arrow array as an i64 column, with missing flags if it has nulls.
-fn arrow_integers(arr: &dyn Array) -> Result<ArrowCol<'_>, String> {
-    let missing = (arr.null_count() > 0).then(|| (0..arr.len()).map(|i| arr.is_null(i)).collect());
-    if let DataType::Int64 = arr.data_type() {
-        return Ok(ArrowCol::Integers(
-            Cow::Borrowed(arr.as_primitive::<Int64Type>().values()),
-            missing,
-        ));
-    }
-    let cast = arrow_cast::cast(arr, &DataType::Int64).map_err(|e| e.to_string())?;
-    let values = cast.as_primitive::<Int64Type>().values().to_vec();
-    Ok(ArrowCol::Integers(Cow::Owned(values), missing))
-}
-
-/// An integer Arrow array (any width, signed or not) as exact values.
-fn arrow_integer_values(arr: &dyn Array) -> Result<Vec<Value<'static>>, String> {
-    let exact = |v: Option<i128>| v.map_or(Value::Missing, Value::Integer);
-    if let DataType::UInt64 = arr.data_type() {
-        let a = arr.as_primitive::<UInt64Type>();
-        return Ok(a.iter().map(|v| exact(v.map(i128::from))).collect());
-    }
-    let cast = arrow_cast::cast(arr, &DataType::Int64).map_err(|e| e.to_string())?;
-    let a = cast.as_primitive::<Int64Type>();
-    Ok(a.iter().map(|v| exact(v.map(i128::from))).collect())
-}
-
-/// Preserve the scale and exact digits that Python's Decimal exposes to the scorer.
-fn arrow_decimal_strings<T: DecimalType>(arr: &dyn Array, scale: i8) -> ArrayRef {
-    let array = arr.as_primitive::<T>();
-    let strings: LargeStringArray = array
-        .iter()
-        .map(|value| {
-            value.map(|value| {
-                if (0..=6).contains(&scale) {
-                    return T::format_decimal(value, 0, scale);
-                }
-                let unscaled = T::format_decimal(value, 0, 0);
-                let (sign, digits) = unscaled
-                    .strip_prefix('-')
-                    .map_or(("", unscaled.as_str()), |text| ("-", text));
-                let exponent = digits.len() as i32 - 1 - i32::from(scale);
-                if scale >= 0 && exponent >= -6 {
-                    T::format_decimal(value, 0, scale)
-                } else {
-                    let (first, rest) = digits.split_at(1);
-                    let dot = if rest.is_empty() { "" } else { "." };
-                    format!("{sign}{first}{dot}{rest}E{exponent:+}")
-                }
-            })
-        })
-        .collect();
-    Arc::new(strings)
-}
-
-fn normalize_arrow_decimals(arr: &dyn Array) -> Option<ArrayRef> {
-    Some(match arr.data_type() {
-        DataType::Decimal32(_, scale) => arrow_decimal_strings::<Decimal32Type>(arr, *scale),
-        DataType::Decimal64(_, scale) => arrow_decimal_strings::<Decimal64Type>(arr, *scale),
-        DataType::Decimal128(_, scale) => arrow_decimal_strings::<Decimal128Type>(arr, *scale),
-        DataType::Decimal256(_, scale) => arrow_decimal_strings::<Decimal256Type>(arr, *scale),
-        DataType::Dictionary(_, value_type) if value_type.is_decimal() => {
-            let dict = arr.as_any_dictionary();
-            dict.with_values(normalize_arrow_decimals(dict.values().as_ref())?)
-        }
-        _ => return None,
-    })
-}
-
-fn convert_arrow<'a>(name: &str, arr: &'a ArrayRef) -> Result<ArrowCol<'a>, String> {
-    let arr = arr.as_ref();
-    if let Some(texts) = arrow_strings(arr) {
-        return Ok(ArrowCol::Texts(
-            texts.map_err(|e| format!("column '{name}': {e}"))?,
-        ));
-    }
-    match arr.data_type() {
-        DataType::Dictionary(_, value_type) => {
-            let dict = arr.as_any_dictionary();
-            let keys =
-                arrow_cast::cast(dict.keys(), &DataType::Int32).map_err(|e| e.to_string())?;
-            let keys = keys.as_primitive::<Int32Type>();
-            let codes = (0..keys.len())
-                .map(|i| if keys.is_null(i) { -1 } else { keys.value(i) })
-                .collect();
-            let values = dict.values().as_ref();
-            let categories = if let Some(texts) = arrow_strings(values) {
-                texts
-                    .map_err(|e| format!("column '{name}': {e}"))?
-                    .into_iter()
-                    .map(|t| t.map_or(Value::Missing, Value::Text))
-                    .collect()
-            } else if value_type.is_integer() {
-                arrow_integer_values(values)?
-            } else if matches!(value_type.as_ref(), DataType::Null) {
-                vec![Value::Missing; values.len()]
-            } else if value_type.is_numeric() || matches!(value_type.as_ref(), DataType::Boolean) {
-                arrow_numbers(values)?
-                    .iter()
-                    .map(|&x| Value::Number(x))
-                    .collect()
-            } else {
-                return Err(format!(
-                    "column '{name}': unsupported dictionary values of type {value_type}"
-                ));
-            };
-            Ok(ArrowCol::Codes(codes, categories))
-        }
-        DataType::Null => Ok(ArrowCol::Numbers(Cow::Owned(vec![f64::NAN; arr.len()]))),
-        DataType::UInt64 => {
-            // Values past i64::MAX can't go in an i64 column: keep them exact as values.
-            let a = arr.as_primitive::<UInt64Type>();
-            if a.iter().flatten().all(|v| i64::try_from(v).is_ok()) {
-                arrow_integers(arr)
-            } else {
-                Ok(ArrowCol::Values(arrow_integer_values(arr)?))
-            }
-        }
-        dt if dt.is_integer() => arrow_integers(arr),
-        dt if dt.is_numeric() || matches!(dt, DataType::Boolean) => {
-            Ok(ArrowCol::Numbers(arrow_numbers(arr)?))
-        }
-        dt => Err(format!("column '{name}': unsupported type {dt}")),
-    }
-}
-
-fn arrow_feature_indexes<'a>(
-    schema: &Schema,
-    names: impl Iterator<Item = &'a str>,
-) -> Result<Vec<usize>, String> {
-    names
-        .map(|name| {
-            let mut matches = schema
-                .fields()
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.name() == name);
-            let (index, _) = matches
-                .next()
-                .ok_or_else(|| format!("input has no column named '{name}'"))?;
-            if matches.next().is_some() {
-                return Err(format!("input has more than one column named '{name}'"));
-            }
-            Ok(index)
-        })
-        .collect()
-}
-
-/// Score one record batch with feature columns selected by the stream schema.
+/// Score one record batch, with feature columns matched by name.
 fn score_record_batch(
     model: &Model,
     op: Op,
     batch: &RecordBatch,
-    indexes: &[usize],
     parallel: bool,
 ) -> Result<Output, String> {
-    let normalized: Vec<_> = indexes
-        .iter()
-        .map(|&idx| normalize_arrow_decimals(batch.column(idx).as_ref()))
-        .collect();
-    let cols = indexes
-        .iter()
-        .zip(&normalized)
-        .zip(model.inner.feature_names())
-        .map(|((&idx, normalized), name)| {
-            convert_arrow(
-                name,
-                normalized.as_ref().unwrap_or_else(|| batch.column(idx)),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let columns: Vec<Column> = cols.iter().map(ArrowCol::as_column).collect();
     model
-        .run(op, &columns, parallel, batch.num_rows())
+        .inner
+        .with_arrow_columns(batch, |columns| {
+            model.run(op, columns, parallel, batch.num_rows())
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -1092,14 +863,13 @@ impl Model {
         let n: usize = batches.iter().map(RecordBatch::num_rows).sum();
         let out = py
             .detach(|| {
-                let indexes = arrow_feature_indexes(&schema, self.inner.feature_names())?;
                 if batches.is_empty() {
                     batches.push(RecordBatch::new_empty(schema));
                 }
                 let mut floats = Vec::new();
                 let mut classes = Vec::new();
                 for batch in &batches {
-                    match score_record_batch(self, op, batch, &indexes, parallel)? {
+                    match score_record_batch(self, op, batch, parallel)? {
                         Output::Floats(v) => floats.extend(v),
                         Output::Classes(v) => classes.extend(v),
                     }

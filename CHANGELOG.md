@@ -43,6 +43,14 @@ All notable changes to this project are listed here. The format follows
   2.8 ms against 13 ms for `decision_function_batch_par`.
 - `Error::BinnedMismatch`, for binned data scored by a model with a different
   binning, and `Error::NoSuchTerm`.
+- Rust: feature `arrow` and `Ebm::with_arrow_columns`, which reads the
+  feature columns of an Arrow `RecordBatch` (arrow-array 60), matched by name,
+  and passes them to a closure, typically a batch method. It applies the
+  conversions the Python package uses for polars and pyarrow tables (exact
+  integers, decimals as `Decimal` text, dictionaries binned once per
+  category, nulls as missing), which now live in the crate. New errors:
+  `Error::MissingColumn`, `Error::DuplicateColumn`,
+  `Error::UnsupportedColumn`.
 
 ### Changed
 

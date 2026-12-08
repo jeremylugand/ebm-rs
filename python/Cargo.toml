@@ -12,9 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 arrow-array = "60"
-arrow-cast = "60"
-arrow-schema = "60"
-ebm = { path = "..", features = ["parallel"] }
+ebm = { path = "..", features = ["arrow", "parallel"] }
 numpy = "0.30.0"
 pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
 pyo3-arrow = { version = "0.21.0", default-features = false }
