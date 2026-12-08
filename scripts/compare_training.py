@@ -1,8 +1,9 @@
 """Compare training in ebm-rs (`ebm::train`) with interpret: accuracy and time.
 
-Both libraries train on the same rows with their defaults, main effects only
-(ebm-rs has no interactions yet), on every core: interpret with `n_jobs=-1`,
-ebm-rs with one thread per core (rayon's default).
+Both libraries train on the same rows with their defaults (pairs included:
+`interactions="3x"` for classifiers, `"5x"` for regressors; `--interactions 0`
+for main effects only), on every core: interpret with `n_jobs=-1`, ebm-rs
+with one thread per core (rayon's default).
 
 - **Public datasets** (default): split 80/20; both train on the same 80% and
   are scored on the same 20%. Prints accuracy and training time.
@@ -14,7 +15,8 @@ runs: `fit()` for interpret, which includes binning its DataFrame; for
 ebm-rs, `EbmTrainer::fit` as timed by the `train_json` example, which
 includes binning the columns but not reading the JSON dataset.
 
-    .venv/bin/python scripts/compare_training.py [--bags N] [--repeat N] [--only NAME ...]
+    .venv/bin/python scripts/compare_training.py [--bags N] [--interactions N|Nx]
+        [--repeat N] [--only NAME ...]
     .venv/bin/python scripts/compare_training.py --scaling [--sizes 10000 100000 ...]
 """
 
@@ -30,6 +32,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -106,10 +109,23 @@ def markdown(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def train_interpret(X, y, task: str, bags: int | None, repeat: int):
-    kwargs = {"interactions": 0, "n_jobs": -1}
+def interpret_interactions(pairs: str) -> int | str:
+    return pairs if pairs.endswith("x") else int(pairs)
+
+
+class Settings(NamedTuple):
+    bags: int | None
+    interactions: str | None
+    repeat: int
+
+
+def train_interpret(X, y, task: str, settings: Settings):
+    bags, pairs, repeat = settings
+    kwargs = {"n_jobs": -1}
     if bags is not None:
         kwargs["outer_bags"] = bags
+    if pairs is not None:
+        kwargs["interactions"] = interpret_interactions(pairs)
     cls = ExplainableBoostingRegressor if task == "regression" else ExplainableBoostingClassifier
     times = []
     for _ in range(repeat):
@@ -119,7 +135,8 @@ def train_interpret(X, y, task: str, bags: int | None, repeat: int):
     return model, statistics.median(times)
 
 
-def train_rust(X, y, task: str, bags: int | None, repeat: int):
+def train_rust(X, y, task: str, settings: Settings):
+    bags, pairs, repeat = settings
     with tempfile.TemporaryDirectory() as tmp:
         data = Path(tmp) / "data.json"
         model = Path(tmp) / "model.json"
@@ -131,8 +148,9 @@ def train_rust(X, y, task: str, bags: int | None, repeat: int):
         }
         data.write_text(json.dumps(doc))
         cmd = [str(EXE), str(data), str(model)]
-        if bags is not None:
-            cmd.append(str(bags))
+        cmd.append(str(bags or 14))
+        if pairs is not None:
+            cmd.append(pairs)
         times = []
         for _ in range(repeat):
             run = subprocess.run(cmd, check=True, capture_output=True, text=True)  # noqa: S603
@@ -159,7 +177,7 @@ def speedup(ref_time: float, rust_time: float) -> str:
     return f"{ratio:.1f}x faster" if ratio >= 1 else f"{1 / ratio:.1f}x slower"
 
 
-def compare_datasets(names: list[str], bags: int | None, repeat: int) -> None:
+def compare_datasets(names: list[str], settings: Settings) -> None:
     accuracy_rows, time_rows = [], []
     for name in names:
         X, y, task = load(name)
@@ -167,8 +185,8 @@ def compare_datasets(names: list[str], bags: int | None, repeat: int) -> None:
         X_train, X_test, y_train, y_test = train_test_split(
             X, y, test_size=0.2, random_state=0, stratify=stratify
         )
-        ref, ref_time = train_interpret(X_train, y_train, task, bags, repeat)
-        rust, rust_time = train_rust(X_train, y_train, task, bags, repeat)
+        ref, ref_time = train_interpret(X_train, y_train, task, settings)
+        rust, rust_time = train_rust(X_train, y_train, task, settings)
         if task == "regression":
             ref_out, rust_out = ref.predict(X_test), rust.predict(X_test)
         else:
@@ -200,12 +218,12 @@ def compare_datasets(names: list[str], bags: int | None, repeat: int) -> None:
     print(markdown(time_rows))
 
 
-def compare_scaling(sizes: list[int], bags: int | None, repeat: int) -> None:
+def compare_scaling(sizes: list[int], settings: Settings) -> None:
     rows = []
     for n in sizes:
         X, y, task = synthetic(n)
-        _, ref_time = train_interpret(X, y, task, bags, repeat)
-        _, rust_time = train_rust(X, y, task, bags, repeat)
+        _, ref_time = train_interpret(X, y, task, settings)
+        _, rust_time = train_rust(X, y, task, settings)
         rows.append(
             {
                 "rows": f"{n:,}",
@@ -222,6 +240,9 @@ def compare_scaling(sizes: list[int], bags: int | None, repeat: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--bags", type=int, default=None, help="outer bags (default 14)")
+    parser.add_argument(
+        "--interactions", default=None, help="pairs: N or Nx (default: each library's)"
+    )
     parser.add_argument("--repeat", type=int, default=1, help="runs per timing (median)")
     parser.add_argument("--only", nargs="*", default=DATASETS)
     parser.add_argument("--scaling", action="store_true", help="time synthetic data instead")
@@ -230,11 +251,16 @@ def main() -> None:
 
     # Build once, so no timing includes compiling.
     subprocess.run(BUILD, check=True, cwd=ROOT)  # noqa: S603
-    print(f"{os.cpu_count()} cores; outer bags: {args.bags or 14}; repeat: {args.repeat}\n")
+    pairs = args.interactions or "defaults (3x / 5x)"
+    print(
+        f"{os.cpu_count()} cores; outer bags: {args.bags or 14}; interactions: {pairs}; "
+        f"repeat: {args.repeat}\n"
+    )
+    settings = Settings(args.bags, args.interactions, args.repeat)
     if args.scaling:
-        compare_scaling(args.sizes, args.bags, args.repeat)
+        compare_scaling(args.sizes, settings)
     else:
-        compare_datasets(args.only, args.bags, args.repeat)
+        compare_datasets(args.only, settings)
 
 
 if __name__ == "__main__":

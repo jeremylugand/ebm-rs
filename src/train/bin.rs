@@ -27,9 +27,30 @@ pub(crate) struct BinnedFeature {
     pub n_bins: usize,
     /// One bin index per row.
     pub bins: Vec<u32>,
+    /// The coarser binning of interaction terms (`max_interaction_bins`),
+    /// for a continuous feature when interactions are trained. Nominal
+    /// features keep their categories in interactions.
+    pub pair: Option<PairLevel>,
+}
+
+/// A continuous feature's binning in interaction terms.
+#[derive(Debug, Clone)]
+pub(crate) struct PairLevel {
+    pub cuts: Vec<f64>,
+    pub n_bins: usize,
+    pub bins: Vec<u32>,
 }
 
 impl BinnedFeature {
+    /// The bins of every row and their number, in one-feature terms or
+    /// (with `pair`) in interactions.
+    pub fn level(&self, pair: bool) -> (&[u32], usize) {
+        match (&self.pair, pair) {
+            (Some(level), true) => (&level.bins, level.n_bins),
+            _ => (&self.bins, self.n_bins),
+        }
+    }
+
     pub fn is_nominal(&self) -> bool {
         matches!(self.binning, Binning::Nominal(_))
     }
@@ -63,25 +84,40 @@ pub(crate) fn default_kind(column: &Column<'_>) -> FeatureKind {
 }
 
 /// Bin one column.
+/// Bin one column; with `max_interaction_bins`, a continuous feature also
+/// gets the coarser binning of interactions.
 pub(crate) fn bin_feature(
     name: &str,
     column: &Column<'_>,
     kind: FeatureKind,
     max_bins: usize,
+    max_interaction_bins: Option<usize>,
 ) -> Result<BinnedFeature> {
     match kind {
         FeatureKind::Continuous => {
             let values = numbers(name, column)?;
+            let bin_all = |cuts: &[f64]| -> Vec<u32> {
+                values
+                    .iter()
+                    .map(|&x| continuous_bin(cuts, x) as u32)
+                    .collect()
+            };
             let cuts = quantile_cuts(&values, max_bins);
-            let bins = values
-                .iter()
-                .map(|&x| continuous_bin(&cuts, x) as u32)
-                .collect();
+            let bins = bin_all(&cuts);
+            let pair = max_interaction_bins.map(|max| {
+                let cuts = quantile_cuts(&values, max);
+                PairLevel {
+                    n_bins: cuts.len() + 3,
+                    bins: bin_all(&cuts),
+                    cuts,
+                }
+            });
             Ok(BinnedFeature {
                 name: name.to_owned(),
                 n_bins: cuts.len() + 3,
                 binning: Binning::Continuous(cuts),
                 bins,
+                pair,
             })
         }
         FeatureKind::Nominal => {
@@ -108,6 +144,7 @@ pub(crate) fn bin_feature(
                 n_bins: categories.len() + 2,
                 binning: Binning::Nominal(categories),
                 bins,
+                pair: None,
             })
         }
         FeatureKind::Ordinal => Err(Error::Training(format!(
@@ -367,7 +404,14 @@ mod tests {
             Value::Missing,
             Value::Text("a"),
         ];
-        let f = bin_feature("x", &Column::Values(&values), FeatureKind::Nominal, 10).unwrap();
+        let f = bin_feature(
+            "x",
+            &Column::Values(&values),
+            FeatureKind::Nominal,
+            10,
+            None,
+        )
+        .unwrap();
         match &f.binning {
             Binning::Nominal(c) => assert_eq!(c, &["10", "2", "a"]),
             _ => unreachable!(),

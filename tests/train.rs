@@ -377,3 +377,82 @@ fn tiny_and_degenerate_data_train() {
     let p = model.predict_proba_batch(&cols).unwrap();
     assert!(p.iter().all(|p| p.is_finite()));
 }
+
+/// `y = sign(a * b)`: a pure interaction, which main effects cannot fit.
+fn checkerboard(n: usize, seed: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut rng = Lcg(seed);
+    let (mut a, mut b, mut c, mut y) = (vec![], vec![], vec![], vec![]);
+    for _ in 0..n {
+        let (x1, x2) = (rng.next() * 2.0 - 1.0, rng.next() * 2.0 - 1.0);
+        a.push(x1);
+        b.push(x2);
+        c.push(rng.next());
+        y.push((x1 * x2).signum());
+    }
+    (a, b, c, y)
+}
+
+#[test]
+fn pairs_capture_an_interaction() {
+    let (a, b, c, y) = checkerboard(3000, 21);
+    let columns = [
+        Column::Numbers(&a),
+        Column::Numbers(&b),
+        Column::Numbers(&c),
+    ];
+    let names = ["a", "b", "c"];
+    let (ta, tb, tc, ty) = checkerboard(2000, 22);
+    let test = [
+        Column::Numbers(&ta),
+        Column::Numbers(&tb),
+        Column::Numbers(&tc),
+    ];
+    let mse = |model: &Ebm| {
+        let pred = model.decision_function_batch(&test).unwrap();
+        mean(pred.iter().zip(&ty).map(|(p, y)| (p - y).powi(2)))
+    };
+
+    let mains = fast(EbmTrainer::regressor())
+        .interactions(0)
+        .fit(&names, &columns, Target::Values(&y))
+        .unwrap();
+    assert_eq!(mains.n_terms(), 3);
+    assert!(mse(&mains) > 0.8, "mains only: {}", mse(&mains));
+
+    let one = fast(EbmTrainer::regressor())
+        .interactions(1)
+        .fit(&names, &columns, Target::Values(&y))
+        .unwrap();
+    assert_eq!(one.n_terms(), 4);
+    assert_eq!(one.term(3).unwrap().name(), "a & b");
+    assert!(mse(&one) < 0.15, "with the pair: {}", mse(&one));
+
+    // The default asks for 5 pairs per feature: every pair of 3 features.
+    let all = fast(EbmTrainer::regressor())
+        .fit(&names, &columns, Target::Values(&y))
+        .unwrap();
+    let pair_names: Vec<&str> = all.terms().skip(3).map(|t| t.name()).collect();
+    assert_eq!(pair_names, ["a & b", "a & c", "b & c"]);
+
+    // A classifier finds it too, and the JSON keeps both binning levels.
+    let labels: Vec<ClassLabel> = y
+        .iter()
+        .map(|&v| ClassLabel::Int(i64::from(v > 0.0)))
+        .collect();
+    let clf = fast(EbmTrainer::classifier())
+        .interactions(1)
+        .fit(&names, &columns, Target::Classes(&labels))
+        .unwrap();
+    let proba = clf.predict_proba_batch(&test).unwrap();
+    let correct = proba
+        .chunks(2)
+        .zip(&ty)
+        .filter(|(p, y)| (p[1] > 0.5) == (**y > 0.0))
+        .count();
+    assert!(correct as f64 / ty.len() as f64 > 0.9, "accuracy {correct}");
+    let reloaded = Ebm::from_json_str(&clf.to_json_string().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.predict_proba_batch(&test).unwrap(),
+        clf.predict_proba_batch(&test).unwrap()
+    );
+}

@@ -5,7 +5,9 @@
 //! binning, outer bags with a validation split each, cyclic smoothing rounds
 //! with random splits, then greedy boosting of the term with the largest
 //! gain, early stopping on the validation rows, and bagged term scores
-//! averaged and centered. The result is an ordinary [`Ebm`], with the
+//! averaged and centered. Pairs of features are then picked by FAST (the
+//! best ranked on average over the bags) and boosted with 2D trees from each
+//! bag's main effects, on a second, coarser binning. The result is an ordinary [`Ebm`], with the
 //! standard deviations, bagged scores and bin weights that `interpret`
 //! writes, so it can be scored, explained, edited and saved like a model
 //! exported from Python.
@@ -35,8 +37,8 @@
 //! # Ok::<(), ebm::Error>(())
 //! ```
 //!
-//! Not supported yet: interaction terms, ordinal features, monotone
-//! constraints, inner bags, objectives other than RMSE and log loss.
+//! Not supported yet: ordinal features, monotone constraints, inner bags,
+//! chosen pairs, objectives other than RMSE and log loss.
 
 mod bin;
 mod boost;
@@ -54,7 +56,7 @@ use crate::model::{Ebm, FeatureKind, LoadOptions};
 use crate::write::{class_label, float, floats, nest};
 
 use bin::{BinnedFeature, Binning};
-use boost::{BagModel, Data, Labels, Objective, Params, Role};
+use boost::{Data, Init, Labels, Objective, Params, Role};
 use rng::Rng;
 
 /// What the model learns to predict, one entry per row.
@@ -87,6 +89,16 @@ pub struct EbmTrainer {
     random_state: u64,
     feature_kinds: Vec<Option<FeatureKind>>,
     params: Params,
+    interactions: Interactions,
+    max_interaction_bins: usize,
+    interaction_smoothing_rounds: usize,
+}
+
+/// How many pairs to add to the main effects.
+#[derive(Debug, Clone, Copy)]
+enum Interactions {
+    Count(usize),
+    PerFeature(f64),
 }
 
 macro_rules! setters {
@@ -110,6 +122,9 @@ impl EbmTrainer {
             outer_bags: 14,
             random_state: 42,
             feature_kinds: Vec::new(),
+            interactions: Interactions::PerFeature(3.0),
+            max_interaction_bins: 64,
+            interaction_smoothing_rounds: 75,
             params: Params {
                 learning_rate: 0.015,
                 greedy_ratio: 10.0,
@@ -137,6 +152,8 @@ impl EbmTrainer {
         this.params.learning_rate = 0.04;
         this.params.smoothing_rounds = 500;
         this.params.min_hessian = 0.0;
+        this.interactions = Interactions::PerFeature(5.0);
+        this.interaction_smoothing_rounds = 100;
         this
     }
 
@@ -186,6 +203,36 @@ impl EbmTrainer {
         min_cat_samples: usize => params.min_cat_samples;
         /// Smoothing of the gradient ratio that orders categories (default 10).
         cat_smooth: f64 => params.cat_smooth;
+        /// Most bins per continuous feature in pairs (default 64).
+        max_interaction_bins: usize => max_interaction_bins;
+        /// Rounds of random splits when boosting pairs (default 75 for
+        /// classifiers, 100 for regressors).
+        interaction_smoothing_rounds: usize => interaction_smoothing_rounds;
+    }
+
+    /// Number of pairs of features to add to the main effects, picked by
+    /// FAST (default: 3 per feature for classifiers, 5 for regressors).
+    /// 0 trains main effects only.
+    pub fn interactions(mut self, count: usize) -> Self {
+        self.interactions = Interactions::Count(count);
+        self
+    }
+
+    /// Number of pairs as a multiple of the number of features, rounded up,
+    /// like `interpret`'s `interactions="3x"`.
+    pub fn interactions_per_feature(mut self, multiple: f64) -> Self {
+        self.interactions = Interactions::PerFeature(multiple);
+        self
+    }
+
+    /// The number of pairs to pick among `n_features` features.
+    fn n_pairs(&self, n_features: usize) -> usize {
+        let wanted = match self.interactions {
+            Interactions::Count(n) => n,
+            Interactions::PerFeature(x) if x > 0.0 => (n_features as f64 * x).ceil() as usize,
+            Interactions::PerFeature(_) => 0,
+        };
+        wanted.min(n_features * n_features.saturating_sub(1) / 2)
     }
 
     /// How each feature is binned, in feature order; `None` picks the kind
@@ -249,8 +296,10 @@ impl EbmTrainer {
             }
         };
 
-        // Binning.
-        let features: Vec<BinnedFeature> = columns
+        // Binning; a second, coarser level for pairs.
+        let n_pairs = self.n_pairs(columns.len());
+        let pair_bins = (n_pairs > 0).then_some(self.max_interaction_bins);
+        let mut features: Vec<BinnedFeature> = columns
             .iter()
             .enumerate()
             .map(|(i, column)| {
@@ -260,38 +309,102 @@ impl EbmTrainer {
                     .copied()
                     .flatten()
                     .unwrap_or_else(|| bin::default_kind(column));
-                bin::bin_feature(feature_names[i], column, kind, self.max_bins)
+                bin::bin_feature(feature_names[i], column, kind, self.max_bins, pair_bins)
             })
             .collect::<Result<_>>()?;
-        let terms: Vec<Vec<usize>> = (0..features.len()).map(|i| vec![i]).collect();
+        let mains: Vec<Vec<usize>> = (0..features.len()).map(|i| vec![i]).collect();
+
+        // Main effects, bag by bag (in parallel with the `parallel`
+        // feature), then how strongly each pair interacts on each bag.
+        let candidates: Vec<[usize; 2]> = if n_pairs > 0 {
+            (0..features.len())
+                .flat_map(|a| (a + 1..features.len()).map(move |b| [a, b]))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bags: Vec<Bag> = {
+            let data = Data {
+                features: &features,
+                objective,
+                labels: &labels,
+                weights: sample_weight,
+            };
+            map_bags(self.outer_bags, |bag| {
+                let mut rng = Rng::fork(self.random_state, bag as u64 + 1);
+                let roles = self.split(&labels, n_rows, &mut rng);
+                let intercept = data.base_scores((0..n_rows).filter(|&r| roles[r] == Role::Train));
+                let init = Init {
+                    intercept: &intercept,
+                    base: None,
+                };
+                let tables = boost::boost_bag(&data, &self.params, &roles, &mains, &init, &mut rng);
+                let strengths = if candidates.is_empty() {
+                    Vec::new()
+                } else {
+                    let init = Init {
+                        intercept: &intercept,
+                        base: Some((&mains, &tables)),
+                    };
+                    boost::pair_strengths(&data, &self.params, &roles, &candidates, &init)
+                };
+                Bag {
+                    roles,
+                    rng,
+                    intercept,
+                    tables,
+                    strengths,
+                }
+            })
+        };
+
+        // Pairs: the best ranked on average over the bags, boosted from the
+        // main effects of each bag.
+        let pairs = pick_pairs(&candidates, &bags, n_pairs);
+        let mut bags = bags;
+        if !pairs.is_empty() {
+            let used: Vec<bool> = (0..features.len())
+                .map(|f| pairs.iter().any(|p| p.contains(&f)))
+                .collect();
+            for (f, used) in features.iter_mut().zip(used) {
+                if !used {
+                    f.pair = None;
+                }
+            }
+            let data = Data {
+                features: &features,
+                objective,
+                labels: &labels,
+                weights: sample_weight,
+            };
+            let mut params = self.params.clone();
+            params.smoothing_rounds = self.interaction_smoothing_rounds;
+            let terms: Vec<Vec<usize>> = pairs.iter().map(|p| p.to_vec()).collect();
+            let pair_tables = map_bags(bags.len(), |i| {
+                let bag = &bags[i];
+                let init = Init {
+                    intercept: &bag.intercept,
+                    base: Some((&mains, &bag.tables)),
+                };
+                let mut rng = bag.rng.clone();
+                boost::boost_bag(&data, &params, &bag.roles, &terms, &init, &mut rng)
+            });
+            for (bag, tables) in bags.iter_mut().zip(pair_tables) {
+                bag.tables.extend(tables);
+            }
+        }
+        let terms: Vec<Vec<usize>> = mains
+            .into_iter()
+            .chain(pairs.iter().map(|p| p.to_vec()))
+            .collect();
 
         let data = Data {
             features: &features,
-            terms: &terms,
             objective,
             labels: &labels,
             weights: sample_weight,
         };
-
-        // Bags, trained independently (in parallel with the `parallel` feature).
-        let train_bag = |bag: usize| -> BagModel {
-            let mut rng = Rng::fork(self.random_state, bag as u64 + 1);
-            let roles = self.split(&labels, n_rows, &mut rng);
-            let intercept = data.base_scores((0..n_rows).filter(|&r| roles[r] == Role::Train));
-            boost::boost_bag(&data, &self.params, &roles, intercept, &mut rng)
-        };
-        #[cfg(feature = "parallel")]
-        let bags: Vec<BagModel> = {
-            use rayon::prelude::*;
-            (0..self.outer_bags)
-                .into_par_iter()
-                .map(train_bag)
-                .collect()
-        };
-        #[cfg(not(feature = "parallel"))]
-        let bags: Vec<BagModel> = (0..self.outer_bags).map(train_bag).collect();
-
-        let model = finish(&data, bags);
+        let model = finish(&data, &terms, bags);
         to_ebm(&features, &terms, objective, classes.as_deref(), &model)
     }
 
@@ -462,6 +575,52 @@ fn encode_classes(y: &[ClassLabel]) -> Result<(Vec<ClassLabel>, Vec<u32>)> {
     Ok((classes, codes))
 }
 
+/// One bag: its split, its random state, and what it learned.
+struct Bag {
+    roles: Vec<Role>,
+    rng: Rng,
+    /// The intercept boosting started from.
+    intercept: Vec<f64>,
+    /// One table per term: `n_bins * n_scores` values, class axis innermost.
+    tables: Vec<Vec<f64>>,
+    /// How strongly each candidate pair interacts on this bag.
+    strengths: Vec<f64>,
+}
+
+/// `f(bag)` for every bag, in parallel with the `parallel` feature.
+fn map_bags<T: Send>(n_bags: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        (0..n_bags).into_par_iter().map(f).collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        (0..n_bags).map(f).collect()
+    }
+}
+
+/// The `n` pairs with the best rank on average over the bags (ties to the
+/// first pair), sorted, as `interpret` picks and orders them.
+fn pick_pairs(candidates: &[[usize; 2]], bags: &[Bag], n: usize) -> Vec<[usize; 2]> {
+    if n == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut rank_sums = vec![0usize; candidates.len()];
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    for bag in bags {
+        order.sort_by(|&a, &b| bag.strengths[b].total_cmp(&bag.strengths[a]));
+        for (rank, &i) in order.iter().enumerate() {
+            rank_sums[i] += rank;
+        }
+        order.sort_unstable();
+    }
+    order.sort_by_key(|&i| rank_sums[i]);
+    let mut pairs: Vec<[usize; 2]> = order[..n].iter().map(|&i| candidates[i]).collect();
+    pairs.sort_unstable();
+    pairs
+}
+
 /// The averaged model, and what `interpret` keeps of the bags.
 struct Model {
     intercept: Vec<f64>,
@@ -477,24 +636,22 @@ struct Model {
 /// Center every bag's terms (their weighted mean goes to the intercept),
 /// average the bags, and fit the intercept to the whole training set, as
 /// `interpret` does after boosting.
-fn finish(data: &Data<'_>, mut bags: Vec<BagModel>) -> Model {
+fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
     let k = data.objective.n_scores();
-    let n_terms = data.terms.len();
-    let bin_weights: Vec<Vec<f64>> = data
-        .terms
+    let n_terms = terms.len();
+    let bin_weights: Vec<Vec<f64>> = terms
         .iter()
         .map(|t| {
-            let f = &data.features[t[0]];
-            let mut w = vec![0.0; f.n_bins];
-            for (r, &b) in f.bins.iter().enumerate() {
-                w[b as usize] += data.weights[r];
+            let mut w = vec![0.0; data.term_n_bins(t)];
+            for r in 0..data.n_rows() {
+                w[data.term_bin(t, r)] += data.weights[r];
             }
             w
         })
         .collect();
 
     for bag in &mut bags {
-        for (scores, weights) in bag.term_scores.iter_mut().zip(&bin_weights) {
+        for (scores, weights) in bag.tables.iter_mut().zip(&bin_weights) {
             for c in 0..k {
                 let (mut sum, mut total) = (0.0, 0.0);
                 for (b, &w) in weights.iter().enumerate() {
@@ -523,31 +680,29 @@ fn finish(data: &Data<'_>, mut bags: Vec<BagModel>) -> Model {
     let mut term_scores = Vec::with_capacity(n_terms);
     let mut standard_deviations = Vec::with_capacity(n_terms);
     for t in 0..n_terms {
-        let len = bags[0].term_scores[t].len();
+        let len = bags[0].tables[t].len();
         let mean: Vec<f64> = (0..len)
-            .map(|i| mean_of(&mut bags.iter().map(|b| b.term_scores[t][i])))
+            .map(|i| mean_of(&mut bags.iter().map(|b| b.tables[t][i])))
             .collect();
         let std: Vec<f64> = (0..len)
-            .map(|i| {
-                mean_of(&mut bags.iter().map(|b| (b.term_scores[t][i] - mean[i]).powi(2))).sqrt()
-            })
+            .map(|i| mean_of(&mut bags.iter().map(|b| (b.tables[t][i] - mean[i]).powi(2))).sqrt())
             .collect();
         term_scores.push(mean);
         standard_deviations.push(std);
     }
     let mut bagged_intercept: Vec<Vec<f64>> = bags.iter().map(|b| b.intercept.clone()).collect();
     let bagged_scores: Vec<Vec<Vec<f64>>> = (0..n_terms)
-        .map(|t| bags.iter().map(|b| b.term_scores[t].clone()).collect())
+        .map(|t| bags.iter().map(|b| b.tables[t].clone()).collect())
         .collect();
 
     // Fit the intercept to every row, with the terms fixed.
     let n = data.n_rows();
     let mut row_scores = vec![0.0; n * k];
-    for (t, term) in data.terms.iter().enumerate() {
-        let f = &data.features[term[0]];
-        for (r, &b) in f.bins.iter().enumerate() {
+    for (t, term) in terms.iter().enumerate() {
+        for r in 0..n {
+            let b = data.term_bin(term, r);
             for c in 0..k {
-                row_scores[r * k + c] += term_scores[t][b as usize * k + c];
+                row_scores[r * k + c] += term_scores[t][b * k + c];
             }
         }
     }
@@ -669,11 +824,17 @@ fn to_ebm(
     let features_json: Vec<Json> = features
         .iter()
         .map(|f| match &f.binning {
-            Binning::Continuous(cuts) => json!({
-                "name": f.name,
-                "type": "continuous",
-                "cuts": [floats(cuts)],
-            }),
+            Binning::Continuous(cuts) => {
+                let mut levels = vec![floats(cuts)];
+                if let Some(pair) = &f.pair {
+                    levels.push(floats(&pair.cuts));
+                }
+                json!({
+                    "name": f.name,
+                    "type": "continuous",
+                    "cuts": levels,
+                })
+            }
             Binning::Nominal(categories) => json!({
                 "name": f.name,
                 "type": "nominal",
@@ -687,7 +848,8 @@ fn to_ebm(
         .iter()
         .enumerate()
         .map(|(t, feats)| {
-            let mut shape: Vec<usize> = feats.iter().map(|&f| features[f].n_bins).collect();
+            let pair = feats.len() > 1;
+            let mut shape: Vec<usize> = feats.iter().map(|&f| features[f].level(pair).1).collect();
             let weights_shape = shape.clone();
             if k > 1 {
                 shape.push(k);

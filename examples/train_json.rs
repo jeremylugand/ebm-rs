@@ -1,13 +1,14 @@
 //! Train a model from a JSON dataset and write it as `interpret`'s JSON.
 //!
 //! ```text
-//! cargo run --release --features train --example train_json -- data.json model.json [outer_bags]
+//! cargo run --release --features train --example train_json -- data.json model.json [outer_bags] [interactions]
 //! ```
 //!
 //! The dataset is `{"task": "classification" | "regression",
 //! "features": [{"name": ..., "values": [...]}, ...], "target": [...]}`.
 //! A feature whose values are all numbers or null is continuous; any other
-//! is nominal. Used by `scripts/compare_training.py`.
+//! is nominal. `interactions` is a number of pairs, or a multiple of the
+//! number of features such as `3x`. Used by `scripts/compare_training.py`.
 
 use std::time::Instant;
 
@@ -23,7 +24,7 @@ enum Feature {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let [_, data_path, model_path, rest @ ..] = args.as_slice() else {
-        return Err("usage: train_json DATA.json MODEL.json [OUTER_BAGS]".into());
+        return Err("usage: train_json DATA.json MODEL.json [OUTER_BAGS] [INTERACTIONS]".into());
     };
     let doc: Json = serde_json::from_str(&std::fs::read_to_string(data_path)?)?;
 
@@ -82,6 +83,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Some(bags) = rest.first() {
         trainer = trainer.outer_bags(bags.parse()?);
+    }
+    if let Some(pairs) = rest.get(1) {
+        trainer = match pairs.strip_suffix('x') {
+            Some(multiple) => trainer.interactions_per_feature(multiple.parse()?),
+            None => trainer.interactions(pairs.parse()?),
+        };
     }
     let start = Instant::now();
     let model = if doc["task"] == "regression" {

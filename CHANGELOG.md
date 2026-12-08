@@ -12,10 +12,12 @@ All notable changes to this project are listed here. The format follows
   with `ebm::train::EbmTrainer::classifier()` or `::regressor()` then
   `fit(names, columns, target)`. Follows `interpret`'s algorithm and defaults
   (quantile binning, outer bags, smoothing then greedy boosting, early
-  stopping, centered terms) for main effects, with RMSE, binary and
+  stopping, centered terms) for main effects and pairs of features (picked
+  by FAST, 3 per feature for classifiers and 5 for regressors by default,
+  boosted with 2D trees on a second, 64-bin level), with RMSE, binary and
   multiclass log loss. The result is an ordinary `Ebm`, with standard
-  deviations, bagged scores and bin weights. Interactions, ordinal features
-  and other objectives are not supported yet (see `docs/training.md`).
+  deviations, bagged scores and bin weights. Ordinal features and other
+  objectives are not supported yet (see `docs/training.md`).
 - Rust: fill one `Binned` batch by batch, without gathering the raw columns
   first: `Ebm::new_binned(n_rows)` then `Ebm::bin_columns_into(&mut binned,
   first_row, columns)` for each batch, in any order. Rows that don't fit fail
