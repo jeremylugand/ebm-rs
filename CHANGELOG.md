@@ -16,6 +16,11 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- Rust: `Ebm::with_arrow_columns` converts a large batch's columns in
+  parallel with the `parallel` feature: 5 to 6 times faster on 64K rows of 50
+  columns, so reading Arrow batches one after another and binning them with
+  `bin_columns_into` takes half the time. Results and errors are unchanged:
+  an unsupported column is still reported in feature order.
 - **Breaking (Rust):** `Binned` is no longer generic over its index type: each
   binning is stored in the smallest of `u8`, `u16` and `u32` that holds its
   bins, so interactions take one byte per row even when a main term needs
