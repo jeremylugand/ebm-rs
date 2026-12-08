@@ -64,11 +64,6 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
-- Python: `Ebm.load` raises `FileNotFoundError` (or another `OSError`) when
-  the file can't be read, instead of `ValueError`.
-
-### Changed
-
 - **Breaking (Rust):** `Explanation` keeps its data private and stores the
   contributions in one flat, term-major vector instead of one `Vec` per term,
   so `explain` makes one allocation for the contributions instead of one per
@@ -80,6 +75,8 @@ All notable changes to this project are listed here. The format follows
 - **Breaking (Rust):** `decision_function_into` returns
   `Error::OutputLength` when the output buffer doesn't hold exactly
   `n_scores` values, like the batch `_into` methods, instead of panicking.
+- Python: `Ebm.load` raises `FileNotFoundError` (or another `OSError`) when
+  the file can't be read, instead of `ValueError`.
 
 ## [0.3.1] - 2026-12-07
 
