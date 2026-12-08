@@ -7,6 +7,7 @@
 exclude_re = [
     "Ebm::use_threads",   # parallel or sequential batch
     "column_uses_threads", # parallel or sequential column binning
+    "binned_uses_threads", # parallel or sequential binned scoring
     "Cuts::bucket",       # any monotonic bucketing gives the same counts
     "Cuts::scan_linearly", # linear scan or binary search within a bucket
 ]

@@ -18,7 +18,7 @@ const CHUNK: usize = 512;
 /// a 5-feature, 9-term model (14k units) ran faster single-threaded, while
 /// 1,000 rows of a 30-feature, 40-term model (70k units) gained from threads.
 #[cfg(feature = "parallel")]
-const PAR_MIN_WORK: usize = 50_000;
+pub(crate) const PAR_MIN_WORK: usize = 50_000;
 
 /// One feature's values for every row of a batch.
 ///
@@ -100,11 +100,11 @@ impl<'a> From<&'a [Value<'a>]> for Column<'a> {
     }
 }
 
-fn output_len(rows: usize, width: usize) -> Result<usize> {
+pub(crate) fn output_len(rows: usize, width: usize) -> Result<usize> {
     rows.checked_mul(width).ok_or(Error::OutputTooLarge)
 }
 
-fn output_buffer<T: Clone>(rows: usize, width: usize, value: T) -> Result<Vec<T>> {
+pub(crate) fn output_buffer<T: Clone>(rows: usize, width: usize, value: T) -> Result<Vec<T>> {
     let len = output_len(rows, width)?;
     let mut out = Vec::new();
     out.try_reserve_exact(len)
@@ -281,7 +281,7 @@ fn add_term(term: &Term, bins: &[u32], rows: usize, k: usize, out: &mut [f64]) {
 }
 
 impl Ebm {
-    fn check_columns(&self, columns: &[Column<'_>]) -> Result<usize> {
+    pub(crate) fn check_columns(&self, columns: &[Column<'_>]) -> Result<usize> {
         if columns.len() != self.features.len() {
             return Err(Error::RowLength {
                 expected: self.features.len(),
