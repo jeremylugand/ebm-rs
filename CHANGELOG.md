@@ -44,6 +44,20 @@ All notable changes to this project are listed here. The format follows
 - `Error::BinnedMismatch`, for binned data scored by a model with a different
   binning, and `Error::NoSuchTerm`.
 
+### Changed
+
+- **Breaking (Rust):** `Explanation` keeps its data private and stores the
+  contributions in one flat, term-major vector instead of one `Vec` per term,
+  so `explain` makes one allocation for the contributions instead of one per
+  term. Read it with `intercept()`, `n_scores()`, `n_terms()`, `term(i)`,
+  `terms()` (an iterator of per-term slices) and `contributions()` (the flat
+  slice, laid out like one row of `explain_batch`). Replace
+  `e.contributions[t]` with `e.term(t).unwrap()` and `&e.contributions` with
+  `e.terms()`.
+- **Breaking (Rust):** `decision_function_into` returns
+  `Error::OutputLength` when the output buffer doesn't hold exactly
+  `n_scores` values, like the batch `_into` methods, instead of panicking.
+
 ## [0.3.1] - 2026-12-07
 
 ### Security

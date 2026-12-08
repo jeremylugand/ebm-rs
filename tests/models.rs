@@ -186,8 +186,10 @@ fn model_with_no_terms() {
     assert_eq!(m.decision_function_batch(&cols).unwrap(), [1.25, 1.25]);
     assert!(m.explain_batch(&cols).unwrap().is_empty());
     let e = m.explain(&[Value::Missing, Value::Missing]).unwrap();
-    assert_eq!(e.intercept, [1.25]);
-    assert!(e.contributions.is_empty());
+    assert_eq!(e.intercept(), [1.25]);
+    assert_eq!(e.n_terms(), 0);
+    assert!(e.contributions().is_empty());
+    assert!(e.term(0).is_none());
 }
 
 #[test]
@@ -234,7 +236,8 @@ fn model_with_many_features() {
     // 297 features in bin 2, plus bins 0, 1 and 3 for the first three.
     assert_eq!(score(&m, &row), 297.0 * 2.0 + 4.0);
     let e = m.explain(&row).unwrap();
-    assert_eq!(e.contributions[..3], [vec![0.0], vec![1.0], vec![3.0]]);
+    assert_eq!(e.contributions()[..3], [0.0, 1.0, 3.0]);
+    assert_eq!(e.term(2), Some(&[3.0][..]));
 }
 
 #[test]
@@ -394,6 +397,20 @@ fn wrong_output_length_returns_an_error_before_writing() {
         ));
         assert_eq!(out, [-1.0]);
     }
+
+    // A single row too: an error, not a panic, and `out` is left as it was.
+    let row = [Value::Number(0.0), Value::Text("a")];
+    for len in [0, 2] {
+        let mut out = vec![-1.0; len];
+        assert!(matches!(
+            m.decision_function_into(&row, &mut out),
+            Err(Error::OutputLength { expected: 1, got }) if got == len
+        ));
+        assert!(out.iter().all(|&x| x == -1.0));
+    }
+    let mut out = [-1.0];
+    m.decision_function_into(&row, &mut out).unwrap();
+    assert_eq!(out, [score(&m, &row)]);
 }
 
 #[test]
