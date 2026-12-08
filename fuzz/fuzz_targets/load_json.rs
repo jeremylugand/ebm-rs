@@ -34,8 +34,8 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(want.len(), rows.len() * k);
     for row in &rows {
         let e = m.explain(row).unwrap();
-        assert_eq!(e.intercept.len(), k);
-        assert_eq!(e.contributions.len(), m.term_names().count());
+        assert_eq!(e.intercept().len(), k);
+        assert_eq!(e.n_terms(), m.term_names().count());
         let _ = m.predict(row).unwrap();
         match m.task() {
             Task::Classification { classes } => {

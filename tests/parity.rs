@@ -99,16 +99,10 @@ fn check(name: &str) {
 
         let explanation = model.explain(&row).unwrap();
         let want_terms = contributions[i].as_array().unwrap();
-        assert_eq!(explanation.contributions.len(), want_terms.len());
+        assert_eq!(explanation.n_terms(), want_terms.len());
         for (t, want) in want_terms.iter().enumerate() {
             let what = format!("contribution of term {t}");
-            assert_close(
-                &explanation.contributions[t],
-                &floats(want),
-                &what,
-                i,
-                input,
-            );
+            assert_close(explanation.term(t).unwrap(), &floats(want), &what, i, input);
         }
 
         if let Some(proba) = proba {
