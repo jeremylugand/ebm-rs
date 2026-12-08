@@ -31,6 +31,8 @@
 #![warn(missing_docs)]
 
 mod access;
+#[cfg(feature = "arrow")]
+mod arrow;
 mod batch;
 mod error;
 mod json;

@@ -32,6 +32,14 @@ All notable changes to this project are listed here. The format follows
   model be shown with its exposure histogram and term importances without
   any data.
 - `Error::BinIndexTooSmall`, for bins that don't fit the index type.
+- Rust: feature `arrow` and `Ebm::with_arrow_columns`, which reads the
+  feature columns of an Arrow `RecordBatch` (arrow-array 60), matched by name,
+  and passes them to a closure, typically a batch method. It applies the
+  conversions the Python package uses for polars and pyarrow tables (exact
+  integers, decimals as `Decimal` text, dictionaries binned once per
+  category, nulls as missing), which now live in the crate. New errors:
+  `Error::MissingColumn`, `Error::DuplicateColumn`,
+  `Error::UnsupportedColumn`.
 
 ## [0.3.1] - 2026-12-07
 

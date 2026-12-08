@@ -122,6 +122,27 @@ Use `decision_function_batch_into` to write into a buffer you reuse.
 The `parallel` feature, on by default, provides the `_par` methods. Turn it off with
 `default-features = false` to drop the rayon dependency.
 
+### Arrow
+
+With the `arrow` feature, read the feature columns from an Arrow `RecordBatch` (from
+arrow-rs, Polars, DataFusion, Parquet files, ...), matched by name, then pass them to any
+batch method:
+
+```toml
+ebm = { version = "0.4", features = ["arrow"] }
+```
+
+```rust
+let proba = model.with_arrow_columns(&record_batch, |columns| {
+    model.predict_proba_batch_par(columns)
+})?;
+```
+
+Numbers, booleans, integers of any width (kept exact), text, decimals and dictionary
+columns are supported, with nulls as missing values: the same conversions the Python
+package applies to polars and pyarrow tables. The batch must come from the
+`arrow-array` version this crate depends on (60).
+
 ## How it works
 
 A trained EBM is a set of lookup tables:
