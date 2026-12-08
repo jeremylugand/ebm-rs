@@ -249,10 +249,9 @@ fuzz_target!(|input: Input| {
     assert_eq!(explained.len(), rows.len() * n_terms * k);
     for (r, row) in rows.iter().enumerate() {
         let e = m.explain(row).unwrap();
-        let flat: Vec<f64> = e.contributions.iter().flatten().copied().collect();
-        assert_same(&explained[r * n_terms * k..(r + 1) * n_terms * k], &flat, "explain batch");
+        assert_same(&explained[r * n_terms * k..(r + 1) * n_terms * k], e.contributions(), "explain batch");
         for s in 0..k {
-            let total = e.intercept[s] + e.contributions.iter().map(|c| c[s]).sum::<f64>();
+            let total = e.intercept()[s] + e.terms().map(|c| c[s]).sum::<f64>();
             let score = want[r * k + s];
             assert!((total - score).abs() <= 1e-9 * (1.0 + score.abs()), "explain sums to {total}, score {score}");
         }

@@ -102,10 +102,10 @@ pub fn check_loaded_model(m: &Ebm) {
     for row in &rows {
         let score = m.decision_function(row).unwrap();
         let e = m.explain(row).unwrap();
-        assert_eq!(e.intercept.len(), k);
-        assert_eq!(e.contributions.len(), n_terms);
+        assert_eq!(e.intercept().len(), k);
+        assert_eq!(e.n_terms(), n_terms);
         for (c, s) in score.iter().enumerate() {
-            let sum = e.intercept[c] + e.contributions.iter().map(|t| t[c]).sum::<f64>();
+            let sum = e.intercept()[c] + e.terms().map(|t| t[c]).sum::<f64>();
             if sum.is_finite() && s.is_finite() {
                 assert!(
                     (sum - s).abs() <= 1e-9 * (1.0 + s.abs()),

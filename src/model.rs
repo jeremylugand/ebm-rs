@@ -137,15 +137,52 @@ pub enum Prediction<'m> {
     Value(f64),
 }
 
-/// A per-term breakdown of a row's score. `intercept + sum(contributions)`
-/// equals [`Ebm::decision_function`].
+/// A per-term breakdown of a row's score, from [`Ebm::explain`]: the
+/// intercept plus every term's contribution equals
+/// [`Ebm::decision_function`].
+///
+/// Each term contributes [`Ebm::n_scores`] values (1 for regression and
+/// binary classification, one per class for multiclass).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Explanation {
+    intercept: Vec<f64>,
+    /// Term-major: term `t` holds `contributions[t * n_scores..(t + 1) * n_scores]`.
+    contributions: Vec<f64>,
+}
+
+impl Explanation {
     /// The model's intercept: one value per score.
-    pub intercept: Vec<f64>,
-    /// `contributions[term][score]`: one entry per term, each holding
-    /// `n_scores` values (1 for regression and binary classification).
-    pub contributions: Vec<Vec<f64>>,
+    pub fn intercept(&self) -> &[f64] {
+        &self.intercept
+    }
+
+    /// Number of scores per term (and in the intercept).
+    pub fn n_scores(&self) -> usize {
+        self.intercept.len()
+    }
+
+    /// Number of terms.
+    pub fn n_terms(&self) -> usize {
+        self.contributions.len() / self.n_scores()
+    }
+
+    /// The contribution of term `index`: [`n_scores`](Self::n_scores) values.
+    pub fn term(&self, index: usize) -> Option<&[f64]> {
+        let k = self.n_scores();
+        self.contributions.get(index * k..(index + 1) * k)
+    }
+
+    /// Every term's contribution, in model order, as in
+    /// [`Ebm::term_names`].
+    pub fn terms(&self) -> std::slice::ChunksExact<'_, f64> {
+        self.contributions.chunks_exact(self.n_scores())
+    }
+
+    /// Every contribution in one slice, term by term (`n_terms * n_scores`
+    /// values): the layout of one row of [`Ebm::explain_batch`].
+    pub fn contributions(&self) -> &[f64] {
+        &self.contributions
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -756,15 +793,18 @@ impl Ebm {
         Ok(out)
     }
 
-    /// Like [`decision_function`](Self::decision_function), writing into `out`
-    /// (which must hold [`n_scores`](Self::n_scores) values).
+    /// Like [`decision_function`](Self::decision_function), writing into `out`.
+    ///
+    /// Fails with [`Error::OutputLength`] if `out` doesn't hold exactly
+    /// [`n_scores`](Self::n_scores) values, leaving it unchanged.
     pub fn decision_function_into(&self, row: &[Value<'_>], out: &mut [f64]) -> Result<()> {
         self.check_row(row)?;
-        assert_eq!(
-            out.len(),
-            self.n_scores(),
-            "output buffer has the wrong length"
-        );
+        if out.len() != self.n_scores() {
+            return Err(Error::OutputLength {
+                expected: self.n_scores(),
+                got: out.len(),
+            });
+        }
         out.copy_from_slice(&self.intercept);
         let k = self.n_scores();
         self.with_bins(row, |bins| {
@@ -783,13 +823,12 @@ impl Ebm {
         self.check_row(row)?;
         let k = self.n_scores();
         let contributions = self.with_bins(row, |bins| {
-            self.terms
-                .iter()
-                .map(|term| {
-                    let base = Self::term_offset(term, bins);
-                    term.scores[base..base + k].to_vec()
-                })
-                .collect()
+            let mut out = Vec::with_capacity(self.terms.len() * k);
+            for term in &self.terms {
+                let base = Self::term_offset(term, bins);
+                out.extend_from_slice(&term.scores[base..base + k]);
+            }
+            out
         });
         Ok(Explanation {
             intercept: self.intercept.clone(),
