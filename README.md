@@ -12,7 +12,7 @@ Microsoft's [InterpretML](https://github.com/interpretml/interpret), **for Pytho
 Keep training with `interpret` as you do today, then predict with `ebm_rs`: same
 results to floating-point rounding, with a Rust core and Python bindings.
 
-- **Faster:** up to 45× on a single row and up to 10× on large batches using every
+- **Faster:** up to 43× on a single row and up to 10× on large batches using every
   core, given the same input as `interpret` (see [Performance](#performance)).
 - **Same answers:** scores, probabilities, predictions and per-term explanations match
   `interpret`, checked to 1e-12 on reference models and edge cases.
@@ -210,11 +210,11 @@ float64 exponential.
 Against `interpret` 0.7.8 on an Apple M5 with 10 cores, both called from Python with the
 same input:
 
-- **Up to 45× faster** on a single row.
+- **Up to 43× faster** on a single row.
 - **Up to 6× faster** on batches, on one core.
 - **Up to 10× faster** on large batches, using every core where `interpret` uses one.
 
-Rewriting the service in Rust gains more: up to 840× on a single row (the input then
+Rewriting the service in Rust gains more: up to 1,100× on a single row (the input then
 differs, so it's not like for like).
 
 The details, per model and input type, and the method are in

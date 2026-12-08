@@ -118,11 +118,11 @@ for batches large enough to gain; pass `parallel=False` to stay on one thread.
 Keep input buffers and their views read-only for the duration of a scoring call
 when sharing the input across threads.
 
-Against `interpret` 0.7.8 on an Apple M5 with 10 cores, given the same input: up to 45×
+Against `interpret` 0.7.8 on an Apple M5 with 10 cores, given the same input: up to 43×
 faster on a single row, up to 6× on batches on one core, and up to 10× on large batches
 using every core. Details are in `BENCHMARKS.md` in the repository.
 
-For single rows, prefer the `*_one` methods (0.4–1 µs with a dict or a list) over a
+For single rows, prefer the `*_one` methods (0.4–0.9 µs with a dict or a list) over a
 1-row DataFrame, where pandas overhead dominates.
 
 ## Building from source
