@@ -231,6 +231,39 @@ fn feature_indexes<'a>(
         .collect()
 }
 
+/// Whether to convert a batch's columns on rayon's thread pool: more than
+/// one column and enough values for the threads to pay off (measured: from
+/// about 2,000 rows of 50 columns, numbers and texts).
+#[cfg(feature = "parallel")]
+fn arrow_uses_threads(rows: usize, columns: usize) -> bool {
+    columns > 1 && rows.saturating_mul(columns) >= 2 * crate::batch::PAR_MIN_WORK
+}
+
+#[cfg(not(feature = "parallel"))]
+fn arrow_uses_threads(_rows: usize, _columns: usize) -> bool {
+    false
+}
+
+/// `f(j, indexes[j])` for every feature `j`, in feature order, on rayon's
+/// thread pool when `parallel` is set (and the `parallel` feature is on).
+fn map_features<T: Send>(
+    indexes: &[usize],
+    parallel: bool,
+    f: impl Fn(usize, usize) -> T + Sync,
+) -> Vec<T> {
+    #[cfg(feature = "parallel")]
+    if parallel {
+        use rayon::prelude::*;
+        return indexes
+            .par_iter()
+            .enumerate()
+            .map(|(j, &i)| f(j, i))
+            .collect();
+    }
+    let _ = parallel;
+    indexes.iter().enumerate().map(|(j, &i)| f(j, i)).collect()
+}
+
 impl Ebm {
     /// Read the model's feature columns from an Arrow record batch and pass
     /// them, in feature order, to `f`: typically a batch method.
@@ -249,6 +282,9 @@ impl Ebm {
     /// `Decimal` shows), dictionaries of any of these (each category is
     /// binned once) and null columns. Nulls are missing values.
     ///
+    /// Large batches are converted one column per task on rayon's thread
+    /// pool when the `parallel` feature is on (the default).
+    ///
     /// Needs the `arrow` feature. The record batch must come from the
     /// `arrow-array` version this crate depends on.
     ///
@@ -261,23 +297,23 @@ impl Ebm {
         f: impl FnOnce(&[Column<'_>]) -> Result<T>,
     ) -> Result<T> {
         let indexes = feature_indexes(&batch.schema(), self.feature_names())?;
-        let normalized: Vec<Option<ArrayRef>> = indexes
-            .iter()
-            .map(|&i| normalize_arrow_decimals(batch.column(i).as_ref()))
-            .collect();
-        let converted = indexes
-            .iter()
-            .zip(&normalized)
-            .zip(self.feature_names())
-            .map(|((&i, normalized), name)| {
-                convert_arrow(normalized.as_ref().unwrap_or_else(|| batch.column(i))).map_err(
-                    |reason| Error::UnsupportedColumn {
-                        name: name.to_string(),
-                        reason,
-                    },
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let names: Vec<&str> = self.feature_names().collect();
+        let parallel = arrow_uses_threads(batch.num_rows(), indexes.len());
+        let normalized = map_features(&indexes, parallel, |_, i| {
+            normalize_arrow_decimals(batch.column(i).as_ref())
+        });
+        // Every result, then the first error in feature order, so the error
+        // names the same column with or without threads.
+        let converted = map_features(&indexes, parallel, |j, i| {
+            convert_arrow(normalized[j].as_ref().unwrap_or_else(|| batch.column(i))).map_err(
+                |reason| Error::UnsupportedColumn {
+                    name: names[j].to_string(),
+                    reason,
+                },
+            )
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
         let columns: Vec<Column<'_>> = converted.iter().map(ArrowCol::as_column).collect();
         f(&columns)
     }

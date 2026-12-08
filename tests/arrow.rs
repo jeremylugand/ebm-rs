@@ -216,3 +216,50 @@ fn malformed_batches_are_refused() {
         Err(Error::OutputLength { .. })
     ));
 }
+
+/// Enough rows for the columns to be converted on threads.
+const LARGE: usize = 60_000;
+
+#[test]
+fn large_batches_bin_like_single_rows() {
+    let m = model();
+    let xs = [Some(0.5), Some(1.0), None, Some(2.5), Some(f64::NAN)];
+    let cs = [Some("a"), Some("c"), None, Some("10"), Some("zz")];
+    let x: Vec<Option<f64>> = (0..LARGE).map(|i| xs[i % xs.len()]).collect();
+    let c: Vec<Option<&str>> = (0..LARGE).map(|i| cs[(i * 3) % cs.len()]).collect();
+    let rows: Vec<[Value<'_>; 2]> = x
+        .iter()
+        .zip(&c)
+        .map(|(x, c)| {
+            [
+                x.map_or(Value::Missing, Value::Number),
+                c.map_or(Value::Missing, Value::Text),
+            ]
+        })
+        .collect();
+    let want = row_scores(&m, &rows);
+    let dict: DictionaryArray<Int8Type> = c.iter().copied().collect();
+    for c in [
+        Arc::new(StringArray::from(c.clone())) as ArrayRef,
+        Arc::new(dict),
+    ] {
+        let b = batch(vec![
+            ("c", c),
+            ("x", Arc::new(Float64Array::from(x.clone())) as ArrayRef),
+        ]);
+        assert_eq!(scores(&m, &b).unwrap(), want);
+    }
+}
+
+#[test]
+fn the_first_unsupported_column_is_named_in_large_batches() {
+    let m = model();
+    let date: ArrayRef = Arc::new(Date32Array::from(vec![1; LARGE]));
+    // Columns in the batch in the other order: the error follows the
+    // features' order, not the batch's.
+    let b = batch(vec![("c", date.clone()), ("x", date)]);
+    for _ in 0..20 {
+        let err = scores(&m, &b).unwrap_err();
+        assert!(matches!(&err, Error::UnsupportedColumn { name, .. } if name == "x"));
+    }
+}
