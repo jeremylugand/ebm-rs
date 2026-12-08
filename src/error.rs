@@ -72,6 +72,20 @@ pub enum Error {
         max_bins: usize,
     },
 
+    /// Binned data was scored with a model whose binning differs from the
+    /// model that binned it (see [`Ebm::bin_columns`](crate::Ebm::bin_columns)).
+    #[error("the data was binned by a model with a different binning")]
+    BinnedMismatch,
+
+    /// There is no term at this index.
+    #[error("no term {index}: the model has {n_terms} terms")]
+    NoSuchTerm {
+        /// The index asked for.
+        index: usize,
+        /// Number of terms of the model.
+        n_terms: usize,
+    },
+
     /// The batch output is too large to allocate.
     #[error("prediction output is too large to allocate")]
     OutputTooLarge,
