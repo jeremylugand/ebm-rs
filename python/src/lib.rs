@@ -934,7 +934,7 @@ impl Model {
         let m = self.ebm();
         let exp = self.with_row(&m, row, |v| m.explain(v).map_err(value_error))?;
         let out = PyDict::new(py);
-        for (name, c) in m.term_names().zip(&exp.contributions) {
+        for (name, c) in m.term_names().zip(exp.terms()) {
             if out.contains(name)? {
                 return Err(PyValueError::new_err(format!(
                     "more than one term is named '{name}'; use explain for contributions by position"
