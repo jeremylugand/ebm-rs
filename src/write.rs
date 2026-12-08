@@ -30,28 +30,42 @@ pub(crate) struct Extra {
     bin_weights: Vec<Option<Vec<f64>>>,
 }
 
-/// Remove the keys the model itself writes, keeping the rest.
-fn others(v: Option<&Json>, known: &[&str]) -> Map<String, Json> {
-    let mut map = v.and_then(Json::as_object).cloned().unwrap_or_default();
-    for k in known {
-        map.remove(*k);
-    }
-    map
-}
-
 impl Extra {
     /// Read the extra fields of the file `s` that `model` was loaded from.
     pub(crate) fn read(s: &str, model: &Ebm) -> Result<Self> {
         let doc: Json = serde_json::from_str(s)?;
-        let ebm = &doc["ebm"];
-        let list = |key: &str| ebm[key].as_array().cloned().unwrap_or_default();
-        let features: Vec<_> = list("features")
-            .iter()
-            .map(|f| others(Some(f), &["name", "type", "cuts", "categories"]))
+        Ok(Self::from_doc(doc, model))
+    }
+
+    /// The extra fields of the parsed file. Fields are moved out of `doc`,
+    /// not copied: a large model's file holds over 100 MB of bagged
+    /// scores, and copying them made loading 20% slower.
+    fn from_doc(mut doc: Json, model: &Ebm) -> Self {
+        /// Remove the keys the model itself writes, keeping the rest.
+        fn take_others(v: Json, known: &[&str]) -> Map<String, Json> {
+            let mut map = match v {
+                Json::Object(map) => map,
+                _ => Map::new(),
+            };
+            for k in known {
+                map.remove(*k);
+            }
+            map
+        }
+        fn take_list(v: &mut Json, key: &str) -> Vec<Json> {
+            match v.get_mut(key).map(Json::take) {
+                Some(Json::Array(a)) => a,
+                _ => Vec::new(),
+            }
+        }
+        let mut ebm = doc.get_mut("ebm").map(Json::take).unwrap_or_default();
+        let features: Vec<_> = take_list(&mut ebm, "features")
+            .into_iter()
+            .map(|f| take_others(f, &["name", "type", "cuts", "categories"]))
             .collect();
-        let terms: Vec<_> = list("terms")
-            .iter()
-            .map(|t| others(Some(t), &["term_features", "scores"]))
+        let terms: Vec<_> = take_list(&mut ebm, "terms")
+            .into_iter()
+            .map(|t| take_others(t, &["term_features", "scores"]))
             .collect();
         // A table of `key` with this shape in each term, when well formed.
         let tables = |key: &str, without_class_axis: bool| {
@@ -72,18 +86,20 @@ impl Extra {
         let std_devs = tables("standard_deviations", false);
         // One weight per cell: multiclass models have no class axis here.
         let bin_weights = tables("bin_weights", true);
-        Ok(Extra {
-            file: others(Some(&doc), &["version", "ebm"]),
-            ebm: others(Some(ebm), &["outputs", "intercept", "features", "terms"]),
-            output: others(
-                ebm["outputs"].get(0),
-                &["task", "classes", "link", "link_param"],
-            ),
+        let output = take_list(&mut ebm, "outputs")
+            .into_iter()
+            .next()
+            .map(|o| take_others(o, &["task", "classes", "link", "link_param"]))
+            .unwrap_or_default();
+        Extra {
+            file: take_others(doc, &["version", "ebm"]),
+            ebm: take_others(ebm, &["outputs", "intercept", "features", "terms"]),
+            output,
             features,
             terms,
             std_devs,
             bin_weights,
-        })
+        }
     }
 
     pub(crate) fn standard_deviations(&self, term: usize) -> Option<&[f64]> {

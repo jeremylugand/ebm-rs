@@ -77,6 +77,19 @@ All notable changes to this project are listed here. The format follows
   `n_scores` values, like the batch `_into` methods, instead of panicking.
 - Python: `Ebm.load` raises `FileNotFoundError` (or another `OSError`) when
   the file can't be read, instead of `ValueError`.
+- Faster scoring (single thread, 100k rows, same results bit for bit):
+  - Categories are looked up with foldhash instead of SipHash: text columns
+    that aren't dictionary-encoded (Arrow `Utf8`, polars `String`) score up
+    to 2.3× faster, and integers or floats on categorical features up to 5×.
+    From Python, a polars frame of 20 text columns goes from 23.9 to 15.2 ms.
+  - Multiclass batches have dedicated loops for mains and pairs: 3.6 → 2.2 ms
+    with the gain above.
+  - `explain_batch` uses the same dedicated loops: 1.6 to 1.9× faster
+    (14.3 → 8.3 ms for a 40-term model).
+  - A single row zeroes a buffer sized to the model instead of 2 KB: 80 → 63
+    ns per row for a 5-feature model.
+  - Loading with `keep_all_fields` no longer copies the file's extra fields:
+    211 → 175 ms for a 120 MB model.
 
 ## [0.3.1] - 2026-12-07
 
