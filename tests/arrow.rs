@@ -4,11 +4,12 @@
 use std::sync::Arc;
 
 use arrow_array::builder::{BinaryBuilder, StringDictionaryBuilder};
-use arrow_array::types::Int8Type;
+use arrow_array::types::{Decimal256Type, Int8Type};
 use arrow_array::{
-    ArrayRef, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Float64Array, Int8Array,
-    Int32Array, Int64Array, LargeStringArray, NullArray, RecordBatch, StringArray, StringViewArray,
-    UInt64Array,
+    ArrayRef, ArrowPrimitiveType, BinaryViewArray, BooleanArray, Date32Array, Decimal32Array,
+    Decimal64Array, Decimal128Array, Decimal256Array, DictionaryArray, Float64Array, Int8Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, NullArray, RecordBatch,
+    StringArray, StringViewArray, UInt64Array,
 };
 use ebm::{Ebm, Error, Value};
 use serde_json::json;
@@ -215,4 +216,150 @@ fn malformed_batches_are_refused() {
             .decision_function_batch_into(columns, &mut short)),
         Err(Error::OutputLength { .. })
     ));
+}
+
+/// `x` as in `model`, and `c` nominal with one category per text: a row
+/// scores `10 * (index of its text + 1)`, or 0 when missing.
+fn texts_model(texts: &[&str]) -> Ebm {
+    let scores: Vec<f64> = (0..texts.len() + 2).map(|i| 10.0 * i as f64).collect();
+    let j = json!({
+        "version": "1.0",
+        "ebm": {
+            "outputs": [{"task": "regression", "link": "identity"}],
+            "intercept": [0.0],
+            "features": [
+                {"name": "x", "type": "continuous", "cuts": [[1.0, 2.0]]},
+                {"name": "c", "type": "nominal", "categories": [texts]}
+            ],
+            "terms": [{"term_features": ["c"], "scores": scores}]
+        }
+    });
+    Ebm::from_json_str(&j.to_string()).unwrap()
+}
+
+/// `c` binned from `column` scores as `texts`, one per row (`None` missing).
+fn check_texts(column: ArrayRef, texts: &[Option<&str>]) {
+    let mut known: Vec<&str> = texts.iter().flatten().copied().collect();
+    known.sort_unstable();
+    known.dedup();
+    let m = texts_model(&known);
+    let n = texts.len();
+    let b = batch(vec![
+        ("x", Arc::new(Float64Array::from(vec![0.0; n])) as ArrayRef),
+        ("c", column),
+    ]);
+    let want: Vec<f64> = texts
+        .iter()
+        .map(|t| {
+            t.map_or(0.0, |t| {
+                10.0 * (known.iter().position(|&k| k == t).unwrap() + 1) as f64
+            })
+        })
+        .collect();
+    assert_eq!(scores(&m, &b).unwrap(), want, "{texts:?}");
+}
+
+#[test]
+fn decimals_bin_as_the_text_python_shows() {
+    // Scale 0 to 6: fixed point. Beyond, Python's rule: scientific notation
+    // when the exponent is below -6, or when the scale is negative.
+    let cases: &[(i8, i128, &str)] = &[
+        (2, 250, "2.50"),
+        (2, -5, "-0.05"),
+        (7, 123, "0.0000123"),
+        (9, 1_234, "0.000001234"),
+        (7, 1, "1E-7"),
+        (8, -12, "-1.2E-7"),
+        (-2, 12, "1.2E+3"),
+        (-1, -5, "-5E+1"),
+        (-3, 0, "0E+3"),
+    ];
+    for &(scale, value, text) in cases {
+        let decimals: Vec<ArrayRef> = vec![
+            Arc::new(
+                Decimal32Array::from(vec![Some(value as i32), None])
+                    .with_precision_and_scale(9, scale)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal64Array::from(vec![Some(value as i64), None])
+                    .with_precision_and_scale(18, scale)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![Some(value), None])
+                    .with_precision_and_scale(38, scale)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal256Array::from(vec![
+                    Some(<Decimal256Type as ArrowPrimitiveType>::Native::from_i128(
+                        value,
+                    )),
+                    None,
+                ])
+                .with_precision_and_scale(76, scale)
+                .unwrap(),
+            ),
+        ];
+        for column in decimals {
+            check_texts(column, &[Some(text), None]);
+        }
+    }
+
+    // In a dictionary too: "10.0", not the category "10".
+    let keys = Int8Array::from(vec![Some(0), None, Some(1), Some(0)]);
+    let values = Decimal128Array::from(vec![100, 25])
+        .with_precision_and_scale(5, 1)
+        .unwrap();
+    let dict = DictionaryArray::<Int8Type>::try_new(keys, Arc::new(values)).unwrap();
+    check_texts(
+        Arc::new(dict),
+        &[Some("10.0"), None, Some("2.5"), Some("10.0")],
+    );
+}
+
+#[test]
+fn every_binary_and_integer_layout_bins_like_text() {
+    let bytes = [Some(&b"b"[..]), None, Some(b"10")];
+    let texts = [Some("b"), None, Some("10")];
+    check_texts(Arc::new(LargeBinaryArray::from(bytes.to_vec())), &texts);
+    check_texts(Arc::new(BinaryViewArray::from(bytes.to_vec())), &texts);
+    // Integers are categories by their digits: 10 is "10", not "10.0".
+    check_texts(
+        Arc::new(Int32Array::from(vec![Some(3), None, Some(10)])),
+        &[Some("3"), None, Some("10")],
+    );
+    // Exactly, even past 2^53, where a float would round to ...988.
+    check_texts(
+        Arc::new(Int64Array::from(vec![Some((1 << 54) + 3), None])),
+        &[Some("18014398509481987"), None],
+    );
+}
+
+#[test]
+fn dictionaries_of_numbers_and_booleans_bin_like_their_values() {
+    let m = model();
+    let keys = || Int8Array::from(vec![Some(1), None, Some(0), Some(1)]);
+    let floats = DictionaryArray::<Int8Type>::try_new(
+        keys(),
+        Arc::new(Float64Array::from(vec![Some(0.5), Some(2.5)])),
+    )
+    .unwrap();
+    let booleans = DictionaryArray::<Int8Type>::try_new(
+        keys(),
+        Arc::new(BooleanArray::from(vec![false, true])),
+    )
+    .unwrap();
+    let c: ArrayRef = Arc::new(StringArray::from(vec!["a"; 4]));
+    for (x, values) in [(floats, [2.5, 0.5]), (booleans, [1.0, 0.0])] {
+        let b = batch(vec![("x", Arc::new(x) as ArrayRef), ("c", c.clone())]);
+        let rows = [
+            [Value::Number(values[0]), Value::Text("a")],
+            [Value::Missing, Value::Text("a")],
+            [Value::Number(values[1]), Value::Text("a")],
+            [Value::Number(values[0]), Value::Text("a")],
+        ];
+        assert_eq!(scores(&m, &b).unwrap(), row_scores(&m, &rows));
+    }
 }

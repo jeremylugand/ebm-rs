@@ -85,7 +85,9 @@ fn arrow_numbers(arr: &dyn Array) -> std::result::Result<Cow<'_, [f64]>, String>
 
 /// An integer Arrow array as an i64 column, with missing flags if it has nulls.
 fn arrow_integers(arr: &dyn Array) -> std::result::Result<ArrowCol<'_>, String> {
-    let missing = (arr.null_count() > 0).then(|| (0..arr.len()).map(|i| arr.is_null(i)).collect());
+    let missing = arr
+        .logical_nulls()
+        .map(|nulls| nulls.iter().map(|valid| !valid).collect());
     if let DataType::Int64 = arr.data_type() {
         return Ok(ArrowCol::Integers(
             Cow::Borrowed(arr.as_primitive::<Int64Type>().values()),
@@ -145,7 +147,7 @@ fn normalize_arrow_decimals(arr: &dyn Array) -> Option<ArrayRef> {
         DataType::Decimal64(_, scale) => arrow_decimal_strings::<Decimal64Type>(arr, *scale),
         DataType::Decimal128(_, scale) => arrow_decimal_strings::<Decimal128Type>(arr, *scale),
         DataType::Decimal256(_, scale) => arrow_decimal_strings::<Decimal256Type>(arr, *scale),
-        DataType::Dictionary(_, value_type) if value_type.is_decimal() => {
+        DataType::Dictionary(..) => {
             let dict = arr.as_any_dictionary();
             dict.with_values(normalize_arrow_decimals(dict.values().as_ref())?)
         }
