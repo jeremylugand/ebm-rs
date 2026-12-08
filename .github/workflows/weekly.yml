@@ -9,7 +9,8 @@ name: Weekly checks
 #   or raise a normal Python error, never panic (python/tests/test_robustness.py).
 # - fuzz: each cargo-fuzz target for 20 minutes, continuing from last week's
 #   corpus. A crashing input is uploaded as an artifact.
-# - mutants: cargo-mutants on the core crate; every mutant must be caught.
+# - mutants: cargo-mutants on the core crate, with the arrow feature; every
+#   mutant must be caught.
 # - oracle-coverage: which of interpret's prediction-time input code our
 #   comparisons reach (scripts/oracle_coverage.py), with the newest interpret.
 #   A drop below the floor means new interpret rules, or tests that stopped
@@ -122,7 +123,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants
-      - run: cargo mutants -p ebm --jobs 2 --timeout 300
+      - run: cargo mutants -p ebm --features arrow --jobs 2 --timeout 300
       - uses: actions/upload-artifact@v7
         if: always()
         with:
