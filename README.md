@@ -82,7 +82,7 @@ let scores = model.decision_function(&row)?; // raw additive score(s)
 let proba  = model.predict_proba(&row)?;     // classifiers only
 let label  = model.predict(&row)?;           // class label, or value for regression
 let why    = model.explain(&row)?;           // contribution of each term
-for (term, c) in model.term_names().zip(&why.contributions) {
+for (term, c) in model.term_names().zip(why.terms()) {
     println!("{term}: {c:?}");
 }
 ```

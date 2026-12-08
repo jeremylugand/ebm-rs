@@ -734,7 +734,7 @@ impl Model {
     ) -> PyResult<Bound<'py, PyDict>> {
         let exp = self.with_row(row, |v| self.inner.explain(v).map_err(value_error))?;
         let out = PyDict::new(py);
-        for (name, c) in self.inner.term_names().zip(&exp.contributions) {
+        for (name, c) in self.inner.term_names().zip(exp.terms()) {
             if out.contains(name)? {
                 return Err(PyValueError::new_err(format!(
                     "more than one term is named '{name}'; use explain for contributions by position"
