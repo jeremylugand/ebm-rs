@@ -404,35 +404,15 @@ impl Histogram {
     }
 }
 
+/// Add the training rows' gradients and hessians to `hist`, row by row
+/// (with several scores per row: one score per row sums by bin instead).
 #[inline(always)]
-fn fill_histogram<B: Bin>(
-    bins: &[B],
-    grad: &[f64],
-    hess: Option<&[f64]>,
-    k: usize,
-    hist: &mut Histogram,
-) {
-    match hess {
-        None => {
-            for (&b, &g) in bins.iter().zip(grad) {
-                hist.g[b.index()] += g;
-            }
-        }
-        Some(hess) if k == 1 => {
-            for ((&b, &g), &h) in bins.iter().zip(grad).zip(hess) {
-                let b = b.index();
-                hist.g[b] += g;
-                hist.h[b] += h;
-            }
-        }
-        Some(hess) => {
-            for (i, &b) in bins.iter().enumerate() {
-                let b = b.index();
-                for c in 0..k {
-                    hist.g[b * k + c] += grad[i * k + c];
-                    hist.h[b * k + c] += hess[i * k + c];
-                }
-            }
+fn fill_histogram<B: Bin>(bins: &[B], grad: &[f64], hess: &[f64], k: usize, hist: &mut Histogram) {
+    for (i, &b) in bins.iter().enumerate() {
+        let b = b.index();
+        for c in 0..k {
+            hist.g[b * k + c] += grad[i * k + c];
+            hist.h[b * k + c] += hess[i * k + c];
         }
     }
 }
@@ -440,9 +420,12 @@ fn fill_histogram<B: Bin>(
 /// Add `update` to the training rows' scores and refresh their gradients.
 /// With `FUSE`, also add the new gradients (and hessians, unless they are
 /// fixed) to `next_hist`, the histogram of the term binned by `next`: the
-/// next step's histogram, built without another pass over the rows. The
-/// sums are added in the same order as [`fill_histogram`]'s.
-#[inline(always)]
+/// next step's histogram, built without another pass over the rows. With
+/// one score per row, that is in passes over the rows: their scores, their
+/// gradients (a loop on plain arrays, which the compiler vectorizes), then
+/// the histogram (see [`sum_rows`]); `by_bin` lists the rows by bin of the
+/// term of `next`, when it has fewer bins than rows.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn apply_train<B: Bin, N: Bin, const FUSE: bool>(
     objective: Objective,
@@ -454,30 +437,47 @@ fn apply_train<B: Bin, N: Bin, const FUSE: bool>(
     k: usize,
     next: &[N],
     next_hist: &mut Histogram,
+    by_bin: Option<(&[u32], &[u32])>,
 ) {
+    // For RMSE, whose gradients are cheap, a histogram summed by row is
+    // added in the same pass as the gradients, where its waits overlap with
+    // the arithmetic; otherwise the histogram is a pass of its own.
+    let by_bin = by_bin.filter(|_| FUSE);
     match objective {
-        Objective::Rmse => {
-            for (i, &b) in bins.iter().enumerate() {
-                let s = &mut scores[i];
-                *s += update[b.index()];
-                grad[i] = (*s - y[i]) * w[i];
-                if FUSE {
-                    next_hist.g[next[i].index()] += grad[i];
+        Objective::Rmse => match by_bin {
+            Some(by_bin) => {
+                for (i, &b) in bins.iter().enumerate() {
+                    let s = &mut scores[i];
+                    *s += update[b.index()];
+                    grad[i] = (*s - y[i]) * w[i];
+                }
+                sum_rows(Some(by_bin), next, grad, &mut next_hist.g);
+            }
+            None => {
+                for (i, &b) in bins.iter().enumerate() {
+                    let s = &mut scores[i];
+                    *s += update[b.index()];
+                    grad[i] = (*s - y[i]) * w[i];
+                    if FUSE {
+                        next_hist.g[next[i].index()] += grad[i];
+                    }
                 }
             }
-        }
+        },
         Objective::Binary => {
-            for (i, &b) in bins.iter().enumerate() {
-                let s = &mut scores[i];
+            // In passes, so that the gradients' loop runs on plain arrays,
+            // which the compiler vectorizes.
+            for (s, &b) in scores.iter_mut().zip(bins) {
                 *s += update[b.index()];
-                let p = sigmoid(*s);
-                grad[i] = (p - y[i]) * w[i];
-                hess[i] = p * (1.0 - p) * w[i];
-                if FUSE {
-                    let n = next[i].index();
-                    next_hist.g[n] += grad[i];
-                    next_hist.h[n] += hess[i];
-                }
+            }
+            binary_gradients(y, w, scores, grad, hess);
+            if FUSE {
+                sum_rows_2(
+                    by_bin,
+                    next,
+                    (grad, hess),
+                    (&mut next_hist.g, &mut next_hist.h),
+                );
             }
         }
         Objective::Multiclass(_) => {
@@ -509,14 +509,21 @@ fn apply_train<B: Bin, N: Bin, const FUSE: bool>(
 }
 
 /// Add `update` to the validation rows' scores, and return their loss sum.
-#[inline(always)]
+/// For log loss on two classes, in three passes: the scores, then each
+/// row's loss into `losses` (a loop on plain arrays, which the compiler
+/// vectorizes), then their sum, in row order.
+#[inline(never)]
 fn apply_validation<B: Bin>(
     objective: Objective,
     bins: &[B],
     update: &[f64],
     (y, w, scores): (&[f64], &[f64], &mut [f64]),
     k: usize,
+    losses: &mut Vec<f64>,
 ) -> f64 {
+    if objective == Objective::Binary {
+        return binary_validation(bins, update, (y, w, scores), losses);
+    }
     let mut total = 0.0;
     for (i, &b) in bins.iter().enumerate() {
         let b = b.index();
@@ -527,6 +534,121 @@ fn apply_validation<B: Bin>(
         total += loss(objective, y[i], w[i], s);
     }
     total
+}
+
+/// Add each row's value to `sums[bin]`. With `by_bin`, bin by bin:
+/// `order` lists the rows by bin, in row order within a bin, and bin `b`'s
+/// rows are `order[starts[b]..starts[b + 1]]`; each bin is summed in a
+/// register, with no wait on the previous row's sum when consecutive rows
+/// share a bin. Otherwise row by row, for terms with more bins than rows.
+/// Either way, the same sums in the same order.
+#[inline(always)]
+fn sum_rows<N: Bin>(
+    by_bin: Option<(&[u32], &[u32])>,
+    bins: &[N],
+    values: &[f64],
+    sums: &mut [f64],
+) {
+    match by_bin {
+        Some((order, starts)) => sum_by_bin(order, starts, values, sums),
+        None => {
+            for (&b, &v) in bins.iter().zip(values) {
+                sums[b.index()] += v;
+            }
+        }
+    }
+}
+
+/// Sum a term's histogram by bin when two rows fall in the same bin at
+/// least this often, and there are at least this many rows per bin on
+/// average (see `Booster::by_bin`).
+const SAME_BIN_MIN: f64 = 1.0 / 16.0;
+const ROWS_PER_BIN_MIN: usize = 8;
+
+// Not inlined, to keep the boosting loop's code as it was where the
+// histograms are summed by row.
+#[inline(never)]
+fn sum_by_bin(order: &[u32], starts: &[u32], values: &[f64], sums: &mut [f64]) {
+    for (b, sum) in sums.iter_mut().enumerate() {
+        let mut total = *sum;
+        for &r in &order[starts[b] as usize..starts[b + 1] as usize] {
+            total += values[r as usize];
+        }
+        *sum = total;
+    }
+}
+
+#[inline(never)]
+fn sum_by_bin_2(
+    order: &[u32],
+    starts: &[u32],
+    (a, b): (&[f64], &[f64]),
+    (sums_a, sums_b): (&mut [f64], &mut [f64]),
+) {
+    for bin in 0..sums_a.len() {
+        let (mut ta, mut tb) = (sums_a[bin], sums_b[bin]);
+        for &r in &order[starts[bin] as usize..starts[bin + 1] as usize] {
+            ta += a[r as usize];
+            tb += b[r as usize];
+        }
+        sums_a[bin] = ta;
+        sums_b[bin] = tb;
+    }
+}
+
+/// [`sum_rows`] for two values per row.
+#[inline(always)]
+fn sum_rows_2<N: Bin>(
+    by_bin: Option<(&[u32], &[u32])>,
+    bins: &[N],
+    (a, b): (&[f64], &[f64]),
+    (sums_a, sums_b): (&mut [f64], &mut [f64]),
+) {
+    match by_bin {
+        Some((order, starts)) => sum_by_bin_2(order, starts, (a, b), (sums_a, sums_b)),
+        None => {
+            for (i, &bin) in bins.iter().enumerate() {
+                sums_a[bin.index()] += a[i];
+                sums_b[bin.index()] += b[i];
+            }
+        }
+    }
+}
+
+fn binary_gradients(y: &[f64], w: &[f64], scores: &[f64], grad: &mut [f64], hess: &mut [f64]) {
+    let n = scores.len();
+    let (y, w, grad, hess) = (&y[..n], &w[..n], &mut grad[..n], &mut hess[..n]);
+    for i in 0..n {
+        let p = sigmoid(scores[i]);
+        grad[i] = (p - y[i]) * w[i];
+        hess[i] = p * (1.0 - p) * w[i];
+    }
+}
+
+/// [`apply_validation`] for log loss on two classes. Not inlined, to keep
+/// the other objectives' loop as it was.
+#[inline(never)]
+fn binary_validation<B: Bin>(
+    bins: &[B],
+    update: &[f64],
+    (y, w, scores): (&[f64], &[f64], &mut [f64]),
+    losses: &mut Vec<f64>,
+) -> f64 {
+    for (s, &b) in scores.iter_mut().zip(bins) {
+        *s += update[b.index()];
+    }
+    losses.clear();
+    losses.resize(scores.len(), 0.0);
+    row_losses_binary(y, w, scores, losses);
+    losses.iter().fold(0.0, |total, &l| total + l)
+}
+
+fn row_losses_binary(y: &[f64], w: &[f64], scores: &[f64], out: &mut [f64]) {
+    let n = out.len();
+    let (y, w, scores) = (&y[..n], &w[..n], &scores[..n]);
+    for i in 0..n {
+        out[i] = loss(Objective::Binary, y[i], w[i], &scores[i..i + 1]);
+    }
 }
 
 /// One leaf's sums.
@@ -629,6 +751,13 @@ struct Booster<'a> {
     /// [`apply`](Self::apply) from the gradients as they are now.
     next_hist: Histogram,
     next_term: Option<usize>,
+    /// Scratch space for the validation rows' losses.
+    losses: Vec<f64>,
+    /// Per term whose histogram is summed by bin (see [`sum_rows`]; one
+    /// score per row only): the training rows sorted by bin (in row order
+    /// within a bin), and where each bin's rows start, with a last entry
+    /// for the end.
+    by_bin: Vec<Option<(Vec<u32>, Vec<u32>)>>,
     shapes: Vec<Shape>,
     /// Per term: the training rows in each bin, which never change.
     counts: Vec<Vec<usize>>,
@@ -702,6 +831,40 @@ impl<'a> Booster<'a> {
                 })
                 .collect()
         });
+        let by_bin = counts
+            .iter()
+            .zip(&train.bins)
+            .map(|(counts, column)| {
+                // Summing by bin pays when rows would wait on each other,
+                // falling in the same bin as the previous row (about as often
+                // as two random rows do); not with few rows per bin, where
+                // going over the bins costs more.
+                let same_bin: f64 = counts
+                    .iter()
+                    .map(|&c| (c as f64 / n.max(1) as f64).powi(2))
+                    .sum();
+                let by_bin =
+                    k == 1 && n >= ROWS_PER_BIN_MIN * counts.len() && same_bin >= SAME_BIN_MIN;
+                if !by_bin {
+                    return None;
+                }
+                let mut starts = Vec::with_capacity(counts.len() + 1);
+                let mut at = 0u32;
+                starts.push(0);
+                for &c in counts {
+                    at += c as u32;
+                    starts.push(at);
+                }
+                let mut next = starts.clone();
+                let mut order = vec![0u32; n];
+                with_bins!(column, bins => for (r, &b) in bins.iter().enumerate() {
+                    let slot = &mut next[b.index()];
+                    order[*slot as usize] = r as u32;
+                    *slot += 1;
+                });
+                Some((order, starts))
+            })
+            .collect();
         Booster {
             params,
             objective: data.objective,
@@ -715,6 +878,8 @@ impl<'a> Booster<'a> {
             hist: Histogram::default(),
             next_hist: Histogram::default(),
             next_term: None,
+            losses: Vec::new(),
+            by_bin,
             shapes,
             counts,
             fixed_hessians,
@@ -757,9 +922,23 @@ impl<'a> Booster<'a> {
                 .fixed_hessians
                 .is_none()
                 .then_some(self.hess.as_slice());
-            with_bins!(&self.train.bins[fi], bins => {
-                fill_histogram(bins, &self.grad, hess, k, &mut self.hist)
-            });
+            if k == 1 {
+                let by_bin = self.by_bin[fi].as_ref().map(|(o, s)| (&o[..], &s[..]));
+                let hist = &mut self.hist;
+                with_bins!(&self.train.bins[fi], bins => match hess {
+                    None => sum_rows(by_bin, bins, &self.grad, &mut hist.g),
+                    Some(hess) => sum_rows_2(
+                        by_bin,
+                        bins,
+                        (&self.grad, hess),
+                        (&mut hist.g, &mut hist.h),
+                    ),
+                });
+            } else {
+                with_bins!(&self.train.bins[fi], bins => {
+                    fill_histogram(bins, &self.grad, &self.hess, k, &mut self.hist)
+                });
+            }
         }
         let (update, gain) = match self.shapes[fi] {
             Shape::Main { nominal, n_bins } => self.main_split(nominal, n_bins, random, rng),
@@ -1515,18 +1694,22 @@ impl<'a> Booster<'a> {
         let (grad, hess, next_hist) = (&mut self.grad, &mut self.hess, &mut self.next_hist);
         let rows = (&t.y[..], &t.w[..], &mut t.scores[..]);
         match next {
-            Some(nf) => with_bins!(&t.bins[fi], bins => with_bins!(&t.bins[nf], next_bins => {
-                apply_train::<_, _, true>(
-                    objective, bins, update, rows, grad, hess, k, next_bins, next_hist,
-                )
-            })),
+            Some(nf) => {
+                let by_bin = self.by_bin[nf].as_ref().map(|(o, s)| (&o[..], &s[..]));
+                with_bins!(&t.bins[fi], bins => with_bins!(&t.bins[nf], next_bins => {
+                    apply_train::<_, _, true>(
+                        objective, bins, update, rows, grad, hess, k, next_bins, next_hist,
+                        by_bin,
+                    )
+                }))
+            }
             None => with_bins!(&t.bins[fi], bins => apply_train::<_, u8, false>(
-                objective, bins, update, rows, grad, hess, k, &[], next_hist,
+                objective, bins, update, rows, grad, hess, k, &[], next_hist, None,
             )),
         }
-        let v = &mut self.validation;
+        let (v, losses) = (&mut self.validation, &mut self.losses);
         with_bins!(&v.bins[fi], bins => {
-            apply_validation(objective, bins, update, (&v.y, &v.w, &mut v.scores), k)
+            apply_validation(objective, bins, update, (&v.y, &v.w, &mut v.scores), k, losses)
         })
     }
 }

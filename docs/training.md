@@ -124,10 +124,19 @@ vary by up to 2×.
    (`u8`/`u16`) bin columns; bin counts and RMSE hessians computed once per
    bag; a scalar split search; copying only the changed terms of the best
    model; inline `exp` and `log1p` instead of the system's; the next step's
-   histogram built while updating the gradients. Tried and dropped: several
-   histogram accumulators (slower at the same number of steps). Ideas left:
-   `f32` gradients, SIMD for the validation loss, and parallelism inside a
-   bag when bags don't divide evenly over the cores.
+   histogram built while updating the gradients; with one score per row,
+   gradients and validation losses computed in loops on plain arrays,
+   which the compiler vectorizes, and histograms summed bin by bin from
+   each term's rows sorted by bin, so that consecutive rows in the same bin
+   don't wait on each other (the same sums, in the same order), for terms
+   whose rows are concentrated in few bins. Tried and
+   dropped: several histogram accumulators (they change the order of the
+   sums, and the bin-by-bin sums are faster); parallelism inside a bag,
+   blocks of rows on the idle cores when bags don't divide evenly over them
+   (a step is 30 to 150 µs: waking the other cores costs as much, and a
+   step waits for its slowest block, so it was slower on 4 performance and
+   6 efficiency cores). Ideas left: `f32` gradients, a cheaper `exp` (both
+   change the models' last bits), and the multiclass loops.
 2. **Features**: ordinal features with a given order, `exclude`, monotone
    constraints, `inner_bags`, `reg_alpha`, `missing="low"/"high"/"gain"`,
    `init_score`, explicit bags, chosen pairs (a list instead of a count),
