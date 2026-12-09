@@ -16,6 +16,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow_array::RecordBatch;
+use ebm::train::{EbmTrainer, Target};
 use ebm::{
     BinLayout, ClassLabel, Column, Ebm, FeatureKind, Link, LoadOptions, Prediction, Task, TermRef,
     Value,
@@ -26,8 +27,8 @@ use numpy::{
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMapping, PySequence, PySet, PyString,
-    PyTuple,
+    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMapping, PySequence, PySet,
+    PyString, PyTuple,
 };
 use pyo3_arrow::{PyRecordBatch, PyTable};
 
@@ -310,37 +311,8 @@ impl Model {
         parallel: bool,
         n_rows: usize,
     ) -> PyResult<Py<PyAny>> {
-        // Values borrow the text owned by their Read, so collect them first.
-        let values: Vec<Vec<Value<'_>>> = prepared
-            .iter()
-            .map(|p| match p {
-                Prepared::Codes(_, reads) | Prepared::Objects(ObjectColumn::Values(reads)) => {
-                    reads.iter().map(Read::value).collect()
-                }
-                _ => Vec::new(),
-            })
-            .collect();
-        let columns: Vec<Column> = prepared
-            .iter()
-            .zip(&values)
-            .map(|(p, values)| match p {
-                Prepared::Numbers(v) => Column::Numbers(v),
-                Prepared::Integers(v, missing) => Column::Integers {
-                    values: v,
-                    missing: *missing,
-                },
-                Prepared::Codes(codes, _) => Column::Codes {
-                    codes,
-                    categories: values,
-                },
-                Prepared::Objects(ObjectColumn::Numbers(v)) => Column::Numbers(v),
-                Prepared::Objects(ObjectColumn::Integers(v, missing)) => Column::Integers {
-                    values: v,
-                    missing: missing.as_deref(),
-                },
-                Prepared::Objects(ObjectColumn::Values(_)) => Column::Values(values),
-            })
-            .collect();
+        let values = prepared_values(prepared);
+        let columns = prepared_columns(prepared, &values);
         let n = columns.first().map_or(n_rows, Column::len);
         let m = self.ebm();
         let out = py
@@ -570,6 +542,80 @@ impl Model {
             Output::Classes(v) => v.into_pyarray(py).reshape(shape)?.into_any().unbind(),
         })
     }
+}
+
+/// The values of the columns that have some (codes' categories and object
+/// columns): they borrow the text owned by their `Read`, so they are
+/// collected before the columns that borrow them.
+fn prepared_values<'a>(prepared: &'a [Prepared<'_>]) -> Vec<Vec<Value<'a>>> {
+    prepared
+        .iter()
+        .map(|p| match p {
+            Prepared::Codes(_, reads) | Prepared::Objects(ObjectColumn::Values(reads)) => {
+                reads.iter().map(Read::value).collect()
+            }
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// Prepared columns as `Column`s, with the values from [`prepared_values`].
+fn prepared_columns<'a>(
+    prepared: &'a [Prepared<'_>],
+    values: &'a [Vec<Value<'a>>],
+) -> Vec<Column<'a>> {
+    prepared
+        .iter()
+        .zip(values)
+        .map(|(p, values)| match p {
+            Prepared::Numbers(v) => Column::Numbers(v),
+            Prepared::Integers(v, missing) => Column::Integers {
+                values: v,
+                missing: *missing,
+            },
+            Prepared::Codes(codes, _) => Column::Codes {
+                codes,
+                categories: values,
+            },
+            Prepared::Objects(ObjectColumn::Numbers(v)) => Column::Numbers(v),
+            Prepared::Objects(ObjectColumn::Integers(v, missing)) => Column::Integers {
+                values: v,
+                missing: missing.as_deref(),
+            },
+            Prepared::Objects(ObjectColumn::Values(_)) => Column::Values(values),
+        })
+        .collect()
+}
+
+/// Column specs borrowed as plain Rust data; `categorical(j)` says whether
+/// column `j` is read as categories (see [`read_value`]).
+fn prepare<'a>(
+    specs: &'a [Spec<'_>],
+    categorical: impl Fn(usize) -> bool,
+) -> PyResult<Vec<Prepared<'a>>> {
+    specs
+        .iter()
+        .enumerate()
+        .map(|(j, s)| {
+            let categorical = categorical(j);
+            Ok(match s {
+                Spec::Numbers(a) => Prepared::Numbers(a.as_slice().map_err(value_error)?),
+                Spec::Integers(a, mask) => Prepared::Integers(
+                    a.as_slice().map_err(value_error)?,
+                    mask.as_ref()
+                        .map(|m| m.as_slice().map_err(value_error))
+                        .transpose()?,
+                ),
+                Spec::Codes(codes, cats) => Prepared::Codes(
+                    codes.as_slice().map_err(value_error)?,
+                    cats.iter()
+                        .map(|o| read_value(o, categorical))
+                        .collect::<PyResult<_>>()?,
+                ),
+                Spec::Values(items) => Prepared::Objects(object_column(items, categorical)?),
+            })
+        })
+        .collect()
 }
 
 /// A column borrowed as plain Rust data, so scoring can run without the GIL.
@@ -973,29 +1019,7 @@ impl Model {
             .map(|s| parse_spec(&s))
             .collect::<PyResult<Vec<_>>>()?;
 
-        let prepared = specs
-            .iter()
-            .enumerate()
-            .map(|(j, s)| {
-                let categorical = categorical(&m, j);
-                Ok(match s {
-                    Spec::Numbers(a) => Prepared::Numbers(a.as_slice().map_err(value_error)?),
-                    Spec::Integers(a, mask) => Prepared::Integers(
-                        a.as_slice().map_err(value_error)?,
-                        mask.as_ref()
-                            .map(|m| m.as_slice().map_err(value_error))
-                            .transpose()?,
-                    ),
-                    Spec::Codes(codes, cats) => Prepared::Codes(
-                        codes.as_slice().map_err(value_error)?,
-                        cats.iter()
-                            .map(|o| read_value(o, categorical))
-                            .collect::<PyResult<_>>()?,
-                    ),
-                    Spec::Values(items) => Prepared::Objects(object_column(items, categorical)?),
-                })
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let prepared = prepare(&specs, |j| categorical(&m, j))?;
         self.score_prepared(py, op, &prepared, parallel, n_rows)
     }
 
@@ -1113,8 +1137,176 @@ impl Model {
     }
 }
 
+/// One class label from Python: a bool, an int, a float or a string (numpy
+/// scalars included).
+fn class_from_py(obj: &Bound<'_, PyAny>) -> PyResult<ClassLabel> {
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(ClassLabel::Bool(obj.extract()?));
+    }
+    if obj.is_instance_of::<PyString>() {
+        return Ok(ClassLabel::Str(obj.extract()?));
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        return Ok(ClassLabel::Float(obj.extract()?));
+    }
+    if let Ok(n) = obj.extract::<i64>() {
+        return Ok(ClassLabel::Int(n));
+    }
+    Err(PyTypeError::new_err(format!(
+        "class labels must be bools, ints, floats or strings, got '{}'",
+        obj.get_type().name()?
+    )))
+}
+
+fn feature_kind(kind: Option<&str>) -> PyResult<Option<FeatureKind>> {
+    Ok(match kind {
+        None | Some("auto") => None,
+        Some("continuous") => Some(FeatureKind::Continuous),
+        Some("nominal") => Some(FeatureKind::Nominal),
+        Some("ordinal") => Some(FeatureKind::Ordinal),
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "unknown feature type '{other}': expected 'auto', 'continuous' or 'nominal'"
+            )));
+        }
+    })
+}
+
+/// The trainer for `task`, with the settings in `params` (names as in
+/// `EbmTrainer`'s builder methods).
+fn trainer(
+    task: &str,
+    params: &Bound<'_, PyDict>,
+    kinds: &[Option<FeatureKind>],
+) -> PyResult<EbmTrainer> {
+    let mut t = match task {
+        "classification" => EbmTrainer::classifier(),
+        "regression" => EbmTrainer::regressor(),
+        other => return Err(PyValueError::new_err(format!("unknown task '{other}'"))),
+    };
+    for (key, value) in params.iter() {
+        let key: String = key.extract()?;
+        t = match key.as_str() {
+            "max_bins" => t.max_bins(value.extract()?),
+            "max_interaction_bins" => t.max_interaction_bins(value.extract()?),
+            "interactions" => t.interactions(value.extract()?),
+            "interactions_per_feature" => t.interactions_per_feature(value.extract()?),
+            "validation_size" => t.validation_size(value.extract()?),
+            "outer_bags" => t.outer_bags(value.extract()?),
+            "random_state" => t.random_state(value.extract()?),
+            "learning_rate" => t.learning_rate(value.extract()?),
+            "greedy_ratio" => t.greedy_ratio(value.extract()?),
+            "smoothing_rounds" => t.smoothing_rounds(value.extract()?),
+            "interaction_smoothing_rounds" => t.interaction_smoothing_rounds(value.extract()?),
+            "max_rounds" => t.max_rounds(value.extract()?),
+            "early_stopping_rounds" => t.early_stopping_rounds(value.extract()?),
+            "early_stopping_tolerance" => t.early_stopping_tolerance(value.extract()?),
+            "min_samples_leaf" => t.min_samples_leaf(value.extract()?),
+            "min_hessian" => t.min_hessian(value.extract()?),
+            "reg_lambda" => t.reg_lambda(value.extract()?),
+            "max_delta_step" => t.max_delta_step(value.extract()?),
+            "gain_scale" => t.gain_scale(value.extract()?),
+            "min_cat_samples" => t.min_cat_samples(value.extract()?),
+            "cat_smooth" => t.cat_smooth(value.extract()?),
+            other => {
+                return Err(PyValueError::new_err(format!("unknown setting '{other}'")));
+            }
+        };
+    }
+    Ok(t.feature_kinds(kinds))
+}
+
+/// Train a model (feature `train` of the `ebm` crate). `data` is a list of
+/// column specs (as for scoring), in the order of `names`, or anything with
+/// `__arrow_c_stream__`, whose columns `names` are used (all of them when
+/// `names` is None). `target` is a float64 array for regression, a list of
+/// labels for classification. The GIL is released while training.
+#[pyfunction]
+#[pyo3(signature = (task, names, data, kinds, target, sample_weight, params))]
+#[allow(clippy::too_many_arguments)]
+fn train(
+    py: Python<'_>,
+    task: &str,
+    names: Option<Vec<String>>,
+    data: &Bound<'_, PyAny>,
+    kinds: Vec<Option<String>>,
+    target: &Bound<'_, PyAny>,
+    sample_weight: Option<PyReadonlyArray1<'_, f64>>,
+    params: &Bound<'_, PyDict>,
+) -> PyResult<Model> {
+    let kinds: Vec<Option<FeatureKind>> = kinds
+        .iter()
+        .map(|k| feature_kind(k.as_deref()))
+        .collect::<PyResult<_>>()?;
+    let trainer = trainer(task, params, &kinds)?;
+    let values: Option<PyReadonlyArray1<'_, f64>> = (task == "regression")
+        .then(|| target.extract())
+        .transpose()?;
+    let labels: Vec<ClassLabel> = if values.is_none() {
+        target
+            .try_iter()?
+            .map(|o| class_from_py(&o?))
+            .collect::<PyResult<_>>()?
+    } else {
+        Vec::new()
+    };
+    let target = match &values {
+        Some(y) => Target::Values(y.as_slice().map_err(value_error)?),
+        None => Target::Classes(&labels),
+    };
+    let weights = sample_weight
+        .as_ref()
+        .map(|w| w.as_slice().map_err(value_error))
+        .transpose()?;
+    let fit = |names: &[&str], columns: &[Column<'_>]| match weights {
+        Some(w) => trainer.fit_weighted(names, columns, target, w),
+        None => trainer.fit(names, columns, target),
+    };
+
+    let ebm = if let Ok(specs) = data.cast::<PyList>() {
+        let names = names.ok_or_else(|| PyValueError::new_err("names are needed with specs"))?;
+        if names.len() != specs.len() {
+            return Err(PyValueError::new_err(format!(
+                "got {} names for {} columns",
+                names.len(),
+                specs.len()
+            )));
+        }
+        let specs = specs
+            .iter()
+            .map(|s| parse_spec(&s))
+            .collect::<PyResult<Vec<_>>>()?;
+        let nominal = |j: usize| {
+            kinds
+                .get(j)
+                .copied()
+                .flatten()
+                .is_some_and(|k| k != FeatureKind::Continuous)
+        };
+        let prepared = prepare(&specs, nominal)?;
+        let values = prepared_values(&prepared);
+        let columns = prepared_columns(&prepared, &values);
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        py.detach(|| fit(&name_refs, &columns))
+    } else {
+        let table: PyTable = data.extract()?;
+        let (batches, schema) = table.into_inner();
+        let names: Vec<String> =
+            names.unwrap_or_else(|| schema.fields().iter().map(|f| f.name().clone()).collect());
+        py.detach(|| {
+            let batch = arrow_select::concat::concat_batches(&schema, &batches)
+                .map_err(|e| ebm::Error::Training(e.to_string()))?;
+            let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            ebm::arrow_columns(&batch, &name_refs, |columns| fit(&name_refs, columns))
+        })
+    }
+    .map_err(value_error)?;
+    Model::new(py, ebm)
+}
+
 #[pymodule]
 fn _ebm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Model>()?;
+    m.add_function(wrap_pyfunction!(train, m)?)?;
     Ok(())
 }

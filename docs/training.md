@@ -69,22 +69,25 @@ row, both checked against a brute-force search.
 | california (16,512 rows, 8 features) | RMSE | 0.5511 | 0.5512 |
 | adult (39,073 rows, 14 features) | AUC | 0.9279 | 0.9279 |
 
+Times: the median of 3 runs (`--repeat 3`), one run for adult.
+
 | dataset | interpret | ebm-rs | ebm-rs vs interpret |
 |---|---:|---:|---|
-| breast_cancer | 1.97 s | 0.18 s | 10.9× faster |
-| wine | 0.17 s | 0.07 s | 2.5× faster |
-| diabetes | 0.17 s | 0.05 s | 3.5× faster |
-| california | 3.65 s | 3.81 s | the same (4% slower) |
-| adult | 145 s | 83 s | 1.7× faster |
+| breast_cancer | 0.49 s | 0.16 s | 3.1× faster |
+| wine | 0.16 s | 0.07 s | 2.2× faster |
+| diabetes | 0.15 s | 0.05 s | 3.0× faster |
+| california | 3.39 s | 3.38 s | the same |
+| adult | 141 s | 81 s | 1.7× faster |
 
-Synthetic binary data, 10 continuous and 2 nominal features (`--scaling`):
+### Synthetic data
 
-| rows | interpret | ebm-rs | ebm-rs vs interpret |
-|---:|---:|---:|---|
-| 10,000 | 3.2 s | 1.3 s | 2.6× faster |
-| 30,000 | 4.6 s | 4.0 s | 1.1× faster |
-| 100,000 | 18.7 s | 18.0 s | 1.04× faster |
-| 300,000 | 69.6 s | 65.2 s | 1.07× faster |
+Binary target, 10 continuous and 2 nominal features (`--scaling`), one run:
+
+| rows | interpret, mains only | ebm-rs, mains only | interpret, with pairs | ebm-rs, with pairs |
+|---:|---:|---:|---:|---:|
+| 10,000 | 2.98 s | 1.04 s (2.9× faster) | 7.29 s | 3.97 s (1.8× faster) |
+| 30,000 | 4.28 s | 3.40 s (1.3× faster) | 11.1 s | 8.44 s (1.3× faster) |
+| 100,000 | 18.0 s | 15.3 s (1.2× faster) | 32.4 s | 26.5 s (1.2× faster) |
 
 Both take about the same number of boosting steps before early stopping.
 ebm-rs wins most on small data, where interpret's fixed costs dominate, and
@@ -106,16 +109,16 @@ vary by up to 2×.
 - Output: an `Ebm` with standard deviations, bagged scores, bagged
   intercepts and bin weights, written in `interpret`'s JSON.
 - Bags trained in parallel with the `parallel` feature.
+- Python: `ebm_rs.ExplainableBoostingClassifier` / `Regressor`, with
+  scikit-learn's API and interpret's parameter names and defaults, taking
+  pandas, polars, Arrow, numpy, dicts and rows as prediction does; checked to
+  give the same model from every input type.
 - `scripts/compare_training.py`: accuracy and time against `interpret` on
   public datasets.
 
 ## Next
 
-1. **Python bindings**: `ebm_rs.ExplainableBoostingClassifier` /
-   `Regressor` with scikit-learn's `fit` / `predict` API and interpret's
-   parameter names, taking pandas, polars, Arrow and numpy as prediction
-   does.
-2. **Speed**: faster than interpret on large data too, by a margin. Done
+1. **Speed**: faster than interpret on large data too, by a margin. Done
    so far, each checked to give the same models as before (except the
    math functions, accurate to 3e-14): rows of each bag gathered in narrow
    (`u8`/`u16`) bin columns; bin counts and RMSE hessians computed once per
@@ -125,11 +128,11 @@ vary by up to 2×.
    histogram accumulators (slower at the same number of steps). Ideas left:
    `f32` gradients, SIMD for the validation loss, and parallelism inside a
    bag when bags don't divide evenly over the cores.
-3. **Features**: ordinal features with a given order, `exclude`, monotone
+2. **Features**: ordinal features with a given order, `exclude`, monotone
    constraints, `inner_bags`, `reg_alpha`, `missing="low"/"high"/"gain"`,
    `init_score`, explicit bags, chosen pairs (a list instead of a count),
    triples, purification of pairs into the mains.
-4. **Objectives**: Poisson, Tweedie, Gamma (log link), quantile, and others
+3. **Objectives**: Poisson, Tweedie, Gamma (log link), quantile, and others
    interpret supports.
-5. **Parity tests**: a random-model suite like `test_random_models.py` that
+4. **Parity tests**: a random-model suite like `test_random_models.py` that
    checks ebm-rs is never meaningfully less accurate than interpret.

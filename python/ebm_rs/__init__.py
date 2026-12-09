@@ -1,4 +1,5 @@
-"""Fast inference for InterpretML Explainable Boosting Machines.
+"""Fast inference for InterpretML Explainable Boosting Machines, and
+training without interpret (experimental).
 
 Train with `interpret`, then score with ebm-rs::
 
@@ -9,6 +10,15 @@ Train with `interpret`, then score with ebm-rs::
     p = model.predict_proba_one({"age": 42, "color": "blue"})
 
 Results match interpret's to floating-point rounding.
+
+Or train with ebm-rs, with scikit-learn's API and interpret's parameter
+names and defaults (experimental)::
+
+    from ebm_rs import ExplainableBoostingClassifier
+
+    clf = ExplainableBoostingClassifier().fit(X, y)
+    proba = clf.predict_proba(X_test)
+    clf.ebm_                                # the trained model, as an Ebm
 
 Models can also be inspected, edited and saved back in interpret's format::
 
@@ -32,7 +42,7 @@ from numpy.typing import NDArray
 
 from ._ebm_rs import Model as _Model
 
-__all__ = ["Ebm"]
+__all__ = ["Ebm", "ExplainableBoostingClassifier", "ExplainableBoostingRegressor"]
 __version__ = "0.4.0"
 
 _Op = Literal["decision_function", "predict_proba", "predict", "explain"]
@@ -388,46 +398,51 @@ class Ebm:
             s = df[name]
             if isinstance(s, pd.DataFrame):
                 raise ValueError(f"input has more than one column named {name!r}")
-            dtype = s.dtype
-            if dtype.kind in "mM":
-                raise TypeError(
-                    f"column {name!r}: unsupported pandas dtype {dtype} (interpret refuses it too)"
-                )
-            if isinstance(dtype, pd.CategoricalDtype):
-                codes = _aligned(np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32))
-                categories = s.cat.categories
-                if kinds[name] == "continuous":
-                    # interpret reads a categorical column on a continuous feature
-                    # through its categories' text (numpy's), so True is "True"
-                    # (unknown) and float32 0.1 is "0.1".
-                    categories = np.asarray(categories.to_numpy()).astype(np.str_)
-                specs.append(("codes", codes, categories.tolist()))
-            elif dtype.kind in "iu":
-                # Exact integers; nullable dtypes (Int64, UInt8, ...) carry a mask.
-                missing = s.isna().to_numpy()
-                if missing.any():
-                    if dtype.kind == "u" and not missing.all() and s.max() > _I64_MAX:
-                        specs.append(("values", s.tolist()))
-                    else:
-                        values = s.to_numpy(dtype=np.int64, na_value=0)
-                        specs.append(("integers", _aligned(np.ascontiguousarray(values)), missing))
-                else:
-                    specs.append(_integer_spec(s.to_numpy()))
-            elif dtype.kind in "bf":
-                arr = s.to_numpy(dtype=np.float64, na_value=np.nan)
-                specs.append(("numbers", _aligned(np.ascontiguousarray(arr))))
-            elif pd.api.types.infer_dtype(s, skipna=True) in ("string", "empty"):
-                # Text: factorize in pandas' C code, so each distinct value
-                # crosses into Rust once instead of once per row.
-                codes, uniques = pd.factorize(s, use_na_sentinel=True)
-                codes = _aligned(np.ascontiguousarray(codes, dtype=np.int32))
-                specs.append(("codes", codes, list(uniques)))
-            else:
-                # Numbers (maybe mixed with text): value by value. factorize
-                # merges values that compare equal in Python but that interpret
-                # bins apart, such as 10**16 and 1e16, or np.float32(0) and 1e-85.
-                specs.append(("values", s.tolist()))
+            specs.append(_pandas_column_spec(name, s, kinds[name] == "continuous"))
         return specs
+
+
+def _pandas_column_spec(name: str, s: Any, continuous: bool) -> _Spec:
+    """One pandas column as a spec; ``continuous`` says how the feature
+    reads a categorical column."""
+    import pandas as pd
+
+    dtype = s.dtype
+    if dtype.kind in "mM":
+        raise TypeError(
+            f"column {name!r}: unsupported pandas dtype {dtype} (interpret refuses it too)"
+        )
+    if isinstance(dtype, pd.CategoricalDtype):
+        codes = _aligned(np.ascontiguousarray(s.cat.codes.to_numpy(), dtype=np.int32))
+        categories = s.cat.categories
+        if continuous:
+            # interpret reads a categorical column on a continuous feature
+            # through its categories' text (numpy's), so True is "True"
+            # (unknown) and float32 0.1 is "0.1".
+            categories = np.asarray(categories.to_numpy()).astype(np.str_)
+        return ("codes", codes, categories.tolist())
+    if dtype.kind in "iu":
+        # Exact integers; nullable dtypes (Int64, UInt8, ...) carry a mask.
+        missing = s.isna().to_numpy()
+        if missing.any():
+            if dtype.kind == "u" and not missing.all() and s.max() > _I64_MAX:
+                return ("values", s.tolist())
+            values = s.to_numpy(dtype=np.int64, na_value=0)
+            return ("integers", _aligned(np.ascontiguousarray(values)), missing)
+        return _integer_spec(s.to_numpy())
+    if dtype.kind in "bf":
+        arr = s.to_numpy(dtype=np.float64, na_value=np.nan)
+        return ("numbers", _aligned(np.ascontiguousarray(arr)))
+    if pd.api.types.infer_dtype(s, skipna=True) in ("string", "empty"):
+        # Text: factorize in pandas' C code, so each distinct value
+        # crosses into Rust once instead of once per row.
+        codes, uniques = pd.factorize(s, use_na_sentinel=True)
+        codes = _aligned(np.ascontiguousarray(codes, dtype=np.int32))
+        return ("codes", codes, list(uniques))
+    # Numbers (maybe mixed with text): value by value. factorize merges
+    # values that compare equal in Python but that interpret bins apart,
+    # such as 10**16 and 1e16, or np.float32(0) and 1e-85.
+    return ("values", s.tolist())
 
 
 _I64_MAX = np.iinfo(np.int64).max
@@ -508,3 +523,10 @@ def _without_polars_nulls(X: Any) -> Any:
 
     nulls = [name for name, dtype in X.schema.items() if dtype == pl.Null]
     return X.with_columns(pl.col(nulls).cast(pl.Float64)) if nulls else X
+
+
+# The estimators use the helpers above.
+from ._estimators import (  # noqa: E402
+    ExplainableBoostingClassifier,
+    ExplainableBoostingRegressor,
+)

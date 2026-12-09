@@ -1,7 +1,8 @@
 # ebm-rs for Python
 
 Fast inference for [InterpretML](https://github.com/interpretml/interpret) Explainable
-Boosting Machines, written in Rust. Train with `interpret`, then score with `ebm_rs`.
+Boosting Machines, written in Rust. Train with `interpret` (or, experimentally, with
+ebm-rs itself), then score with `ebm_rs`.
 Results match `interpret`'s to floating-point rounding.
 
 ```bash
@@ -37,6 +38,26 @@ model = Ebm.from_interpret(fitted_ebm)
 `Ebm.from_json(text)` loads the same JSON from a string, for example one read from a
 database or object store. `detail="minimal"` gives the smallest file; `to_json()`'s other
 detail levels load too.
+
+**Trained by ebm-rs (experimental).** `interpret` isn't needed to train either:
+`ExplainableBoostingClassifier` and `ExplainableBoostingRegressor` follow its algorithm,
+parameter names and defaults (pairs included), with scikit-learn's API.
+
+```python
+from ebm_rs import ExplainableBoostingClassifier
+
+clf = ExplainableBoostingClassifier(interactions="3x").fit(X_train, y_train)
+proba = clf.predict_proba(X_test)
+clf.save("model.json")  # interpret's format: loads in ebm-rs and in interpret
+model = clf.ebm_        # the trained model, as an Ebm
+```
+
+`X` can be anything prediction takes (pandas, polars, pyarrow, numpy, a dict of
+columns). Models reach `interpret`'s accuracy, not its exact numbers, and train faster:
+see [the comparison](https://github.com/jeremylugand/ebm-rs/blob/main/docs/training.md).
+Not supported yet: ordinal features, monotone constraints, `inner_bags`, `exclude`,
+chosen pairs, objectives other than squared error and log loss. With scikit-learn
+installed, the estimators work with `clone`, pipelines and `cross_val_score`.
 
 ## Predicting
 

@@ -298,25 +298,40 @@ impl Ebm {
         batch: &RecordBatch,
         f: impl FnOnce(&[Column<'_>]) -> Result<T>,
     ) -> Result<T> {
-        let indexes = feature_indexes(&batch.schema(), self.feature_names())?;
         let names: Vec<&str> = self.feature_names().collect();
-        let parallel = arrow_uses_threads(batch.num_rows(), indexes.len());
-        let normalized = map_features(&indexes, parallel, |_, i| {
-            normalize_arrow_decimals(batch.column(i).as_ref())
-        });
-        // Every result, then the first error in feature order, so the error
-        // names the same column with or without threads.
-        let converted = map_features(&indexes, parallel, |j, i| {
-            convert_arrow(normalized[j].as_ref().unwrap_or_else(|| batch.column(i))).map_err(
-                |reason| Error::UnsupportedColumn {
-                    name: names[j].to_string(),
-                    reason,
-                },
-            )
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-        let columns: Vec<Column<'_>> = converted.iter().map(ArrowCol::as_column).collect();
-        f(&columns)
+        arrow_columns(batch, &names, f)
     }
+}
+
+/// Call `f` with the columns of `batch` named `names`, in that order,
+/// converted as [`Ebm::with_arrow_columns`] converts a model's features: for
+/// data without a model yet, such as training data (feature `train`).
+///
+/// Needs the `arrow` feature. Fails with [`Error::MissingColumn`] or
+/// [`Error::DuplicateColumn`] when a name has no column or several, and with
+/// [`Error::UnsupportedColumn`] for a column of another type.
+pub fn arrow_columns<T>(
+    batch: &RecordBatch,
+    names: &[&str],
+    f: impl FnOnce(&[Column<'_>]) -> Result<T>,
+) -> Result<T> {
+    let indexes = feature_indexes(&batch.schema(), names.iter().copied())?;
+    let parallel = arrow_uses_threads(batch.num_rows(), indexes.len());
+    let normalized = map_features(&indexes, parallel, |_, i| {
+        normalize_arrow_decimals(batch.column(i).as_ref())
+    });
+    // Every result, then the first error in feature order, so the error
+    // names the same column with or without threads.
+    let converted = map_features(&indexes, parallel, |j, i| {
+        convert_arrow(normalized[j].as_ref().unwrap_or_else(|| batch.column(i))).map_err(|reason| {
+            Error::UnsupportedColumn {
+                name: names[j].to_string(),
+                reason,
+            }
+        })
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
+    let columns: Vec<Column<'_>> = converted.iter().map(ArrowCol::as_column).collect();
+    f(&columns)
 }
