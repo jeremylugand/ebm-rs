@@ -412,11 +412,61 @@ mod tests {
             None,
         )
         .unwrap();
-        match &f.binning {
-            Binning::Nominal(c) => assert_eq!(c, &["10", "2", "a"]),
-            _ => unreachable!(),
-        }
+        assert!(matches!(&f.binning, Binning::Nominal(c) if c == &["10", "2", "a"]));
         assert_eq!(f.bins, vec![2, 1, 0, 3]);
         assert_eq!(f.n_bins, 5);
+    }
+
+    #[test]
+    fn every_column_type_reads_the_same() {
+        let nan = f64::NAN;
+        let expected = [nan, 1.0, 2.5, 2.0];
+        let values = [
+            Value::Missing,
+            Value::Integer(1),
+            Value::Text("2.5"),
+            Value::Number(2.0),
+        ];
+        let codes = [-1, 0, 1, 2];
+        let integers = [7, 1, 2, 2];
+        let missing = [true, false, false, false];
+        let texts = [None, Some("1"), Some("2.5"), Some("2")];
+        let same = |got: Vec<f64>, want: &[f64]| {
+            assert_eq!(got.len(), want.len());
+            assert!(
+                got.iter()
+                    .zip(want)
+                    .all(|(a, b)| a == b || a.is_nan() && b.is_nan())
+            );
+        };
+        same(numbers("x", &Column::Values(&values)).unwrap(), &expected);
+        same(numbers("x", &Column::Texts(&texts)).unwrap(), &expected);
+        let table = [Value::Integer(1), Value::Text("2.5"), Value::Number(2.0)];
+        let column = Column::Codes {
+            codes: &codes,
+            categories: &table,
+        };
+        same(numbers("x", &column).unwrap(), &expected);
+        let past_the_end = Column::Codes {
+            codes: &[3],
+            categories: &table,
+        };
+        same(numbers("x", &past_the_end).unwrap(), &[nan]);
+        let column = Column::Integers {
+            values: &integers,
+            missing: Some(&missing),
+        };
+        same(numbers("x", &column).unwrap(), &[nan, 1.0, 2.0, 2.0]);
+        let (codes, names) = categories(&column);
+        assert_eq!(
+            (codes, names),
+            (vec![u32::MAX, 0, 1, 1], vec!["1".into(), "2".into()])
+        );
+        let (codes, names) = categories(&Column::Numbers(&expected));
+        assert_eq!(codes, vec![u32::MAX, 0, 1, 2]);
+        assert_eq!(names, ["1", "2.5", "2"]);
+        let bad = numbers("x", &Column::Values(&[Value::Text("red")])).unwrap_err();
+        assert!(bad.to_string().contains("not a number"), "{bad}");
+        assert!(numbers("x", &Column::Texts(&[Some("red")])).is_err());
     }
 }

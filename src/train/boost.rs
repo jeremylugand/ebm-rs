@@ -1960,6 +1960,22 @@ mod tests {
                 "{n_classes} classes: {gain} vs {}",
                 best - parent
             );
+            // No valid tree: one leaf for every cell, the same in both versions.
+            let strict = Params {
+                min_samples_leaf: 400,
+                max_delta_step: 0.01,
+                ..p
+            };
+            booster.params = &strict;
+            let (flat, no_gain) = booster.pair_split(n1, n2, false, &mut rng);
+            assert_eq!(no_gain, 0.0);
+            assert!(flat.chunks(k).all(|c| c == &flat[..k]));
+            assert!(flat.iter().any(|&v| v != 0.0));
+            assert!(flat.iter().all(|&v| v.abs() <= 0.01 * strict.learning_rate));
+            if k == 1 {
+                assert_eq!(booster.pair_split_1(n1, n2, false, &mut rng), (flat, 0.0));
+            }
+            booster.params = &p;
             if k == 1 {
                 // Both versions agree, exactly, with and without random cuts.
                 assert_eq!(booster.pair_split(n1, n2, false, &mut rng).0, update);

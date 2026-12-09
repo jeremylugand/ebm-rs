@@ -198,3 +198,156 @@ def test_as_accurate_as_interpret() -> None:
     auc = roc_auc_score(y_test, ours.predict_proba(X_test)[:, 1])
     reference_auc = roc_auc_score(y_test, reference.predict_proba(X_test)[:, 1])
     assert auc > reference_auc - 0.01, (auc, reference_auc)
+
+
+def test_more_inputs() -> None:
+    d = data()
+    X = np.column_stack([d["columns"]["count"], d["columns"]["count"] * 2])
+    reg = ExplainableBoostingRegressor(feature_names=["a", "b"], **FAST).fit(X, d["value"])
+    assert reg.ebm_.feature_names == ["a", "b"]
+    assert reg.decision_function(X).shape == (600,)
+    assert reg.term_features_[:2] == [(0,), (1,)]
+    assert reg.term_scores("a").shape == reg.ebm_.term_scores(0).shape
+    one = ExplainableBoostingRegressor(interactions=0, **FAST).fit(d["columns"]["x"], d["value"])
+    assert one.n_features_in_ == 1
+    rows = [
+        [float(x), float(c)] for x, c in zip(d["columns"]["x"], d["columns"]["count"], strict=False)
+    ]
+    assert ExplainableBoostingRegressor(**FAST).fit(rows, d["value"]).n_features_in_ == 2
+    lists = {"x": d["columns"]["x"].tolist(), "count": d["columns"]["count"].tolist()}
+    assert ExplainableBoostingRegressor(**FAST).fit(lists, d["value"]).n_features_in_ == 2
+    labels = np.where(d["binary"] == 1, b"yes", b"no")
+    clf = ExplainableBoostingClassifier(**FAST).fit(d["columns"], labels)
+    assert list(clf.classes_) == ["no", "yes"]
+    flags = ExplainableBoostingClassifier(**FAST).fit(d["columns"], d["binary"] == 1)
+    assert list(flags.classes_) == [False, True]
+    floats = ExplainableBoostingClassifier(**FAST).fit(d["columns"], d["binary"] * 0.5)
+    assert list(floats.classes_) == [0.0, 0.5]
+    pa = pytest.importorskip("pyarrow")
+    reader = pa.RecordBatchReader.from_batches(
+        pa.table(d["columns"]).schema, pa.table(d["columns"]).to_batches(max_chunksize=100)
+    )
+    streamed = ExplainableBoostingClassifier(**FAST).fit(reader, d["binary"])
+    assert streamed.n_features_in_ == 3
+
+
+@pytest.mark.parametrize(
+    ("make", "error", "match"),
+    [
+        (lambda d: ({"x": "text"}, d["binary"]), TypeError, "1-D array"),
+        (lambda d: ("text", d["binary"]), TypeError, "text"),
+        (lambda d: (np.zeros((600, 2, 2)), d["binary"]), ValueError, "2-D"),
+        (lambda d: (d["columns"], d["binary"].reshape(-1, 1)), ValueError, "1-D"),
+        (lambda d: (d["columns"], [None] * 600), TypeError, "class labels"),
+    ],
+)
+def test_bad_classifier_input(make: Any, error: type[Exception], match: str) -> None:
+    X, y = make(data())
+    with pytest.raises(error, match=match):
+        ExplainableBoostingClassifier(**FAST).fit(X, y)
+
+
+@pytest.mark.parametrize(
+    ("settings", "error", "match"),
+    [
+        ({"interactions": "3"}, ValueError, "end in 'x'"),
+        ({"interactions": "-1x"}, ValueError, "negative"),
+        ({"interactions": True}, TypeError, "number"),
+        ({"interactions": -1}, ValueError, "negative"),
+        ({"interactions": -0.5}, ValueError, "negative"),
+        ({"interactions": 1.5}, ValueError, "int"),
+        ({"feature_types": ["ordinal", None, None]}, ValueError, "ordinal"),
+        ({"feature_types": [None]}, ValueError, "feature_types"),
+        ({"feature_names": ["a", "a", "b"]}, ValueError, "feature_names"),
+    ],
+)
+def test_bad_settings(settings: dict[str, Any], error: type[Exception], match: str) -> None:
+    d = data()
+    with pytest.raises(error, match=match):
+        ExplainableBoostingRegressor(**settings, **FAST).fit(d["columns"], d["value"])
+
+
+def test_bad_regressor_input() -> None:
+    pd = pytest.importorskip("pandas")
+    d = data()
+    reg = ExplainableBoostingRegressor(**FAST)
+    with pytest.raises(ValueError, match="1-D"):
+        reg.fit(d["columns"], d["value"].reshape(-1, 1))
+    with pytest.raises(ValueError, match="sample_weight"):
+        reg.fit(d["columns"], d["value"], sample_weight=np.ones((600, 1)))
+    with pytest.raises(ValueError, match="unique"):
+        ExplainableBoostingRegressor(feature_names=["a", "a"]).fit(np.zeros((600, 2)), d["value"])
+    with pytest.raises(ValueError, match="feature_names"):
+        ExplainableBoostingRegressor(feature_names=["a", "b", "c"]).fit(
+            pd.DataFrame(d["columns"]), d["value"]
+        )
+    pl = pytest.importorskip("polars")
+    with pytest.raises(ValueError, match="feature_names"):
+        ExplainableBoostingRegressor(feature_names=["a", "b", "c"]).fit(
+            pl.DataFrame(d["columns"]), d["value"]
+        )
+    with pytest.raises(TypeError, match="collect"):
+        reg.fit(pl.DataFrame(d["columns"]).lazy(), d["value"])
+
+
+def test_bad_binding_calls() -> None:
+    from ebm_rs._ebm_rs import train
+
+    x = np.arange(10.0)
+    y = x * 2
+    specs: list[Any] = [("numbers", x)]
+    with pytest.raises(ValueError, match="unknown task"):
+        train("ranking", ["x"], specs, [None], y, None, {})
+    with pytest.raises(ValueError, match="unknown setting"):
+        train("regression", ["x"], specs, [None], y, None, {"depth": 3})
+    with pytest.raises(ValueError, match="names"):
+        train("regression", ["x", "z"], specs, [None], y, None, {})
+    with pytest.raises(ValueError, match="names"):
+        train("regression", None, specs, [None], y, None, {})
+    with pytest.raises(TypeError):
+        train("regression", ["x"], specs, [None], [1, 2], None, {})
+    with pytest.raises(ValueError, match="column kind"):
+        train("regression", ["x"], [("what", x)], [None], y, None, {})
+    with pytest.raises(ValueError, match="contiguous"):
+        train("regression", ["x"], specs, [None], y, np.ones(20)[::2], {})
+
+
+class _Constant:
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+    def predict(self, X: Any) -> np.ndarray:
+        return np.full(len(X), self.value)
+
+
+def test_without_scikit_learn() -> None:
+    from ebm_rs._estimators import (
+        _FallbackBase,
+        _FallbackClassifierMixin,
+        _FallbackRegressorMixin,
+    )
+
+    class Classifier(_FallbackClassifierMixin, _FallbackBase):
+        def __init__(self, value: Any = 1, name: str = "x") -> None:
+            self.value = value
+            self.name = name
+
+        def predict(self, X: Any) -> np.ndarray:
+            return _Constant(self.value).predict(X)
+
+    class Regressor(_FallbackRegressorMixin, Classifier):
+        pass
+
+    clf = Classifier(value=0)
+    assert clf.get_params() == {"name": "x", "value": 0}
+    assert repr(clf) == "Classifier(value=0)"
+    assert clf.set_params(name="y") is clf
+    assert clf.name == "y"
+    with pytest.raises(ValueError, match="invalid parameter"):
+        clf.set_params(depth=3)
+    assert clf.score([1, 2, 3, 4], [0, 0, 1, 0]) == 0.75
+    assert clf._estimator_type == "classifier"
+    reg = Regressor(value=2.0)
+    assert reg.score([1, 2, 3], [1.0, 2.0, 3.0]) == pytest.approx(0.0)
+    assert reg.score([1, 2], [2.0, 2.0]) == 0.0
+    assert reg._estimator_type == "regressor"

@@ -49,7 +49,7 @@ from ebm_rs import ExplainableBoostingClassifier
 clf = ExplainableBoostingClassifier(interactions="3x").fit(X_train, y_train)
 proba = clf.predict_proba(X_test)
 clf.save("model.json")  # interpret's format: loads in ebm-rs and in interpret
-model = clf.ebm_        # the trained model, as an Ebm
+model = clf.ebm_  # the trained model, as an Ebm
 ```
 
 `X` can be anything prediction takes (pandas, polars, pyarrow, numpy, a dict of

@@ -361,6 +361,80 @@ fn bad_input_is_an_error() {
         &cols,
         Target::Values(&y)
     )));
+    let two = [Column::Numbers(&x), Column::Numbers(&x)];
+    assert!(training_error(reg.fit(
+        &["x", "x"],
+        &two,
+        Target::Values(&y)
+    )));
+    assert!(training_error(reg.fit(
+        &["x"],
+        &[Column::Numbers(&x[..2])],
+        Target::Values(&y)
+    )));
+    let integers = [Column::Integers {
+        values: &[1, 2, 3],
+        missing: Some(&[false, true]),
+    }];
+    assert!(matches!(
+        reg.fit(&["x"], &integers, Target::Values(&y)),
+        Err(Error::MaskLength { .. })
+    ));
+    assert!(training_error(reg.fit(
+        &["x"],
+        &[Column::Numbers(&[])],
+        Target::Values(&[])
+    )));
+    for weights in [[1.0, -1.0, 1.0], [1.0, f64::NAN, 1.0], [0.0; 3]] {
+        assert!(training_error(reg.fit_weighted(
+            &["x"],
+            &cols,
+            Target::Values(&y),
+            &weights
+        )));
+    }
+    for bad in [
+        reg.clone().max_bins(1),
+        reg.clone().learning_rate(0.0),
+        reg.clone().validation_size(-0.1),
+    ] {
+        assert!(training_error(bad.fit(&["x"], &cols, Target::Values(&y))));
+    }
+    let nan = [
+        ClassLabel::Float(0.0),
+        ClassLabel::Float(f64::NAN),
+        ClassLabel::Float(1.0),
+    ];
+    assert!(training_error(clf.fit(
+        &["x"],
+        &cols,
+        Target::Classes(&nan)
+    )));
+}
+
+#[test]
+fn float_labels_and_validation_sizes() {
+    let data = Synthetic::new(300, 3);
+    let labels: Vec<ClassLabel> = binary_labels(&data, 4)
+        .into_iter()
+        .map(|l| ClassLabel::Float(if l == ClassLabel::Int(1) { 2.5 } else { -1.0 }))
+        .collect();
+    let cols = data.columns();
+    for trainer in [
+        EbmTrainer::classifier().validation_size(0.0),
+        EbmTrainer::classifier().validation_size(30.0),
+    ] {
+        let model = fast(trainer.interactions_per_feature(0.0))
+            .fit(&NAMES, &cols, Target::Classes(&labels))
+            .unwrap();
+        assert_eq!(
+            model.task(),
+            &Task::Classification {
+                classes: vec![ClassLabel::Float(-1.0), ClassLabel::Float(2.5)]
+            }
+        );
+        assert_eq!(model.n_terms(), NAMES.len());
+    }
 }
 
 #[test]
