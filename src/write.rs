@@ -112,7 +112,7 @@ impl Extra {
 }
 
 /// A float as `interpret` writes it: a number, or `"nan"`, `"+inf"`, `"-inf"`.
-fn float(x: f64) -> Json {
+pub(crate) fn float(x: f64) -> Json {
     match serde_json::Number::from_f64(x) {
         Some(n) => Json::Number(n),
         None if x.is_nan() => json!("nan"),
@@ -121,12 +121,12 @@ fn float(x: f64) -> Json {
     }
 }
 
-fn floats(xs: &[f64]) -> Json {
+pub(crate) fn floats(xs: &[f64]) -> Json {
     Json::Array(xs.iter().copied().map(float).collect())
 }
 
 /// Nest a row-major table back into arrays, one level per axis.
-fn nest(values: &[f64], shape: &[usize]) -> Json {
+pub(crate) fn nest(values: &[f64], shape: &[usize]) -> Json {
     match shape {
         [] | [_] => floats(values),
         [n, rest @ ..] => {
@@ -141,7 +141,7 @@ fn nest(values: &[f64], shape: &[usize]) -> Json {
     }
 }
 
-fn class_label(label: &ClassLabel) -> Json {
+pub(crate) fn class_label(label: &ClassLabel) -> Json {
     match label {
         ClassLabel::Bool(b) => json!(b),
         ClassLabel::Int(i) => json!(i),

@@ -127,6 +127,11 @@ pub enum Error {
          use predict for its predictions"
     )]
     NotClassifier,
+
+    /// The data or settings given to the trainer can't train a model
+    /// (feature `train`).
+    #[error("cannot train: {0}")]
+    Training(String),
 }
 
 /// Shorthand for `Result<T, ebm::Error>`.

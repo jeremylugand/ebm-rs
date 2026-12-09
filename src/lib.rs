@@ -38,9 +38,13 @@ mod binned;
 mod error;
 mod json;
 mod model;
+#[cfg(feature = "train")]
+pub mod train;
 mod write;
 
 pub use access::{BinIndex, BinLayout, BinningRef, FeatureRef, TermRef};
+#[cfg(feature = "arrow")]
+pub use arrow::arrow_columns;
 pub use batch::Column;
 pub use binned::{BinColumn, Binned};
 pub use error::{Error, Result};

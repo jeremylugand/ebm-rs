@@ -1,0 +1,1990 @@
+//! Boosting one outer bag: the schedule of `interpret`'s `boost()` (cyclic
+//! smoothing rounds with random splits, then greedy steps that pick the
+//! term with the largest gain, with early stopping on the validation rows),
+//! growing one tree with two leaves per step, plus a separate leaf for the
+//! missing bin.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use super::bin::BinnedFeature;
+
+use super::fastmath;
+use super::rng::Rng;
+
+/// The loss being minimized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Objective {
+    /// Squared error.
+    Rmse,
+    /// Log loss on two classes, one score per row.
+    Binary,
+    /// Log loss on this many classes (3 or more), one score per class.
+    Multiclass(usize),
+}
+
+impl Objective {
+    pub fn n_scores(self) -> usize {
+        match self {
+            Objective::Rmse | Objective::Binary => 1,
+            Objective::Multiclass(k) => k,
+        }
+    }
+
+    /// The validation metric from the summed losses: RMSE, or mean log loss.
+    fn metric(self, loss_sum: f64, weight_sum: f64) -> f64 {
+        let mean = loss_sum / weight_sum;
+        match self {
+            Objective::Rmse => mean.sqrt(),
+            _ => mean,
+        }
+    }
+}
+
+/// What each row should predict.
+#[derive(Debug, Clone)]
+pub(crate) enum Labels {
+    Values(Vec<f64>),
+    Classes(Vec<u32>),
+}
+
+impl Labels {
+    /// Row `r`'s label as a float: the value, or the class index.
+    fn get(&self, r: usize) -> f64 {
+        match self {
+            Labels::Values(y) => y[r],
+            Labels::Classes(y) => f64::from(y[r]),
+        }
+    }
+}
+
+/// The training data shared by every bag.
+pub(crate) struct Data<'a> {
+    pub features: &'a [BinnedFeature],
+    pub objective: Objective,
+    pub labels: &'a Labels,
+    pub weights: &'a [f64],
+}
+
+impl Data<'_> {
+    pub fn n_rows(&self) -> usize {
+        self.weights.len()
+    }
+
+    /// The number of cells of a term's table (without the class axis): a
+    /// feature's bins, or for a pair the product of both features' bins in
+    /// interactions.
+    pub fn term_n_bins(&self, term: &[usize]) -> usize {
+        match *term {
+            [f] => self.features[f].n_bins,
+            [a, b] => self.features[a].level(true).1 * self.features[b].level(true).1,
+            _ => unreachable!("terms have one or two features"),
+        }
+    }
+
+    /// The cell of a term's table that row `r` falls in (first feature major).
+    pub fn term_bin(&self, term: &[usize], r: usize) -> usize {
+        match *term {
+            [f] => self.features[f].bins[r] as usize,
+            [a, b] => {
+                let (bins_a, _) = self.features[a].level(true);
+                let (bins_b, n_b) = self.features[b].level(true);
+                bins_a[r] as usize * n_b + bins_b[r] as usize
+            }
+            _ => unreachable!("terms have one or two features"),
+        }
+    }
+
+    /// Every row's scores: the intercept plus each term's score.
+    pub fn row_scores(&self, init: &Init<'_>, rows: &[usize]) -> Vec<f64> {
+        let k = init.intercept.len();
+        let mut scores = Vec::with_capacity(rows.len() * k);
+        for _ in rows {
+            scores.extend_from_slice(init.intercept);
+        }
+        if let Some((terms, tables)) = init.base {
+            for (term, table) in terms.iter().zip(tables) {
+                for (i, &r) in rows.iter().enumerate() {
+                    let b = self.term_bin(term, r);
+                    for c in 0..k {
+                        scores[i * k + c] += table[b * k + c];
+                    }
+                }
+            }
+        }
+        scores
+    }
+
+    /// The best constant scores for these rows: the mean, or the log odds
+    /// of the class frequencies.
+    pub fn base_scores(&self, rows: impl Iterator<Item = usize>) -> Vec<f64> {
+        let k = self.objective.n_scores();
+        match self.labels {
+            Labels::Values(y) => {
+                let (mut sum, mut total) = (0.0, 0.0);
+                for r in rows {
+                    sum += y[r] * self.weights[r];
+                    total += self.weights[r];
+                }
+                vec![if total > 0.0 { sum / total } else { 0.0 }]
+            }
+            Labels::Classes(y) => {
+                let mut counts = vec![0.0; k.max(2)];
+                for r in rows {
+                    counts[y[r] as usize] += self.weights[r];
+                }
+                let total: f64 = counts.iter().sum();
+                // A class missing from the bag would give an infinite score.
+                let log_p = |c: f64| (c / total).max(1e-15).ln();
+                if self.objective == Objective::Binary {
+                    vec![log_p(counts[1]) - log_p(counts[0])]
+                } else {
+                    counts.iter().map(|&c| log_p(c)).collect()
+                }
+            }
+        }
+    }
+}
+
+pub(crate) use super::fastmath::sigmoid;
+
+pub(crate) fn softmax(scores: &[f64], out: &mut [f64]) {
+    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut sum = 0.0;
+    for (o, &s) in out.iter_mut().zip(scores) {
+        *o = fastmath::exp(s - max);
+        sum += *o;
+    }
+    for o in out.iter_mut() {
+        *o /= sum;
+    }
+}
+
+fn log_sum_exp(scores: &[f64]) -> f64 {
+    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    max + scores
+        .iter()
+        .map(|&s| fastmath::exp(s - max))
+        .sum::<f64>()
+        .ln()
+}
+
+/// Gradient and hessian of one row's loss at `s`, times its weight `w`.
+#[inline(always)]
+fn gradients(objective: Objective, y: f64, w: f64, s: &[f64], g: &mut [f64], h: &mut [f64]) {
+    match objective {
+        Objective::Rmse => {
+            g[0] = (s[0] - y) * w;
+            h[0] = w;
+        }
+        Objective::Binary => {
+            let p = sigmoid(s[0]);
+            g[0] = (p - y) * w;
+            h[0] = p * (1.0 - p) * w;
+        }
+        Objective::Multiclass(_) => {
+            softmax(s, g);
+            let y = y as usize;
+            for (c, (gc, hc)) in g.iter_mut().zip(h.iter_mut()).enumerate() {
+                let p = *gc;
+                *hc = p * (1.0 - p) * w;
+                *gc = (p - f64::from(c == y)) * w;
+            }
+        }
+    }
+}
+
+/// One row's loss at `s`, times its weight (squared error for RMSE).
+#[inline(always)]
+fn loss(objective: Objective, y: f64, w: f64, s: &[f64]) -> f64 {
+    match objective {
+        Objective::Rmse => {
+            let d = s[0] - y;
+            d * d * w
+        }
+        Objective::Binary => {
+            // log(1 + e^s) - y * s.
+            (fastmath::softplus(s[0]) - y * s[0]) * w
+        }
+        Objective::Multiclass(_) => (log_sum_exp(s) - s[y as usize]) * w,
+    }
+}
+
+/// Boosting settings, as in `interpret`'s estimators.
+#[derive(Debug, Clone)]
+pub(crate) struct Params {
+    pub learning_rate: f64,
+    pub greedy_ratio: f64,
+    pub cyclic_progress: f64,
+    pub smoothing_rounds: usize,
+    pub max_rounds: usize,
+    pub early_stopping_rounds: usize,
+    pub early_stopping_tolerance: f64,
+    pub min_samples_leaf: usize,
+    pub min_hessian: f64,
+    pub reg_lambda: f64,
+    pub max_delta_step: f64,
+    pub gain_scale: f64,
+    pub min_cat_samples: usize,
+    pub cat_smooth: f64,
+}
+
+/// Which rows a bag trains on and which it validates on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Train,
+    Validation,
+}
+
+/// Where boosting starts: the intercept, plus terms already learned (the
+/// main effects, when boosting interactions).
+pub(crate) struct Init<'a> {
+    pub intercept: &'a [f64],
+    pub base: Option<BaseTerms<'a>>,
+}
+
+/// Terms already learned, and their tables.
+pub(crate) type BaseTerms<'a> = (&'a [Vec<usize>], &'a [Vec<f64>]);
+
+/// A pair's tree: the feature cut first (0 or 1), where, the cut of each
+/// side on the other feature, and the leaves' score.
+type PairTree = (usize, usize, Option<usize>, Option<usize>, f64);
+
+/// How a term's table is split.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    Main { nominal: bool, n_bins: usize },
+    Pair { n1: usize, n2: usize },
+}
+
+/// A term's candidate update, ranked by gain in the greedy phase.
+#[derive(Debug, Clone, Copy)]
+struct Key {
+    gain: f64,
+    /// Random tie-breaker.
+    seed: u64,
+    term: usize,
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Key {}
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Key {
+    /// Greater is better: a larger gain, then a smaller seed.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.gain
+            .total_cmp(&other.gain)
+            .then_with(|| other.seed.cmp(&self.seed))
+            .then_with(|| other.term.cmp(&self.term))
+    }
+}
+
+/// A bin index type: one column's bins are stored in the narrowest that fits.
+trait Bin: Copy + Send + Sync {
+    fn index(self) -> usize;
+}
+impl Bin for u8 {
+    #[inline(always)]
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+impl Bin for u16 {
+    #[inline(always)]
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+impl Bin for u32 {
+    #[inline(always)]
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One feature's bins for the rows of one part of a bag. Narrow bins halve
+/// to quarter the memory each step streams through.
+enum BinColumn {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl BinColumn {
+    /// A term's bins for these rows.
+    fn gather(data: &Data<'_>, term: &[usize], rows: &[usize]) -> Self {
+        let n_bins = data.term_n_bins(term);
+        let bin = |r: usize| data.term_bin(term, r);
+        if n_bins <= 1 << 8 {
+            BinColumn::U8(rows.iter().map(|&r| bin(r) as u8).collect())
+        } else if n_bins <= 1 << 16 {
+            BinColumn::U16(rows.iter().map(|&r| bin(r) as u16).collect())
+        } else {
+            BinColumn::U32(rows.iter().map(|&r| bin(r) as u32).collect())
+        }
+    }
+}
+
+/// Run `$body` with `$bins` bound to the column's slice, whatever its type.
+macro_rules! with_bins {
+    ($column:expr, $bins:ident => $body:expr) => {
+        match $column {
+            BinColumn::U8($bins) => $body,
+            BinColumn::U16($bins) => $body,
+            BinColumn::U32($bins) => $body,
+        }
+    };
+}
+
+/// The training or the validation rows of a bag, gathered together.
+struct Part {
+    /// Per term.
+    bins: Vec<BinColumn>,
+    y: Vec<f64>,
+    w: Vec<f64>,
+    /// `n * k` scores, row-major.
+    scores: Vec<f64>,
+}
+
+impl Part {
+    fn new(data: &Data<'_>, rows: &[usize], terms: &[Vec<usize>], init: &Init<'_>) -> Self {
+        Part {
+            bins: terms
+                .iter()
+                .map(|t| BinColumn::gather(data, t, rows))
+                .collect(),
+            y: rows.iter().map(|&r| data.labels.get(r)).collect(),
+            w: rows.iter().map(|&r| data.weights[r]).collect(),
+            scores: data.row_scores(init, rows),
+        }
+    }
+
+    fn weight(&self) -> f64 {
+        self.w.iter().sum()
+    }
+
+    fn loss(&self, objective: Objective, k: usize) -> f64 {
+        (0..self.y.len())
+            .map(|i| {
+                loss(
+                    objective,
+                    self.y[i],
+                    self.w[i],
+                    &self.scores[i * k..(i + 1) * k],
+                )
+            })
+            .sum()
+    }
+}
+
+/// Per-bin sums for one term, reused from step to step.
+#[derive(Default)]
+struct Histogram {
+    g: Vec<f64>,
+    h: Vec<f64>,
+    count: Vec<usize>,
+}
+
+impl Histogram {
+    fn reset(&mut self, n_bins: usize, k: usize) {
+        self.g.clear();
+        self.g.resize(n_bins * k, 0.0);
+        self.h.clear();
+        self.h.resize(n_bins * k, 0.0);
+        self.count.clear();
+        self.count.resize(n_bins, 0);
+    }
+}
+
+#[inline(always)]
+fn fill_histogram<B: Bin>(
+    bins: &[B],
+    grad: &[f64],
+    hess: Option<&[f64]>,
+    k: usize,
+    hist: &mut Histogram,
+) {
+    match hess {
+        None => {
+            for (&b, &g) in bins.iter().zip(grad) {
+                hist.g[b.index()] += g;
+            }
+        }
+        Some(hess) if k == 1 => {
+            for ((&b, &g), &h) in bins.iter().zip(grad).zip(hess) {
+                let b = b.index();
+                hist.g[b] += g;
+                hist.h[b] += h;
+            }
+        }
+        Some(hess) => {
+            for (i, &b) in bins.iter().enumerate() {
+                let b = b.index();
+                for c in 0..k {
+                    hist.g[b * k + c] += grad[i * k + c];
+                    hist.h[b * k + c] += hess[i * k + c];
+                }
+            }
+        }
+    }
+}
+
+/// Add `update` to the training rows' scores and refresh their gradients.
+/// With `FUSE`, also add the new gradients (and hessians, unless they are
+/// fixed) to `next_hist`, the histogram of the term binned by `next`: the
+/// next step's histogram, built without another pass over the rows. The
+/// sums are added in the same order as [`fill_histogram`]'s.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn apply_train<B: Bin, N: Bin, const FUSE: bool>(
+    objective: Objective,
+    bins: &[B],
+    update: &[f64],
+    (y, w, scores): (&[f64], &[f64], &mut [f64]),
+    grad: &mut [f64],
+    hess: &mut [f64],
+    k: usize,
+    next: &[N],
+    next_hist: &mut Histogram,
+) {
+    match objective {
+        Objective::Rmse => {
+            for (i, &b) in bins.iter().enumerate() {
+                let s = &mut scores[i];
+                *s += update[b.index()];
+                grad[i] = (*s - y[i]) * w[i];
+                if FUSE {
+                    next_hist.g[next[i].index()] += grad[i];
+                }
+            }
+        }
+        Objective::Binary => {
+            for (i, &b) in bins.iter().enumerate() {
+                let s = &mut scores[i];
+                *s += update[b.index()];
+                let p = sigmoid(*s);
+                grad[i] = (p - y[i]) * w[i];
+                hess[i] = p * (1.0 - p) * w[i];
+                if FUSE {
+                    let n = next[i].index();
+                    next_hist.g[n] += grad[i];
+                    next_hist.h[n] += hess[i];
+                }
+            }
+        }
+        Objective::Multiclass(_) => {
+            for (i, &b) in bins.iter().enumerate() {
+                let b = b.index();
+                let rows = i * k..(i + 1) * k;
+                let s = &mut scores[rows.clone()];
+                for c in 0..k {
+                    s[c] += update[b * k + c];
+                }
+                gradients(
+                    objective,
+                    y[i],
+                    w[i],
+                    s,
+                    &mut grad[rows.clone()],
+                    &mut hess[rows],
+                );
+                if FUSE {
+                    let n = next[i].index();
+                    for c in 0..k {
+                        next_hist.g[n * k + c] += grad[i * k + c];
+                        next_hist.h[n * k + c] += hess[i * k + c];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Add `update` to the validation rows' scores, and return their loss sum.
+#[inline(always)]
+fn apply_validation<B: Bin>(
+    objective: Objective,
+    bins: &[B],
+    update: &[f64],
+    (y, w, scores): (&[f64], &[f64], &mut [f64]),
+    k: usize,
+) -> f64 {
+    let mut total = 0.0;
+    for (i, &b) in bins.iter().enumerate() {
+        let b = b.index();
+        let s = &mut scores[i * k..(i + 1) * k];
+        for c in 0..k {
+            s[c] += update[b * k + c];
+        }
+        total += loss(objective, y[i], w[i], s);
+    }
+    total
+}
+
+/// One leaf's sums.
+#[derive(Clone)]
+struct Leaf {
+    g: Vec<f64>,
+    h: Vec<f64>,
+    count: usize,
+}
+
+impl Leaf {
+    fn new(k: usize) -> Self {
+        Leaf {
+            g: vec![0.0; k],
+            h: vec![0.0; k],
+            count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn add_bin(&mut self, hist: &Histogram, bin: usize) {
+        let k = self.g.len();
+        for c in 0..k {
+            self.g[c] += hist.g[bin * k + c];
+            self.h[c] += hist.h[bin * k + c];
+        }
+        self.count += hist.count[bin];
+    }
+
+    #[inline(always)]
+    fn add(&mut self, other: &Leaf) {
+        for c in 0..self.g.len() {
+            self.g[c] += other.g[c];
+            self.h[c] += other.h[c];
+        }
+        self.count += other.count;
+    }
+
+    #[inline(always)]
+    fn sub_into(&self, other: &Leaf, out: &mut Leaf) {
+        for c in 0..self.g.len() {
+            out.g[c] = self.g[c] - other.g[c];
+            out.h[c] = self.h[c] - other.h[c];
+        }
+        out.count = self.count - other.count;
+    }
+
+    #[inline(always)]
+    fn hessian(&self) -> f64 {
+        self.h.iter().sum()
+    }
+
+    /// The loss decrease this leaf would bring on its own: `sum G² / (H + λ)`.
+    #[inline(always)]
+    fn score(&self, lambda: f64) -> f64 {
+        self.g
+            .iter()
+            .zip(&self.h)
+            .map(|(&g, &h)| {
+                if h + lambda > 0.0 {
+                    g * g / (h + lambda)
+                } else {
+                    0.0
+                }
+            })
+            .sum()
+    }
+
+    /// The leaf's update: a Newton step, times the learning rate.
+    fn values(&self, p: &Params) -> Vec<f64> {
+        self.g
+            .iter()
+            .zip(&self.h)
+            .map(|(&g, &h)| {
+                let d = h + p.reg_lambda;
+                let mut v = if d > 0.0 { -g / d } else { 0.0 };
+                if p.max_delta_step > 0.0 {
+                    v = v.clamp(-p.max_delta_step, p.max_delta_step);
+                }
+                v * p.learning_rate
+            })
+            .collect()
+    }
+}
+
+/// The boosting state of one bag.
+struct Booster<'a> {
+    params: &'a Params,
+    objective: Objective,
+    k: usize,
+    train: Part,
+    validation: Part,
+    /// Gradients and hessians of the training rows, times their weights.
+    grad: Vec<f64>,
+    hess: Vec<f64>,
+    train_weight: f64,
+    validation_weight: f64,
+    hist: Histogram,
+    /// The histogram of term `next_term`, built by the last
+    /// [`apply`](Self::apply) from the gradients as they are now.
+    next_hist: Histogram,
+    next_term: Option<usize>,
+    shapes: Vec<Shape>,
+    /// Per term: the training rows in each bin, which never change.
+    counts: Vec<Vec<usize>>,
+    /// Per term, for RMSE only: the hessian sum of each bin (its training
+    /// weight), which never changes either.
+    fixed_hessians: Option<Vec<Vec<f64>>>,
+}
+
+impl<'a> Booster<'a> {
+    fn new(
+        data: &Data<'_>,
+        params: &'a Params,
+        roles: &[Role],
+        terms: &[Vec<usize>],
+        init: &Init<'_>,
+    ) -> Self {
+        let k = data.objective.n_scores();
+        let rows =
+            |role| -> Vec<usize> { (0..roles.len()).filter(|&r| roles[r] == role).collect() };
+        let train = Part::new(data, &rows(Role::Train), terms, init);
+        let validation = Part::new(data, &rows(Role::Validation), terms, init);
+        let shapes = terms
+            .iter()
+            .map(|t| match *t.as_slice() {
+                [f] => Shape::Main {
+                    nominal: data.features[f].is_nominal(),
+                    n_bins: data.features[f].n_bins,
+                },
+                [a, b] => Shape::Pair {
+                    n1: data.features[a].level(true).1,
+                    n2: data.features[b].level(true).1,
+                },
+                _ => unreachable!("terms have one or two features"),
+            })
+            .collect();
+        let n = train.y.len();
+        let mut grad = vec![0.0; n * k];
+        let mut hess = vec![0.0; n * k];
+        for i in 0..n {
+            let s = i * k..(i + 1) * k;
+            gradients(
+                data.objective,
+                train.y[i],
+                train.w[i],
+                &train.scores[s.clone()],
+                &mut grad[s.clone()],
+                &mut hess[s],
+            );
+        }
+        let counts: Vec<Vec<usize>> = terms
+            .iter()
+            .zip(&train.bins)
+            .map(|(t, column)| {
+                let mut counts = vec![0; data.term_n_bins(t)];
+                with_bins!(column, bins => for &b in bins {
+                    counts[b.index()] += 1;
+                });
+                counts
+            })
+            .collect();
+        let fixed_hessians = (data.objective == Objective::Rmse).then(|| {
+            terms
+                .iter()
+                .zip(&train.bins)
+                .map(|(t, column)| {
+                    let mut sums = vec![0.0; data.term_n_bins(t)];
+                    with_bins!(column, bins => for (&b, &h) in bins.iter().zip(&hess) {
+                        sums[b.index()] += h;
+                    });
+                    sums
+                })
+                .collect()
+        });
+        Booster {
+            params,
+            objective: data.objective,
+            k,
+            train_weight: train.weight(),
+            validation_weight: validation.weight(),
+            train,
+            validation,
+            grad,
+            hess,
+            hist: Histogram::default(),
+            next_hist: Histogram::default(),
+            next_term: None,
+            shapes,
+            counts,
+            fixed_hessians,
+        }
+    }
+
+    /// Reset `hist` (or `next_hist`) for term `fi`, with what never
+    /// changes filled in: the bin counts, and the hessians when fixed.
+    fn start_histogram(&mut self, fi: usize, next: bool) {
+        let n_bins = self.counts[fi].len();
+        let hist = if next {
+            &mut self.next_hist
+        } else {
+            &mut self.hist
+        };
+        hist.reset(n_bins, self.k);
+        hist.count.copy_from_slice(&self.counts[fi]);
+        if let Some(sums) = &self.fixed_hessians {
+            hist.h.copy_from_slice(&sums[fi]);
+        }
+    }
+
+    fn validation_metric(&self) -> f64 {
+        let loss = self.validation.loss(self.objective, self.k);
+        self.objective.metric(loss, self.validation_weight)
+    }
+
+    /// The update of term `fi`, and its gain per unit of training weight.
+    /// With `random`, splits are picked at random among the valid ones
+    /// (`interpret`'s smoothing rounds).
+    fn term_update(&mut self, fi: usize, random: bool, rng: &mut Rng) -> (Vec<f64>, f64) {
+        let k = self.k;
+        if self.next_term == Some(fi) {
+            // Built by the last update, from the same gradients.
+            std::mem::swap(&mut self.hist, &mut self.next_hist);
+            self.next_term = None;
+        } else {
+            self.start_histogram(fi, false);
+            let hess = self
+                .fixed_hessians
+                .is_none()
+                .then_some(self.hess.as_slice());
+            with_bins!(&self.train.bins[fi], bins => {
+                fill_histogram(bins, &self.grad, hess, k, &mut self.hist)
+            });
+        }
+        let (update, gain) = match self.shapes[fi] {
+            Shape::Main { nominal, n_bins } => self.main_split(nominal, n_bins, random, rng),
+            Shape::Pair { n1, n2 } if k == 1 => self.pair_split_1(n1, n2, random, rng),
+            Shape::Pair { n1, n2 } => self.pair_split(n1, n2, random, rng),
+        };
+        let gain = if self.train_weight > 0.0 {
+            gain / self.train_weight
+        } else {
+            0.0
+        };
+        (update, gain)
+    }
+
+    /// The update of a one-feature term from `hist`, and its gain.
+    fn main_split(
+        &self,
+        nominal: bool,
+        n_bins: usize,
+        random: bool,
+        rng: &mut Rng,
+    ) -> (Vec<f64>, f64) {
+        let p = self.params;
+        let k = self.k;
+        let hist = &self.hist;
+
+        // The bins to split, as groups in split order: every interval for a
+        // continuous feature; for a nominal one, the categories seen often
+        // enough, ordered by their mean gradient, then the rare ones together.
+        // A group is a range of `order`, which lists bins.
+        let mut order: Vec<usize> = Vec::with_capacity(n_bins);
+        let mut groups: Vec<(usize, usize)> = Vec::with_capacity(n_bins);
+        let mut stats: Vec<Leaf> = Vec::new();
+        if nominal {
+            let mut frequent: Vec<usize> = Vec::new();
+            let mut rare: Vec<usize> = Vec::new();
+            for (b, &count) in hist.count.iter().enumerate().take(n_bins - 1).skip(1) {
+                if count >= p.min_cat_samples.max(1) {
+                    frequent.push(b);
+                } else if count > 0 {
+                    rare.push(b);
+                }
+            }
+            if random {
+                rng.shuffle(&mut frequent);
+            } else {
+                let ratio = |b: usize| {
+                    let g: f64 = hist.g[b * k..(b + 1) * k].iter().sum();
+                    let h: f64 = hist.h[b * k..(b + 1) * k].iter().sum();
+                    g / (h + p.cat_smooth)
+                };
+                frequent.sort_by(|&a, &b| ratio(a).total_cmp(&ratio(b)));
+            }
+            for &b in &frequent {
+                groups.push((order.len(), order.len() + 1));
+                order.push(b);
+                let mut leaf = Leaf::new(k);
+                leaf.add_bin(hist, b);
+                stats.push(leaf);
+            }
+            if !rare.is_empty() {
+                let mut leaf = Leaf::new(k);
+                for &b in &rare {
+                    leaf.add_bin(hist, b);
+                }
+                groups.push((order.len(), order.len() + rare.len()));
+                order.extend(rare);
+                stats.push(leaf);
+            }
+        } else {
+            order.extend(1..n_bins - 1);
+            groups.extend((0..order.len()).map(|i| (i, i + 1)));
+        }
+        // The sums of group `i` (continuous groups are single bins).
+        let group_add = |leaf: &mut Leaf, i: usize| {
+            if stats.is_empty() {
+                leaf.add_bin(hist, order[groups[i].0]);
+            } else {
+                leaf.add(&stats[i]);
+            }
+        };
+
+        let mut total = Leaf::new(k);
+        for i in 0..groups.len() {
+            group_add(&mut total, i);
+        }
+        let min_leaf = p.min_samples_leaf.max(1);
+
+        // Candidate splits: after group `i`, for each valid `i`. Random
+        // splits pick among all of them; otherwise keep the best, the first
+        // one on ties.
+        let lambda = p.reg_lambda;
+        let mut best: Option<(usize, f64)> = None;
+        let mut valid: Vec<(usize, f64)> = Vec::new();
+        let mut consider = |at: usize, score: f64| {
+            if random {
+                valid.push((at, score));
+            } else if best.is_none_or(|(_, s)| score.total_cmp(&s) == Ordering::Greater) {
+                best = Some((at, score));
+            }
+        };
+        let mut right = Leaf::new(k);
+        if k == 1 && stats.is_empty() {
+            // One score, groups are the bins in order: plain running sums,
+            // the same arithmetic as the general case below.
+            let leaf_score = |g: f64, h: f64| {
+                if h + lambda > 0.0 {
+                    g * g / (h + lambda)
+                } else {
+                    0.0
+                }
+            };
+            let (tg, th, tc) = (total.g[0], total.h[0], total.count);
+            let (mut lg, mut lh, mut lc) = (0.0, 0.0, 0);
+            for (i, &b) in order
+                .iter()
+                .enumerate()
+                .take(groups.len().saturating_sub(1))
+            {
+                lg += hist.g[b];
+                lh += hist.h[b];
+                lc += hist.count[b];
+                if lc < min_leaf {
+                    continue;
+                }
+                if tc - lc < min_leaf {
+                    break;
+                }
+                let (rg, rh) = (tg - lg, th - lh);
+                if lh >= p.min_hessian && rh >= p.min_hessian {
+                    consider(i + 1, leaf_score(lg, lh) + leaf_score(rg, rh));
+                }
+            }
+        } else {
+            let mut prefix = Leaf::new(k);
+            for i in 0..groups.len().saturating_sub(1) {
+                group_add(&mut prefix, i);
+                if prefix.count < min_leaf {
+                    continue;
+                }
+                if total.count - prefix.count < min_leaf {
+                    break;
+                }
+                total.sub_into(&prefix, &mut right);
+                if prefix.hessian() >= p.min_hessian && right.hessian() >= p.min_hessian {
+                    consider(i + 1, prefix.score(lambda) + right.score(lambda));
+                }
+            }
+        }
+        let split = if random && !valid.is_empty() {
+            Some(valid[rng.below(valid.len())])
+        } else {
+            best
+        };
+
+        let mut update = vec![0.0; n_bins * k];
+        let mut set = |from: usize, to: usize, values: &[f64]| {
+            for &b in &order[from..to] {
+                update[b * k..(b + 1) * k].copy_from_slice(values);
+            }
+        };
+        let mut leaves_score = 0.0;
+        match split {
+            Some((at, score)) => {
+                let mut left = Leaf::new(k);
+                for i in 0..at {
+                    group_add(&mut left, i);
+                }
+                total.sub_into(&left, &mut right);
+                let mid = groups[at].0;
+                set(0, mid, &left.values(p));
+                set(mid, order.len(), &right.values(p));
+                leaves_score += score;
+            }
+            None if total.count > 0 && total.hessian() >= p.min_hessian => {
+                set(0, order.len(), &total.values(p));
+                leaves_score += total.score(p.reg_lambda);
+            }
+            None => {}
+        }
+        // Empty continuous bins took their interval's value above; empty
+        // nominal categories were left out of the groups and stay at zero.
+
+        // The missing bin is its own leaf.
+        let mut missing = Leaf::new(k);
+        missing.add_bin(hist, 0);
+        let mut parent = total;
+        if missing.count > 0 && missing.hessian() >= p.min_hessian {
+            update[..k].copy_from_slice(&missing.values(p));
+            leaves_score += missing.score(p.reg_lambda);
+            parent.add(&missing);
+        }
+        let gain = (leaves_score - parent.score(p.reg_lambda)).max(0.0);
+        (update, gain)
+    }
+
+    /// The update of a pair from `hist` (`n1 * n2` cells, first feature
+    /// major), and its gain: a tree of up to four leaves, which cuts one
+    /// feature, then each side on the other feature, every bin (missing
+    /// included) taken in index order. Sums are kept in flat arrays, `k`
+    /// values per bin; [`pair_split_1`](Self::pair_split_1) is the same for
+    /// one score.
+    fn pair_split(&self, n1: usize, n2: usize, random: bool, rng: &mut Rng) -> (Vec<f64>, f64) {
+        let k = self.k;
+        let p = self.params;
+        let (g, h, count) = (&self.hist.g[..], &self.hist.h[..], &self.hist.count[..]);
+        let (lambda, min_hessian) = (p.reg_lambda, p.min_hessian);
+        let min_leaf = p.min_samples_leaf.max(1);
+        // The same arithmetic as `Leaf::score` and `Leaf::hessian`.
+        let score_of = |g: &[f64], h: &[f64]| -> f64 {
+            g.iter()
+                .zip(h)
+                .map(|(&g, &h)| {
+                    if h + lambda > 0.0 {
+                        g * g / (h + lambda)
+                    } else {
+                        0.0
+                    }
+                })
+                .sum()
+        };
+        let hessian_of = |h: &[f64]| -> f64 { h.iter().sum() };
+        let n = n1 * n2;
+        let (mut tg, mut th, mut tc) = (vec![0.0; k], vec![0.0; k], 0usize);
+        for c in 0..n {
+            for x in 0..k {
+                tg[x] += g[c * k + x];
+                th[x] += h[c * k + x];
+            }
+            tc += count[c];
+        }
+        let cell = |d: usize, a: usize, b: usize| if d == 0 { a * n2 + b } else { b * n2 + a };
+        let dims = |d: usize| if d == 0 { (n1, n2) } else { (n2, n1) };
+        // The sums of each bin of the first feature (`rows`) and of the
+        // second (`cols`), in one pass over the cells.
+        let (mut row_g, mut row_h, mut row_c) = (vec![0.0; n1 * k], vec![0.0; n1 * k], vec![0; n1]);
+        let (mut col_g, mut col_h, mut col_c) = (vec![0.0; n2 * k], vec![0.0; n2 * k], vec![0; n2]);
+        for r in 0..n1 {
+            for q in 0..n2 {
+                let c = r * n2 + q;
+                for x in 0..k {
+                    row_g[r * k + x] += g[c * k + x];
+                    row_h[r * k + x] += h[c * k + x];
+                    col_g[q * k + x] += g[c * k + x];
+                    col_h[q * k + x] += h[c * k + x];
+                }
+                row_c[r] += count[c];
+                col_c[q] += count[c];
+            }
+        }
+
+        // Per secondary bin: low side, high side; and the totals of both.
+        let m = n1.max(n2);
+        let (mut low_g, mut low_h, mut low_c) = (vec![0.0; m * k], vec![0.0; m * k], vec![0; m]);
+        let (mut high_g, mut high_h, mut high_c) = (vec![0.0; m * k], vec![0.0; m * k], vec![0; m]);
+        let (mut ltg, mut lth) = (vec![0.0; k], vec![0.0; k]);
+        let (mut htg, mut hth) = (vec![0.0; k], vec![0.0; k]);
+        // Scratch of `side_split`: the prefix and the rest of a side.
+        let (mut pg, mut ph) = (vec![0.0; k], vec![0.0; k]);
+        let (mut rg, mut rh) = (vec![0.0; k], vec![0.0; k]);
+        let mut valid_sides: Vec<(usize, f64)> = Vec::new();
+        // The best (or a random) cut of one side on the other feature, from
+        // its sums per bin: the cut and its leaves' score, or no cut and the
+        // side's own score.
+        let mut side_split = |lg: &[f64],
+                              lh: &[f64],
+                              lc: &[usize],
+                              (sg, sh, sc): (&[f64], &[f64], usize),
+                              rng: &mut Rng|
+         -> (Option<usize>, f64) {
+            valid_sides.clear();
+            pg.fill(0.0);
+            ph.fill(0.0);
+            let mut pc = 0;
+            let mut best: Option<(usize, f64)> = None;
+            for j in 1..lc.len() {
+                if !random && lc[j - 1] == 0 {
+                    // The same leaves as the cut before: not better.
+                    continue;
+                }
+                for x in 0..k {
+                    pg[x] += lg[(j - 1) * k + x];
+                    ph[x] += lh[(j - 1) * k + x];
+                }
+                pc += lc[j - 1];
+                if pc < min_leaf {
+                    continue;
+                }
+                if sc - pc < min_leaf {
+                    break;
+                }
+                for x in 0..k {
+                    rg[x] = sg[x] - pg[x];
+                    rh[x] = sh[x] - ph[x];
+                }
+                if hessian_of(&ph) >= min_hessian && hessian_of(&rh) >= min_hessian {
+                    let score = score_of(&pg, &ph) + score_of(&rg, &rh);
+                    if random {
+                        valid_sides.push((j, score));
+                    } else if best.is_none_or(|(_, b)| score.total_cmp(&b) == Ordering::Greater) {
+                        best = Some((j, score));
+                    }
+                }
+            }
+            let pick = if random && !valid_sides.is_empty() {
+                Some(valid_sides[rng.below(valid_sides.len())])
+            } else {
+                best
+            };
+            match pick {
+                Some((j, score)) => (Some(j), score),
+                None => (None, score_of(sg, sh)),
+            }
+        };
+
+        // Primary cuts: every valid (feature, cut). Random splits pick one,
+        // then random secondary cuts; otherwise keep the best tree, the first
+        // one on ties.
+        let mut best: Option<PairTree> = None;
+        let mut valid: Vec<(usize, usize)> = Vec::new();
+        for d in 0..2 {
+            let (np, ns) = dims(d);
+            // Sums of each primary bin, and of each secondary bin.
+            let (lines_g, lines_h, lines_c) = if d == 0 {
+                (&row_g, &row_h, &row_c)
+            } else {
+                (&col_g, &col_h, &col_c)
+            };
+            let (cols_g, cols_h, cols_c) = if d == 0 {
+                (&col_g, &col_h, &col_c)
+            } else {
+                (&row_g, &row_h, &row_c)
+            };
+            low_g[..ns * k].fill(0.0);
+            low_h[..ns * k].fill(0.0);
+            low_c[..ns].fill(0);
+            ltg.fill(0.0);
+            lth.fill(0.0);
+            let mut ltc = 0;
+            for i in 1..np {
+                if lines_c[i - 1] == 0 && !random {
+                    // The same sides as the cut before: not better.
+                    continue;
+                }
+                if random {
+                    // Only the sides' totals matter until a cut is picked.
+                    for x in 0..k {
+                        ltg[x] += lines_g[(i - 1) * k + x];
+                        lth[x] += lines_h[(i - 1) * k + x];
+                    }
+                    ltc += lines_c[i - 1];
+                } else {
+                    for b in 0..ns {
+                        let c = cell(d, i - 1, b);
+                        for x in 0..k {
+                            low_g[b * k + x] += g[c * k + x];
+                            low_h[b * k + x] += h[c * k + x];
+                        }
+                        low_c[b] += count[c];
+                        for x in 0..k {
+                            ltg[x] += g[c * k + x];
+                            lth[x] += h[c * k + x];
+                        }
+                        ltc += count[c];
+                    }
+                }
+                if ltc < min_leaf {
+                    continue;
+                }
+                if tc - ltc < min_leaf {
+                    break;
+                }
+                for x in 0..k {
+                    htg[x] = tg[x] - ltg[x];
+                    hth[x] = th[x] - lth[x];
+                }
+                let htc = tc - ltc;
+                if hessian_of(&lth) < min_hessian || hessian_of(&hth) < min_hessian {
+                    continue;
+                }
+                if random {
+                    valid.push((d, i));
+                    continue;
+                }
+                for x in 0..ns * k {
+                    high_g[x] = cols_g[x] - low_g[x];
+                    high_h[x] = cols_h[x] - low_h[x];
+                }
+                for b in 0..ns {
+                    high_c[b] = cols_c[b] - low_c[b];
+                }
+                let (jl, sl) = side_split(
+                    &low_g[..ns * k],
+                    &low_h[..ns * k],
+                    &low_c[..ns],
+                    (&ltg, &lth, ltc),
+                    rng,
+                );
+                let (jh, sh) = side_split(
+                    &high_g[..ns * k],
+                    &high_h[..ns * k],
+                    &high_c[..ns],
+                    (&htg, &hth, htc),
+                    rng,
+                );
+                let score = sl + sh;
+                if best.is_none_or(|(.., s)| score.total_cmp(&s) == Ordering::Greater) {
+                    best = Some((d, i, jl, jh, score));
+                }
+            }
+        }
+        if random && !valid.is_empty() {
+            let (d, i) = valid[rng.below(valid.len())];
+            let (np, ns) = dims(d);
+            for v in [
+                &mut low_g,
+                &mut low_h,
+                &mut high_g,
+                &mut high_h,
+                &mut ltg,
+                &mut lth,
+                &mut htg,
+                &mut hth,
+            ] {
+                v.fill(0.0);
+            }
+            low_c.fill(0);
+            high_c.fill(0);
+            let (mut ltc, mut htc) = (0, 0);
+            for a in 0..np {
+                for b in 0..ns {
+                    let c = cell(d, a, b);
+                    let (sg, sh, sc, tg, th, tc) = if a < i {
+                        (
+                            &mut low_g, &mut low_h, &mut low_c, &mut ltg, &mut lth, &mut ltc,
+                        )
+                    } else {
+                        (
+                            &mut high_g,
+                            &mut high_h,
+                            &mut high_c,
+                            &mut htg,
+                            &mut hth,
+                            &mut htc,
+                        )
+                    };
+                    for x in 0..k {
+                        sg[b * k + x] += g[c * k + x];
+                        sh[b * k + x] += h[c * k + x];
+                    }
+                    sc[b] += count[c];
+                    for x in 0..k {
+                        tg[x] += g[c * k + x];
+                        th[x] += h[c * k + x];
+                    }
+                    *tc += count[c];
+                }
+            }
+            let (jl, sl) = side_split(
+                &low_g[..ns * k],
+                &low_h[..ns * k],
+                &low_c[..ns],
+                (&ltg, &lth, ltc),
+                rng,
+            );
+            let (jh, sh) = side_split(
+                &high_g[..ns * k],
+                &high_h[..ns * k],
+                &high_c[..ns],
+                (&htg, &hth, htc),
+                rng,
+            );
+            best = Some((d, i, jl, jh, sl + sh));
+        }
+
+        let mut update = vec![0.0; n * k];
+        let Some((d, i, jl, jh, score)) = best else {
+            if tc > 0 && hessian_of(&th) >= min_hessian {
+                let values = Leaf {
+                    g: tg,
+                    h: th,
+                    count: tc,
+                }
+                .values(p);
+                for c in 0..n {
+                    update[c * k..(c + 1) * k].copy_from_slice(&values);
+                }
+            }
+            return (update, 0.0);
+        };
+        // Leaf of each cell: low/high side, then below/above its cut.
+        let leaf_of = |r: usize, q: usize| {
+            let (a, b) = if d == 0 { (r, q) } else { (q, r) };
+            let (side, cut) = if a < i { (0, jl) } else { (1, jh) };
+            side * 2 + usize::from(cut.is_some_and(|j| b >= j))
+        };
+        let mut leaves = vec![Leaf::new(k); 4];
+        for r in 0..n1 {
+            for q in 0..n2 {
+                leaves[leaf_of(r, q)].add_bin(&self.hist, r * n2 + q);
+            }
+        }
+        let values: Vec<Vec<f64>> = leaves.iter().map(|l| l.values(p)).collect();
+        for r in 0..n1 {
+            for q in 0..n2 {
+                let c = r * n2 + q;
+                update[c * k..(c + 1) * k].copy_from_slice(&values[leaf_of(r, q)]);
+            }
+        }
+        let gain = (score - score_of(&tg, &th)).max(0.0);
+        (update, gain)
+    }
+
+    /// [`pair_split`](Self::pair_split) for one score per row (regression,
+    /// binary classification), on plain floats: the same arithmetic, in the
+    /// same order, without the per-class loops (twice as fast).
+    fn pair_split_1(&self, n1: usize, n2: usize, random: bool, rng: &mut Rng) -> (Vec<f64>, f64) {
+        let p = self.params;
+        let (g, h, count) = (&self.hist.g[..], &self.hist.h[..], &self.hist.count[..]);
+        let (lambda, min_hessian) = (p.reg_lambda, p.min_hessian);
+        let min_leaf = p.min_samples_leaf.max(1);
+        let leaf_score = |g: f64, h: f64| {
+            if h + lambda > 0.0 {
+                g * g / (h + lambda)
+            } else {
+                0.0
+            }
+        };
+        let n = n1 * n2;
+        let (mut tg, mut th, mut tc) = (0.0, 0.0, 0usize);
+        for c in 0..n {
+            tg += g[c];
+            th += h[c];
+            tc += count[c];
+        }
+        let cell = |d: usize, a: usize, b: usize| if d == 0 { a * n2 + b } else { b * n2 + a };
+        let dims = |d: usize| if d == 0 { (n1, n2) } else { (n2, n1) };
+        let (mut row_g, mut row_h, mut row_c) = (vec![0.0; n1], vec![0.0; n1], vec![0usize; n1]);
+        let (mut col_g, mut col_h, mut col_c) = (vec![0.0; n2], vec![0.0; n2], vec![0usize; n2]);
+        for r in 0..n1 {
+            for q in 0..n2 {
+                let c = r * n2 + q;
+                row_g[r] += g[c];
+                row_h[r] += h[c];
+                row_c[r] += count[c];
+                col_g[q] += g[c];
+                col_h[q] += h[c];
+                col_c[q] += count[c];
+            }
+        }
+        let m = n1.max(n2);
+        let (mut low_g, mut low_h, mut low_c) = (vec![0.0; m], vec![0.0; m], vec![0usize; m]);
+        let (mut high_g, mut high_h, mut high_c) = (vec![0.0; m], vec![0.0; m], vec![0usize; m]);
+        let mut valid_sides: Vec<(usize, f64)> = Vec::new();
+        let mut side_split = |lg: &[f64],
+                              lh: &[f64],
+                              lc: &[usize],
+                              (sg, sh, sc): (f64, f64, usize),
+                              rng: &mut Rng|
+         -> (Option<usize>, f64) {
+            valid_sides.clear();
+            let (mut pg, mut ph, mut pc) = (0.0, 0.0, 0usize);
+            let mut best: Option<(usize, f64)> = None;
+            for j in 1..lc.len() {
+                if !random && lc[j - 1] == 0 {
+                    continue;
+                }
+                pg += lg[j - 1];
+                ph += lh[j - 1];
+                pc += lc[j - 1];
+                if pc < min_leaf {
+                    continue;
+                }
+                if sc - pc < min_leaf {
+                    break;
+                }
+                let (rg, rh) = (sg - pg, sh - ph);
+                if ph >= min_hessian && rh >= min_hessian {
+                    let score = leaf_score(pg, ph) + leaf_score(rg, rh);
+                    if random {
+                        valid_sides.push((j, score));
+                    } else if best.is_none_or(|(_, b)| score.total_cmp(&b) == Ordering::Greater) {
+                        best = Some((j, score));
+                    }
+                }
+            }
+            let pick = if random && !valid_sides.is_empty() {
+                Some(valid_sides[rng.below(valid_sides.len())])
+            } else {
+                best
+            };
+            match pick {
+                Some((j, score)) => (Some(j), score),
+                None => (None, leaf_score(sg, sh)),
+            }
+        };
+
+        let mut best: Option<PairTree> = None;
+        let mut valid: Vec<(usize, usize)> = Vec::new();
+        for d in 0..2 {
+            let (np, ns) = dims(d);
+            let (lines_g, lines_h, lines_c) = if d == 0 {
+                (&row_g, &row_h, &row_c)
+            } else {
+                (&col_g, &col_h, &col_c)
+            };
+            let (cols_g, cols_h, cols_c) = if d == 0 {
+                (&col_g, &col_h, &col_c)
+            } else {
+                (&row_g, &row_h, &row_c)
+            };
+            low_g[..ns].fill(0.0);
+            low_h[..ns].fill(0.0);
+            low_c[..ns].fill(0);
+            let (mut ltg, mut lth, mut ltc) = (0.0, 0.0, 0usize);
+            for i in 1..np {
+                if lines_c[i - 1] == 0 && !random {
+                    continue;
+                }
+                if random {
+                    ltg += lines_g[i - 1];
+                    lth += lines_h[i - 1];
+                    ltc += lines_c[i - 1];
+                } else {
+                    for b in 0..ns {
+                        let c = cell(d, i - 1, b);
+                        low_g[b] += g[c];
+                        low_h[b] += h[c];
+                        low_c[b] += count[c];
+                        ltg += g[c];
+                        lth += h[c];
+                        ltc += count[c];
+                    }
+                }
+                if ltc < min_leaf {
+                    continue;
+                }
+                if tc - ltc < min_leaf {
+                    break;
+                }
+                let (htg, hth, htc) = (tg - ltg, th - lth, tc - ltc);
+                if lth < min_hessian || hth < min_hessian {
+                    continue;
+                }
+                if random {
+                    valid.push((d, i));
+                    continue;
+                }
+                for b in 0..ns {
+                    high_g[b] = cols_g[b] - low_g[b];
+                    high_h[b] = cols_h[b] - low_h[b];
+                    high_c[b] = cols_c[b] - low_c[b];
+                }
+                let (jl, sl) = side_split(
+                    &low_g[..ns],
+                    &low_h[..ns],
+                    &low_c[..ns],
+                    (ltg, lth, ltc),
+                    rng,
+                );
+                let (jh, sh) = side_split(
+                    &high_g[..ns],
+                    &high_h[..ns],
+                    &high_c[..ns],
+                    (htg, hth, htc),
+                    rng,
+                );
+                let score = sl + sh;
+                if best.is_none_or(|(.., s)| score.total_cmp(&s) == Ordering::Greater) {
+                    best = Some((d, i, jl, jh, score));
+                }
+            }
+        }
+        if random && !valid.is_empty() {
+            let (d, i) = valid[rng.below(valid.len())];
+            let (np, ns) = dims(d);
+            for v in [&mut low_g, &mut low_h, &mut high_g, &mut high_h] {
+                v[..ns].fill(0.0);
+            }
+            low_c[..ns].fill(0);
+            high_c[..ns].fill(0);
+            let (mut lt, mut ht) = ((0.0, 0.0, 0usize), (0.0, 0.0, 0usize));
+            for a in 0..np {
+                for b in 0..ns {
+                    let c = cell(d, a, b);
+                    let (sg, sh, sc, t) = if a < i {
+                        (&mut low_g, &mut low_h, &mut low_c, &mut lt)
+                    } else {
+                        (&mut high_g, &mut high_h, &mut high_c, &mut ht)
+                    };
+                    sg[b] += g[c];
+                    sh[b] += h[c];
+                    sc[b] += count[c];
+                    t.0 += g[c];
+                    t.1 += h[c];
+                    t.2 += count[c];
+                }
+            }
+            let (jl, sl) = side_split(&low_g[..ns], &low_h[..ns], &low_c[..ns], lt, rng);
+            let (jh, sh) = side_split(&high_g[..ns], &high_h[..ns], &high_c[..ns], ht, rng);
+            best = Some((d, i, jl, jh, sl + sh));
+        }
+
+        let one = |g: f64, h: f64, count: usize| Leaf {
+            g: vec![g],
+            h: vec![h],
+            count,
+        };
+        let mut update = vec![0.0; n];
+        let Some((d, i, jl, jh, score)) = best else {
+            if tc > 0 && th >= min_hessian {
+                update.fill(one(tg, th, tc).values(p)[0]);
+            }
+            return (update, 0.0);
+        };
+        // Leaf of each cell: low/high side, then below/above its cut.
+        let leaf_of = |r: usize, q: usize| {
+            let (a, b) = if d == 0 { (r, q) } else { (q, r) };
+            let (side, cut) = if a < i { (0, jl) } else { (1, jh) };
+            side * 2 + usize::from(cut.is_some_and(|j| b >= j))
+        };
+        let mut leaves = [(0.0, 0.0, 0usize); 4];
+        for r in 0..n1 {
+            for q in 0..n2 {
+                let c = r * n2 + q;
+                let leaf = &mut leaves[leaf_of(r, q)];
+                leaf.0 += g[c];
+                leaf.1 += h[c];
+                leaf.2 += count[c];
+            }
+        }
+        let values = leaves.map(|(g, h, c)| one(g, h, c).values(p)[0]);
+        for r in 0..n1 {
+            for q in 0..n2 {
+                update[r * n2 + q] = values[leaf_of(r, q)];
+            }
+        }
+        let gain = (score - leaf_score(tg, th)).max(0.0);
+        (update, gain)
+    }
+
+    /// Add the update of term `fi` to every row's scores,
+    /// refresh the training gradients, and return the validation loss sum.
+    /// When the next step's term is known, pass it as `next`: its histogram
+    /// is built in the same pass.
+    fn apply(&mut self, fi: usize, update: &[f64], next: Option<usize>) -> f64 {
+        let (objective, k) = (self.objective, self.k);
+        if let Some(nf) = next {
+            self.start_histogram(nf, true);
+        }
+        self.next_term = next;
+        let t = &mut self.train;
+        let (grad, hess, next_hist) = (&mut self.grad, &mut self.hess, &mut self.next_hist);
+        let rows = (&t.y[..], &t.w[..], &mut t.scores[..]);
+        match next {
+            Some(nf) => with_bins!(&t.bins[fi], bins => with_bins!(&t.bins[nf], next_bins => {
+                apply_train::<_, _, true>(
+                    objective, bins, update, rows, grad, hess, k, next_bins, next_hist,
+                )
+            })),
+            None => with_bins!(&t.bins[fi], bins => apply_train::<_, u8, false>(
+                objective, bins, update, rows, grad, hess, k, &[], next_hist,
+            )),
+        }
+        let v = &mut self.validation;
+        with_bins!(&v.bins[fi], bins => {
+            apply_validation(objective, bins, update, (&v.y, &v.w, &mut v.scores), k)
+        })
+    }
+}
+
+/// Boost `terms` on one bag from `init`, following `interpret`'s schedule,
+/// and return each term's table (`n_bins * n_scores`, class axis innermost).
+pub(crate) fn boost_bag(
+    data: &Data<'_>,
+    params: &Params,
+    roles: &[Role],
+    terms: &[Vec<usize>],
+    init: &Init<'_>,
+    rng: &mut Rng,
+) -> Vec<Vec<f64>> {
+    let n_terms = terms.len();
+    let k = data.objective.n_scores();
+    let mut model: Vec<Vec<f64>> = terms
+        .iter()
+        .map(|t| vec![0.0; data.term_n_bins(t) * k])
+        .collect();
+    if n_terms == 0 {
+        return model;
+    }
+    let mut booster = Booster::new(data, params, roles, terms, init);
+
+    let has_validation = booster.validation_weight > 0.0;
+    let mut best_metric = if has_validation {
+        booster.validation_metric()
+    } else {
+        f64::INFINITY
+    };
+    let mut best_model = model.clone();
+    // Terms changed since `best_model` was taken: only these need copying.
+    let mut changed = vec![false; n_terms];
+
+    let mut min_metric = f64::INFINITY;
+    let mut min_prev_metric = f64::INFINITY;
+    let circular_len = if has_validation {
+        params.early_stopping_rounds * n_terms
+    } else {
+        0
+    };
+    let mut circular = vec![f64::INFINITY; circular_len];
+    let mut circular_idx = 0;
+
+    let max_steps = params.max_rounds.saturating_mul(n_terms);
+    let greedy_ratio = params.greedy_ratio.min(params.max_rounds as f64);
+    let greedy_steps = (greedy_ratio * n_terms as f64).ceil().max(0.0) as i64;
+    let cyclic_progress = if greedy_steps <= 0 {
+        1.0
+    } else {
+        params.cyclic_progress
+    };
+    let mut cyclic_state = cyclic_progress;
+    let mut smoothing_rounds = params.smoothing_rounds;
+
+    let mut order: Vec<usize> = (0..n_terms).collect();
+    let mut heap: BinaryHeap<Key> = BinaryHeap::new();
+    let mut best_key: Option<(Key, Vec<f64>)> = None;
+    let mut state_idx: i64 = 0;
+    let mut step_idx = 0;
+
+    while step_idx < max_steps {
+        let term;
+        let make_progress;
+        if state_idx >= 0 {
+            if state_idx == 0 {
+                best_key = None;
+                heap.clear();
+                if step_idx == 0 || greedy_steps > 0 {
+                    rng.shuffle(&mut order);
+                }
+            }
+            term = order[state_idx as usize];
+            make_progress = cyclic_state >= 1.0 || smoothing_rounds > 0;
+        } else {
+            make_progress = true;
+            term = heap.pop().expect("the heap holds every term").term;
+        }
+        let cached = state_idx < 0 && best_key.is_some();
+        let (update, key) = if cached {
+            let (key, update) = best_key.take().expect("checked above");
+            debug_assert_eq!(key.term, term, "the heap and the cached update agree");
+            (update, key)
+        } else {
+            let (update, mut gain) = booster.term_update(term, smoothing_rounds > 0, rng);
+            if let Shape::Main { nominal: true, .. } = booster.shapes[term] {
+                gain *= params.gain_scale;
+            }
+            let key = Key {
+                gain,
+                seed: rng.next_u64(),
+                term,
+            };
+            if !make_progress && best_key.as_ref().is_none_or(|(b, _)| key > *b) {
+                best_key = Some((key, update.clone()));
+            }
+            (update, key)
+        };
+        heap.push(key);
+
+        if make_progress {
+            step_idx += 1;
+            // The next step's term, when known now: the top of the heap in
+            // the greedy phase, the next in order in a cyclic round.
+            let next_state = state_idx + 1;
+            let next_term = if next_state < 0 {
+                heap.peek().map(|key| key.term)
+            } else if state_idx >= 0 && (next_state as usize) < n_terms {
+                Some(order[next_state as usize])
+            } else {
+                None
+            };
+            let loss = booster.apply(term, &update, next_term);
+            for (m, u) in model[term].iter_mut().zip(&update) {
+                *m += u;
+            }
+            changed[term] = true;
+            if has_validation {
+                let cur_metric = data.objective.metric(loss, booster.validation_weight);
+                if cur_metric < best_metric {
+                    best_metric = cur_metric;
+                    for t in 0..n_terms {
+                        if std::mem::take(&mut changed[t]) {
+                            best_model[t].copy_from_slice(&model[t]);
+                        }
+                    }
+                }
+                let mut tolerance =
+                    min_metric.abs().min(min_prev_metric.abs()) * params.early_stopping_tolerance;
+                if !tolerance.is_finite() {
+                    tolerance = 0.0;
+                }
+                min_metric = min_metric.min(cur_metric);
+                if !circular.is_empty() && smoothing_rounds == 0 {
+                    // No early stopping while smoothing: random splits make
+                    // the metric too noisy.
+                    let toss = std::mem::replace(&mut circular[circular_idx], cur_metric);
+                    circular_idx = (circular_idx + 1) % circular.len();
+                    min_prev_metric = min_prev_metric.min(toss);
+                    let recent = circular.iter().copied().fold(f64::INFINITY, f64::min);
+                    if min_prev_metric - tolerance <= recent {
+                        break;
+                    }
+                }
+            }
+        }
+
+        state_idx += 1;
+        if state_idx as usize >= n_terms {
+            if smoothing_rounds > 0 {
+                state_idx = 0;
+                smoothing_rounds -= 1;
+            } else {
+                state_idx = -greedy_steps;
+                if cyclic_state >= 1.0 {
+                    cyclic_state -= 1.0;
+                }
+                cyclic_state += cyclic_progress;
+            }
+        }
+    }
+
+    if has_validation { best_model } else { model }
+}
+
+/// FAST, `interpret`'s interaction detection: how strongly each pair
+/// interacts on one bag, from the gradients of its training rows at
+/// `init`'s scores (the main effects). A pair's strength is the gain of its
+/// best cross split: one cut per feature, four leaves that each hold enough
+/// rows and hessian.
+pub(crate) fn pair_strengths(
+    data: &Data<'_>,
+    params: &Params,
+    roles: &[Role],
+    pairs: &[[usize; 2]],
+    init: &Init<'_>,
+) -> Vec<f64> {
+    let k = data.objective.n_scores();
+    let rows: Vec<usize> = (0..roles.len())
+        .filter(|&r| roles[r] == Role::Train)
+        .collect();
+    let scores = data.row_scores(init, &rows);
+    let mut grad = vec![0.0; rows.len() * k];
+    let mut hess = vec![0.0; rows.len() * k];
+    for (i, &r) in rows.iter().enumerate() {
+        let span = i * k..(i + 1) * k;
+        gradients(
+            data.objective,
+            data.labels.get(r),
+            data.weights[r],
+            &scores[span.clone()],
+            &mut grad[span.clone()],
+            &mut hess[span],
+        );
+    }
+    // Each feature's interaction bins for the training rows, gathered once.
+    let mut gathered: Vec<Option<Vec<u32>>> = vec![None; data.features.len()];
+    for pair in pairs {
+        for &f in pair {
+            gathered[f].get_or_insert_with(|| {
+                let (bins, _) = data.features[f].level(true);
+                rows.iter().map(|&r| bins[r]).collect()
+            });
+        }
+    }
+
+    let p = params;
+    let min_leaf = p.min_samples_leaf.max(1);
+    let mut hist = Histogram::default();
+    let mut prefix = Histogram::default();
+    pairs
+        .iter()
+        .map(|&[a, b]| {
+            let n1 = data.features[a].level(true).1;
+            let n2 = data.features[b].level(true).1;
+            let bins_a = gathered[a].as_deref().expect("gathered above");
+            let bins_b = gathered[b].as_deref().expect("gathered above");
+            hist.reset(n1 * n2, k);
+            for (i, (&x, &y)) in bins_a.iter().zip(bins_b).enumerate() {
+                let c = x as usize * n2 + y as usize;
+                hist.count[c] += 1;
+                for j in 0..k {
+                    hist.g[c * k + j] += grad[i * k + j];
+                    hist.h[c * k + j] += hess[i * k + j];
+                }
+            }
+            // prefix[(i, j)]: the sums over cells (< i, < j), on an
+            // (n1 + 1) x (n2 + 1) grid.
+            let m = n2 + 1;
+            prefix.reset((n1 + 1) * m, k);
+            for i in 1..=n1 {
+                for j in 1..=n2 {
+                    let (at, up, left, diag) = (
+                        i * m + j,
+                        (i - 1) * m + j,
+                        i * m + j - 1,
+                        (i - 1) * m + j - 1,
+                    );
+                    let c = (i - 1) * n2 + (j - 1);
+                    prefix.count[at] =
+                        hist.count[c] + prefix.count[up] + prefix.count[left] - prefix.count[diag];
+                    for x in 0..k {
+                        prefix.g[at * k + x] =
+                            hist.g[c * k + x] + prefix.g[up * k + x] + prefix.g[left * k + x]
+                                - prefix.g[diag * k + x];
+                        prefix.h[at * k + x] =
+                            hist.h[c * k + x] + prefix.h[up * k + x] + prefix.h[left * k + x]
+                                - prefix.h[diag * k + x];
+                    }
+                }
+            }
+            let sums = |at: usize, leaf: &mut Leaf| {
+                leaf.g.copy_from_slice(&prefix.g[at * k..(at + 1) * k]);
+                leaf.h.copy_from_slice(&prefix.h[at * k..(at + 1) * k]);
+                leaf.count = prefix.count[at];
+            };
+            let mut total = Leaf::new(k);
+            sums(n1 * m + n2, &mut total);
+            let parent = total.score(p.reg_lambda);
+            let (mut ll, mut low, mut left) = (Leaf::new(k), Leaf::new(k), Leaf::new(k));
+            let (mut lh, mut hl, mut hh, mut tmp) =
+                (Leaf::new(k), Leaf::new(k), Leaf::new(k), Leaf::new(k));
+            let ok = |leaf: &Leaf| leaf.count >= min_leaf && leaf.hessian() >= p.min_hessian;
+            let mut best = 0.0f64;
+            for i in 1..n1 {
+                sums(i * m + n2, &mut low);
+                if low.count < min_leaf || total.count - low.count < min_leaf {
+                    continue;
+                }
+                for j in 1..n2 {
+                    sums(i * m + j, &mut ll);
+                    sums(n1 * m + j, &mut left);
+                    low.sub_into(&ll, &mut lh);
+                    left.sub_into(&ll, &mut hl);
+                    total.sub_into(&low, &mut tmp);
+                    tmp.sub_into(&hl, &mut hh);
+                    if ok(&ll) && ok(&lh) && ok(&hl) && ok(&hh) {
+                        let score = ll.score(p.reg_lambda)
+                            + lh.score(p.reg_lambda)
+                            + hl.score(p.reg_lambda)
+                            + hh.score(p.reg_lambda);
+                        best = best.max(score - parent);
+                    }
+                }
+            }
+            best
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::Column;
+    use crate::model::FeatureKind;
+
+    fn params() -> Params {
+        Params {
+            learning_rate: 0.1,
+            greedy_ratio: 0.0,
+            cyclic_progress: 1.0,
+            smoothing_rounds: 0,
+            max_rounds: 1,
+            early_stopping_rounds: 0,
+            early_stopping_tolerance: 0.0,
+            min_samples_leaf: 3,
+            min_hessian: 1e-4,
+            reg_lambda: 0.0,
+            max_delta_step: 0.0,
+            gain_scale: 1.0,
+            min_cat_samples: 10,
+            cat_smooth: 10.0,
+        }
+    }
+
+    /// Two continuous features (5% missing) with 8 interaction bins, and
+    /// labels: `n_classes` classes, or values when 0.
+    fn pair_data(n: usize, n_classes: u32) -> (Vec<BinnedFeature>, Labels) {
+        let mut rng = Rng::new(7);
+        let mut column = || -> Vec<f64> {
+            (0..n)
+                .map(|_| {
+                    if rng.below(20) == 0 {
+                        f64::NAN
+                    } else {
+                        rng.below(1000) as f64
+                    }
+                })
+                .collect()
+        };
+        let (a, b) = (column(), column());
+        let features = [("a", &a), ("b", &b)]
+            .map(|(name, values)| {
+                let column = Column::Numbers(values);
+                super::super::bin::bin_feature(name, &column, FeatureKind::Continuous, 32, Some(8))
+                    .unwrap()
+            })
+            .to_vec();
+        let mut rng = Rng::new(8);
+        let labels = if n_classes == 0 {
+            Labels::Values((0..n).map(|_| rng.below(100) as f64 / 10.0).collect())
+        } else {
+            Labels::Classes(
+                (0..n)
+                    .map(|_| rng.below(n_classes as usize) as u32)
+                    .collect(),
+            )
+        };
+        (features, labels)
+    }
+
+    /// The best four-leaf tree's score, by trying every one.
+    fn brute_force(hist: &Histogram, k: usize, n1: usize, n2: usize, p: &Params) -> Option<f64> {
+        let ok = |l: &Leaf| l.count >= p.min_samples_leaf && l.hessian() >= p.min_hessian;
+        let mut best: Option<f64> = None;
+        for d in 0..2 {
+            let (np, ns) = if d == 0 { (n1, n2) } else { (n2, n1) };
+            let cuts = || std::iter::once(None).chain((1..ns).map(Some));
+            for i in 1..np {
+                for jl in cuts() {
+                    for jh in cuts() {
+                        let mut leaves = vec![Leaf::new(k); 4];
+                        for c in 0..n1 * n2 {
+                            let (r, q) = (c / n2, c % n2);
+                            let (a, b) = if d == 0 { (r, q) } else { (q, r) };
+                            let (side, cut) = if a < i { (0, jl) } else { (1, jh) };
+                            leaves[side * 2 + usize::from(cut.is_some_and(|j| b >= j))]
+                                .add_bin(hist, c);
+                        }
+                        // A side without a cut is one leaf: the other is empty.
+                        let used = |side: usize, cut: Option<usize>| {
+                            if cut.is_some() {
+                                ok(&leaves[side * 2]) && ok(&leaves[side * 2 + 1])
+                            } else {
+                                ok(&leaves[side * 2])
+                            }
+                        };
+                        if used(0, jl) && used(1, jh) {
+                            let score: f64 = leaves.iter().map(|l| l.score(p.reg_lambda)).sum();
+                            best = Some(best.map_or(score, |b: f64| b.max(score)));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn pair_splits_find_the_best_tree() {
+        for n_classes in [0, 2, 3] {
+            let (features, labels) = pair_data(400, n_classes);
+            let objective = match n_classes {
+                0 => Objective::Rmse,
+                2 => Objective::Binary,
+                k => Objective::Multiclass(k as usize),
+            };
+            let weights = vec![1.0; 400];
+            let data = Data {
+                features: &features,
+                objective,
+                labels: &labels,
+                weights: &weights,
+            };
+            let k = objective.n_scores();
+            let p = params();
+            let roles = vec![Role::Train; 400];
+            let terms = vec![vec![0, 1]];
+            let intercept = vec![0.0; k];
+            let init = Init {
+                intercept: &intercept,
+                base: None,
+            };
+            let mut booster = Booster::new(&data, &p, &roles, &terms, &init);
+            let mut rng = Rng::new(1);
+            let (update, gain) = booster.term_update(0, false, &mut rng);
+            let Shape::Pair { n1, n2 } = booster.shapes[0] else {
+                panic!("a pair")
+            };
+            let parent = {
+                let mut total = Leaf::new(k);
+                for c in 0..n1 * n2 {
+                    total.add_bin(&booster.hist, c);
+                }
+                total.score(p.reg_lambda)
+            };
+            let best = brute_force(&booster.hist, k, n1, n2, &p).expect("a valid tree");
+            assert!(
+                (gain * booster.train_weight - (best - parent)).abs() < 1e-9,
+                "{n_classes} classes: {gain} vs {}",
+                best - parent
+            );
+            // No valid tree: one leaf for every cell, the same in both versions.
+            let strict = Params {
+                min_samples_leaf: 400,
+                max_delta_step: 0.01,
+                ..p
+            };
+            booster.params = &strict;
+            let (flat, no_gain) = booster.pair_split(n1, n2, false, &mut rng);
+            assert_eq!(no_gain, 0.0);
+            assert!(flat.chunks(k).all(|c| c == &flat[..k]));
+            assert!(flat.iter().any(|&v| v != 0.0));
+            assert!(flat.iter().all(|&v| v.abs() <= 0.01 * strict.learning_rate));
+            if k == 1 {
+                assert_eq!(booster.pair_split_1(n1, n2, false, &mut rng), (flat, 0.0));
+            }
+            booster.params = &p;
+            if k == 1 {
+                // Both versions agree, exactly, with and without random cuts.
+                assert_eq!(booster.pair_split(n1, n2, false, &mut rng).0, update);
+                for seed in 0..5 {
+                    let flat = booster.pair_split(n1, n2, true, &mut Rng::new(seed));
+                    let one = booster.pair_split_1(n1, n2, true, &mut Rng::new(seed));
+                    assert_eq!(flat, one);
+                }
+            }
+        }
+    }
+}

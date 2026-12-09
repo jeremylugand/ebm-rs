@@ -71,5 +71,5 @@ disallow_untyped_calls = false
 disallow_incomplete_defs = false
 
 [[tool.mypy.overrides]]
-module = ["interpret.*", "pyarrow.*"]
+module = ["interpret.*", "pyarrow.*", "sklearn.*"]
 ignore_missing_imports = true

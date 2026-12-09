@@ -1,0 +1,138 @@
+# Training in Rust: status and roadmap
+
+Goal: train EBMs entirely in ebm-rs, from Rust and Python, so that `interpret`
+is needed neither to train nor to predict. The trainer lives in `src/train/`,
+behind the `train` feature, and is experimental until it reaches the
+milestones below.
+
+## How it follows interpret
+
+The target is the same accuracy as `interpret` with the same settings, not
+bit-identical models: `interpret`'s random streams, its native code's
+floating-point order and a few internal details can't be reproduced exactly.
+The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
+
+| Step | interpret | ebm-rs |
+| --- | --- | --- |
+| Continuous binning | quantile, `max_bins=1024` | quantile, cuts between distinct values; a value is never split |
+| Nominal binning | one bin per category | one bin per category, spelled as interpret spells them |
+| Bags | 14 outer bags, 15% validation, stratified | same |
+| Initial score | mean, or log of class frequencies | same |
+| Schedule | cyclic smoothing rounds with random splits (75, or 500 for regression), then greedy steps (`greedy_ratio=10`) on the term of largest gain | same state machine, same heap ordering |
+| Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` | same |
+| Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), rare ones grouped (`min_cat_samples=10`), gain scaled by 5 | same idea; grouping of rare categories differs in detail |
+| Early stopping | window of `100 × n_terms` steps, relative tolerance 1e-5, best model kept | same |
+| Pair ranking | FAST on each bag's training rows at its main effects' scores: best cross split (one cut per feature) of every pair; pairs ranked per bag, ranks averaged | same |
+| Pairs kept | `interactions="3x"` (classifiers) or `"5x"` (regressors) times the number of features | same |
+| Pair binning | second level, `max_interaction_bins=64`; nominal features keep their categories | same; the second level is kept only for features in a pair |
+| Pair boosting | from each bag's main effects, `interaction_smoothing_rounds` (75, or 100 for regression), same schedule and early stopping, trees of up to 4 leaves (a cut on one feature, then a cut of each side on the other) | same; the missing bin is an ordinary bin at the low end |
+| After boosting | center terms on bin weights, average bags, refit the intercept | same (pairs are centered, not purified, as with interpret's default `purify_result=False`) |
+| Term order | mains, then pairs sorted by feature index | same |
+
+## Accuracy and speed against interpret
+
+`scripts/compare_training.py`, interpret 0.7.8, default settings (14 outer
+bags), every core (Apple M5, 10 cores: 4 performance and 6 efficiency). Each
+dataset is split 80/20; both train on the same 80% and are scored on the same
+20%. Times are training alone, one run.
+
+### With pairs (the defaults: `interactions="3x"` or `"5x"`)
+
+| dataset | metric | interpret | ebm-rs |
+|---|---|---:|---:|
+| breast_cancer (455 rows, 30 features) | AUC | 0.9931 | 0.9927 |
+| wine (142 rows, 13 features) | accuracy | 1.0 | 1.0 |
+| diabetes (353 rows, 10 features) | RMSE | 59.26 | 58.50 |
+| california (16,512 rows, 8 features) | RMSE | 0.4508 | 0.4486 |
+| adult (39,073 rows, 14 features) | AUC | 0.9288 | 0.9289 |
+
+| dataset | interpret | ebm-rs | ebm-rs vs interpret |
+|---|---:|---:|---|
+| breast_cancer | 6.43 s | 3.03 s | 2.1× faster |
+| wine | 2.50 s | 2.27 s | 1.1× faster |
+| diabetes | 3.06 s | 1.51 s | 2.0× faster |
+| california | 23.4 s | 10.2 s | 2.3× faster |
+| adult | 155 s | 90 s | 1.7× faster |
+
+The pairs' 2D split search tries every tree of up to four leaves on tables
+of up to 66 × 66 bins, at every step; it skips cuts that repeat the previous
+one (empty rows of the table) and has a scalar version for one score per
+row, both checked against a brute-force search.
+
+### Main effects only (`--interactions 0`)
+
+| dataset | metric | interpret | ebm-rs |
+|---|---|---:|---:|
+| breast_cancer (455 rows, 30 features) | AUC | 0.9917 | 0.9904 |
+| wine (142 rows, 13 features) | log loss | 0.0043 | 0.0025 |
+| diabetes (353 rows, 10 features) | RMSE | 59.09 | 58.20 |
+| california (16,512 rows, 8 features) | RMSE | 0.5511 | 0.5512 |
+| adult (39,073 rows, 14 features) | AUC | 0.9279 | 0.9279 |
+
+Times: the median of 3 runs (`--repeat 3`), one run for adult.
+
+| dataset | interpret | ebm-rs | ebm-rs vs interpret |
+|---|---:|---:|---|
+| breast_cancer | 0.49 s | 0.16 s | 3.1× faster |
+| wine | 0.16 s | 0.07 s | 2.2× faster |
+| diabetes | 0.15 s | 0.05 s | 3.0× faster |
+| california | 3.39 s | 3.38 s | the same |
+| adult | 141 s | 81 s | 1.7× faster |
+
+### Synthetic data
+
+Binary target, 10 continuous and 2 nominal features (`--scaling`), one run:
+
+| rows | interpret, mains only | ebm-rs, mains only | interpret, with pairs | ebm-rs, with pairs |
+|---:|---:|---:|---:|---:|
+| 10,000 | 2.98 s | 1.04 s (2.9× faster) | 7.29 s | 3.97 s (1.8× faster) |
+| 30,000 | 4.28 s | 3.40 s (1.3× faster) | 11.1 s | 8.44 s (1.3× faster) |
+| 100,000 | 18.0 s | 15.3 s (1.2× faster) | 32.4 s | 26.5 s (1.2× faster) |
+
+Both take about the same number of boosting steps before early stopping.
+ebm-rs wins most on small data, where interpret's fixed costs dominate, and
+on log loss with nominal features (adult). On large continuous data the
+time per step is about the same as libebm's. On california (regression) the
+CPU time per bag matches interpret's; what's left is how 14 bags share 10
+uneven cores (4 performance, 6 efficiency), which also makes single runs
+vary by up to 2×.
+
+## Done
+
+- Main effects for regression (RMSE), binary and multiclass classification.
+- Pairs: FAST ranking over the bags, a second binning level, boosting with
+  2D trees from each bag's main effects (`interactions`,
+  `interactions_per_feature`, `max_interaction_bins`,
+  `interaction_smoothing_rounds`).
+- Continuous and nominal features from every `Column` type; missing values.
+- Sample weights; a seed (`random_state`) that makes training reproducible.
+- Output: an `Ebm` with standard deviations, bagged scores, bagged
+  intercepts and bin weights, written in `interpret`'s JSON.
+- Bags trained in parallel with the `parallel` feature.
+- Python: `ebm_rs.ExplainableBoostingClassifier` / `Regressor`, with
+  scikit-learn's API and interpret's parameter names and defaults, taking
+  pandas, polars, Arrow, numpy, dicts and rows as prediction does; checked to
+  give the same model from every input type.
+- `scripts/compare_training.py`: accuracy and time against `interpret` on
+  public datasets.
+
+## Next
+
+1. **Speed**: faster than interpret on large data too, by a margin. Done
+   so far, each checked to give the same models as before (except the
+   math functions, accurate to 3e-14): rows of each bag gathered in narrow
+   (`u8`/`u16`) bin columns; bin counts and RMSE hessians computed once per
+   bag; a scalar split search; copying only the changed terms of the best
+   model; inline `exp` and `log1p` instead of the system's; the next step's
+   histogram built while updating the gradients. Tried and dropped: several
+   histogram accumulators (slower at the same number of steps). Ideas left:
+   `f32` gradients, SIMD for the validation loss, and parallelism inside a
+   bag when bags don't divide evenly over the cores.
+2. **Features**: ordinal features with a given order, `exclude`, monotone
+   constraints, `inner_bags`, `reg_alpha`, `missing="low"/"high"/"gain"`,
+   `init_score`, explicit bags, chosen pairs (a list instead of a count),
+   triples, purification of pairs into the mains.
+3. **Objectives**: Poisson, Tweedie, Gamma (log link), quantile, and others
+   interpret supports.
+4. **Parity tests**: a random-model suite like `test_random_models.py` that
+   checks ebm-rs is never meaningfully less accurate than interpret.

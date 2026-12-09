@@ -8,6 +8,23 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
+- Rust (experimental, feature `train`): train models without `interpret`,
+  with `ebm::train::EbmTrainer::classifier()` or `::regressor()` then
+  `fit(names, columns, target)`. Follows `interpret`'s algorithm and defaults
+  (quantile binning, outer bags, smoothing then greedy boosting, early
+  stopping, centered terms) for main effects and pairs of features (picked
+  by FAST, 3 per feature for classifiers and 5 for regressors by default,
+  boosted with 2D trees on a second, 64-bin level), with RMSE, binary and
+  multiclass log loss. The result is an ordinary `Ebm`, with standard
+  deviations, bagged scores and bin weights. Ordinal features and other
+  objectives are not supported yet (see `docs/training.md`).
+- Python (experimental): train without `interpret` with
+  `ebm_rs.ExplainableBoostingClassifier` / `ExplainableBoostingRegressor`:
+  scikit-learn's `fit` / `predict` API (and its `clone`, pipelines and model
+  selection when it is installed), `interpret`'s parameter names and
+  defaults, any input prediction takes. `clf.ebm_` is the trained `Ebm`.
+- Rust: `ebm::arrow_columns(batch, names, f)` reads named columns of an
+  Arrow record batch without a model (feature `arrow`).
 - Rust: fill one `Binned` batch by batch, without gathering the raw columns
   first: `Ebm::new_binned(n_rows)` then `Ebm::bin_columns_into(&mut binned,
   first_row, columns)` for each batch, in any order. Rows that don't fit fail

@@ -61,3 +61,13 @@ class Model:
     def score_rows(
         self, op: _Op, rows: list[Any] | tuple[Any, ...], parallel: bool = True
     ) -> np.ndarray: ...
+
+def train(
+    task: str,
+    names: list[str] | None,
+    data: list[_Spec] | Any,
+    kinds: list[str | None],
+    target: NDArray[np.float64] | list[Any],
+    sample_weight: NDArray[np.float64] | None,
+    params: dict[str, Any],
+) -> Model: ...

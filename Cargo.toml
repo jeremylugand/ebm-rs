@@ -30,9 +30,11 @@ default = ["parallel"]
 parallel = ["dep:rayon"]
 # Read feature columns from Arrow record batches (`Ebm::with_arrow_columns`).
 arrow = ["dep:arrow-array", "dep:arrow-cast", "dep:arrow-schema"]
+# Train models in Rust, without interpret (`ebm::train`). Experimental.
+train = []
 
 [package.metadata.docs.rs]
-# Document `with_arrow_columns` too.
+# Document `with_arrow_columns` and `train` too.
 all-features = true
 
 [dev-dependencies]
@@ -41,6 +43,10 @@ rayon = "1.12.0"
 [[example]]
 name = "bench"
 required-features = ["parallel"]
+
+[[example]]
+name = "train_json"
+required-features = ["train"]
 
 [workspace]
 members = [".", "python"]

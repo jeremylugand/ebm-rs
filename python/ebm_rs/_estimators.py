@@ -1,0 +1,503 @@
+"""Training EBMs with ebm-rs (experimental): scikit-learn estimators with
+interpret's parameter names and defaults."""
+
+from __future__ import annotations
+
+import inspect
+import math
+import os
+import sys
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from . import (
+    Ebm,
+    _aligned,
+    _array_spec,
+    _integer_spec,
+    _pandas_column_spec,
+    _plain_array,
+    _Spec,
+    _without_polars_nulls,
+)
+from ._ebm_rs import train as _train
+
+
+class _FallbackBase:
+    """What scikit-learn's ``BaseEstimator`` provides that the estimators
+    need, for when scikit-learn isn't installed: parameters read from
+    ``__init__``'s signature."""
+
+    @classmethod
+    def _get_param_names(cls) -> list[str]:
+        signature = inspect.signature(cls.__init__)
+        return sorted(p for p in signature.parameters if p != "self")
+
+    def get_params(self, deep: bool = True) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in self._get_param_names()}
+
+    def set_params(self, **params: Any) -> Any:
+        valid = self._get_param_names()
+        for name, value in params.items():
+            if name not in valid:
+                raise ValueError(f"invalid parameter {name!r} for {type(self).__name__}")
+            setattr(self, name, value)
+        return self
+
+    def __repr__(self) -> str:
+        defaults = inspect.signature(type(self).__init__).parameters
+        changed = [
+            f"{name}={value!r}"
+            for name, value in self.get_params().items()
+            if value is not defaults[name].default and value != defaults[name].default
+        ]
+        return f"{type(self).__name__}({', '.join(changed)})"
+
+
+class _FallbackClassifierMixin:
+    _estimator_type = "classifier"
+
+    def score(self, X: Any, y: Any, sample_weight: Any = None) -> float:
+        """Mean accuracy."""
+        correct = np.asarray(self.predict(X)) == np.asarray(y)  # type: ignore[attr-defined]
+        return float(np.average(correct, weights=sample_weight))
+
+
+class _FallbackRegressorMixin:
+    _estimator_type = "regressor"
+
+    def score(self, X: Any, y: Any, sample_weight: Any = None) -> float:
+        """Coefficient of determination (R²)."""
+        y = np.asarray(y, dtype=np.float64)
+        pred = np.asarray(self.predict(X), dtype=np.float64)  # type: ignore[attr-defined]
+        residual = np.average((y - pred) ** 2, weights=sample_weight)
+        mean = np.average(y, weights=sample_weight)
+        total = np.average((y - mean) ** 2, weights=sample_weight)
+        return float(1.0 - residual / total) if total > 0 else 0.0
+
+
+if TYPE_CHECKING:
+    _Base = _FallbackBase
+    _ClassifierMixin = _FallbackClassifierMixin
+    _RegressorMixin = _FallbackRegressorMixin
+else:
+    try:  # scikit-learn's bases when installed: full compatibility (clone, pipelines, ...)
+        from sklearn.base import BaseEstimator as _Base
+        from sklearn.base import ClassifierMixin as _ClassifierMixin
+        from sklearn.base import RegressorMixin as _RegressorMixin
+    except ImportError:  # pragma: no cover - exercised without scikit-learn
+        _Base = _FallbackBase
+        _ClassifierMixin = _FallbackClassifierMixin
+        _RegressorMixin = _FallbackRegressorMixin
+
+
+_U64 = (1 << 64) - 1
+
+
+class _ExplainableBoosting(_Base):
+    """What both estimators share: fitting, and scoring through the trained
+    :class:`Ebm` (``ebm_``)."""
+
+    _task: str
+    # Set by the subclasses' __init__.
+    feature_names: list[str] | None
+    feature_types: list[str | None] | None
+    interactions: int | float | str
+    random_state: int | None
+
+    # ---- fitting ----------------------------------------------------------
+
+    def fit(self, X: Any, y: Any, sample_weight: Any = None) -> Any:
+        """Train on ``X`` (pandas, polars, pyarrow, numpy, a dict of columns
+        or a list of rows) and ``y``, with optional per-row weights.
+
+        Columns are binned as interpret bins them: numbers are continuous,
+        text and pandas categoricals nominal, unless ``feature_types`` says
+        otherwise. The GIL is released while training, on every core.
+        """
+        names, data, kinds = self._columns(X)
+        n_features = len(names) if names is not None else len(_arrow_names(data))
+        target = self._target(y)
+        weights = None
+        if sample_weight is not None:
+            weights = _aligned(np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float64)))
+            if weights.ndim != 1:
+                raise ValueError("sample_weight must be 1-D")
+        params = self._settings(n_features)
+        model = _train(self._task, names, data, kinds, target, weights, params)
+        self.ebm_ = Ebm(model)
+        self.feature_names_in_ = np.asarray(self.ebm_.feature_names, dtype=object)
+        self.n_features_in_ = len(self.ebm_.feature_names)
+        if self._task == "classification":
+            self.classes_ = self.ebm_.classes
+        return self
+
+    def _settings(self, n_features: int) -> dict[str, Any]:
+        """The trainer's settings, in the names of ``EbmTrainer``."""
+        settings: dict[str, Any] = {
+            name: getattr(self, name)
+            for name in (
+                "max_bins",
+                "max_interaction_bins",
+                "validation_size",
+                "outer_bags",
+                "learning_rate",
+                "greedy_ratio",
+                "smoothing_rounds",
+                "interaction_smoothing_rounds",
+                "max_rounds",
+                "early_stopping_rounds",
+                "early_stopping_tolerance",
+                "min_samples_leaf",
+                "min_hessian",
+                "reg_lambda",
+                "max_delta_step",
+                "gain_scale",
+                "min_cat_samples",
+                "cat_smooth",
+            )
+        }
+        settings["validation_size"] = float(settings["validation_size"])
+        seed = self.random_state
+        if seed is None:
+            seed = int.from_bytes(os.urandom(8), "little")
+        settings["random_state"] = int(seed) & _U64
+        settings.update(_interactions(self.interactions, n_features))
+        return settings
+
+    def _columns(self, X: Any) -> tuple[list[str] | None, Any, list[str | None]]:
+        """The feature names, the data (column specs, or an Arrow stream
+        whose columns are all features when names is None) and each
+        feature's type (None: from its column)."""
+        X = _plain_array(X)
+        pd = sys.modules.get("pandas")
+        if pd is not None and isinstance(X, pd.DataFrame):
+            names = self._names([str(c) for c in X.columns])
+            types = self._types(len(names))
+            specs: list[_Spec] = []
+            for j, name in enumerate(names):
+                s = X.iloc[:, j]
+                if types[j] is None and isinstance(s.dtype, pd.CategoricalDtype):
+                    types[j] = "nominal"  # as interpret reads pandas categoricals
+                specs.append(_pandas_column_spec(name, s, types[j] == "continuous"))
+            return names, specs, types
+        if isinstance(X, Mapping):
+            names = self._names([str(k) for k in X])
+            specs = []
+            for name, col in zip(names, X.values(), strict=True):
+                if isinstance(col, (str, bytes, bytearray)):
+                    raise TypeError(f"column {name!r}: expected a 1-D array of values")
+                if isinstance(col, np.ndarray) or hasattr(col, "__array__"):
+                    specs.append(_array_spec(col))
+                else:
+                    specs.append(("values", list(col)))
+            return names, specs, self._types(len(names))
+        if hasattr(X, "__arrow_c_stream__") and not isinstance(X, np.ndarray):
+            X = _without_polars_nulls(X)
+            columns = _arrow_names(X)
+            if self.feature_names is not None and list(self.feature_names) != columns:
+                raise ValueError(
+                    "feature_names must match the columns of a table; "
+                    "select or rename the columns instead"
+                )
+            return None, X, self._types(len(columns)) if columns else []
+        if type(X).__name__ == "LazyFrame":
+            raise TypeError("call .collect() on the polars LazyFrame first")
+        if isinstance(X, (str, bytes, bytearray)):
+            raise TypeError("expected a batch of feature values, got text")
+        if isinstance(X, (list, tuple)):
+            # Rows of mixed values keep each value's type.
+            X = np.asarray(X, dtype=object) if X and not _all_numbers(X) else np.asarray(X)
+        arr = np.asarray(X)
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        if arr.ndim != 2:
+            raise ValueError(f"expected a 2-D array (rows x features), got {arr.ndim}-D")
+        names = self._names([f"feature_{j:04d}" for j in range(arr.shape[1])], positional=True)
+        if arr.dtype.kind in "iu":
+            specs = [_integer_spec(arr[:, j]) for j in range(arr.shape[1])]
+        elif arr.dtype.kind in "bf":
+            Xf = _aligned(np.asfortranarray(arr, dtype=np.float64))
+            specs = [("numbers", Xf[:, j]) for j in range(arr.shape[1])]
+        else:
+            specs = [("values", arr[:, j].tolist()) for j in range(arr.shape[1])]
+        return names, specs, self._types(len(names))
+
+    def _names(self, found: list[str], *, positional: bool = False) -> list[str]:
+        if self.feature_names is None:
+            names = found
+        else:
+            names = [str(n) for n in self.feature_names]
+            if len(names) != len(found):
+                raise ValueError(
+                    f"feature_names has {len(names)} names but X has {len(found)} columns"
+                )
+            if not positional and names != found:
+                raise ValueError(
+                    "feature_names must match the columns of a DataFrame or dict; "
+                    "select or rename the columns instead"
+                )
+        if len(set(names)) != len(names):
+            raise ValueError("feature names must be unique")
+        return names
+
+    def _types(self, n: int) -> list[str | None]:
+        if self.feature_types is None:
+            return [None] * n
+        types = list(self.feature_types)
+        if len(types) != n:
+            raise ValueError(f"feature_types has {len(types)} entries but X has {n} columns")
+        return [None if t in (None, "auto") else str(t) for t in types]
+
+    def _target(self, y: Any) -> Any:
+        if self._task == "regression":
+            target = np.asarray(y, dtype=np.float64)
+            if target.ndim != 1:
+                raise ValueError("y must be 1-D")
+            return _aligned(np.ascontiguousarray(target))
+        labels = np.asarray(y)
+        if labels.ndim != 1:
+            raise ValueError("y must be 1-D")
+        if labels.dtype.kind == "S":
+            labels = labels.astype(np.str_)
+        return labels.tolist()
+
+    # ---- scoring ----------------------------------------------------------
+
+    def decision_function(self, X: Any) -> np.ndarray:
+        """Raw additive scores: shape ``(n,)``, or ``(n, n_classes)`` for multiclass."""
+        return self._ebm().decision_function(X)
+
+    def predict(self, X: Any) -> np.ndarray:
+        """Class labels for a classifier, or predicted values for a regressor."""
+        return self._ebm().predict(X)
+
+    def eval_terms(self, X: Any) -> np.ndarray:
+        """Each term's contribution per row, as interpret's ``eval_terms``."""
+        return self._ebm().explain(X)
+
+    # ---- the trained model ------------------------------------------------
+
+    @property
+    def term_names_(self) -> list[str]:
+        return self._ebm().term_names
+
+    @property
+    def term_features_(self) -> list[tuple[int, ...]]:
+        return self._ebm().term_features
+
+    @property
+    def intercept_(self) -> np.ndarray | float:
+        intercept = self._ebm().intercept
+        return float(intercept[0]) if self._task == "regression" else intercept
+
+    def term_scores(self, term: int | str) -> np.ndarray:
+        """A term's score table, as interpret's ``term_scores_[term]``."""
+        return self._ebm().term_scores(term)
+
+    def to_json(self) -> str:
+        """The trained model in interpret's JSON format."""
+        return self._ebm().to_json()
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write the trained model in interpret's JSON format (load it with
+        :meth:`Ebm.load`, or in interpret)."""
+        self._ebm().save(path)
+
+    def _ebm(self) -> Ebm:
+        ebm: Ebm | None = getattr(self, "ebm_", None)
+        if ebm is None:
+            raise _not_fitted(self)
+        return ebm
+
+
+class ExplainableBoostingClassifier(_ClassifierMixin, _ExplainableBoosting):
+    """An Explainable Boosting classifier trained by ebm-rs (experimental),
+    with interpret's parameter names and defaults.
+
+    Follows interpret's algorithm: quantile binning, outer bags, smoothing
+    then greedy boosting with early stopping, then pairs picked by FAST.
+    Models reach interpret's accuracy, not its exact numbers. After
+    :meth:`fit`, ``ebm_`` is the trained :class:`Ebm`.
+
+    ``interactions`` is a number of pairs, a multiple of the number of
+    features such as ``"3x"``, or a fraction below 1 of it, as in interpret;
+    0 trains main effects only. ``random_state=None`` picks a random seed.
+    """
+
+    _task = "classification"
+
+    def __init__(
+        self,
+        feature_names: list[str] | None = None,
+        feature_types: list[str | None] | None = None,
+        max_bins: int = 1024,
+        max_interaction_bins: int = 64,
+        interactions: int | float | str = "3x",
+        validation_size: float = 0.15,
+        outer_bags: int = 14,
+        learning_rate: float = 0.015,
+        greedy_ratio: float = 10.0,
+        smoothing_rounds: int = 75,
+        interaction_smoothing_rounds: int = 75,
+        max_rounds: int = 50000,
+        early_stopping_rounds: int = 100,
+        early_stopping_tolerance: float = 1e-5,
+        min_samples_leaf: int = 4,
+        min_hessian: float = 1e-4,
+        reg_lambda: float = 0.0,
+        max_delta_step: float = 0.0,
+        gain_scale: float = 5.0,
+        min_cat_samples: int = 10,
+        cat_smooth: float = 10.0,
+        random_state: int | None = 42,
+    ) -> None:
+        self.feature_names = feature_names
+        self.feature_types = feature_types
+        self.max_bins = max_bins
+        self.max_interaction_bins = max_interaction_bins
+        self.interactions = interactions
+        self.validation_size = validation_size
+        self.outer_bags = outer_bags
+        self.learning_rate = learning_rate
+        self.greedy_ratio = greedy_ratio
+        self.smoothing_rounds = smoothing_rounds
+        self.interaction_smoothing_rounds = interaction_smoothing_rounds
+        self.max_rounds = max_rounds
+        self.early_stopping_rounds = early_stopping_rounds
+        self.early_stopping_tolerance = early_stopping_tolerance
+        self.min_samples_leaf = min_samples_leaf
+        self.min_hessian = min_hessian
+        self.reg_lambda = reg_lambda
+        self.max_delta_step = max_delta_step
+        self.gain_scale = gain_scale
+        self.min_cat_samples = min_cat_samples
+        self.cat_smooth = cat_smooth
+        self.random_state = random_state
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        """Class probabilities, shape ``(n, n_classes)``."""
+        return self._ebm().predict_proba(X)
+
+
+class ExplainableBoostingRegressor(_RegressorMixin, _ExplainableBoosting):
+    """An Explainable Boosting regressor (squared error) trained by ebm-rs
+    (experimental), with interpret's parameter names and defaults. See
+    :class:`ExplainableBoostingClassifier`."""
+
+    _task = "regression"
+
+    def __init__(
+        self,
+        feature_names: list[str] | None = None,
+        feature_types: list[str | None] | None = None,
+        max_bins: int = 1024,
+        max_interaction_bins: int = 64,
+        interactions: int | float | str = "5x",
+        validation_size: float = 0.15,
+        outer_bags: int = 14,
+        learning_rate: float = 0.04,
+        greedy_ratio: float = 10.0,
+        smoothing_rounds: int = 500,
+        interaction_smoothing_rounds: int = 100,
+        max_rounds: int = 50000,
+        early_stopping_rounds: int = 100,
+        early_stopping_tolerance: float = 1e-5,
+        min_samples_leaf: int = 4,
+        min_hessian: float = 0.0,
+        reg_lambda: float = 0.0,
+        max_delta_step: float = 0.0,
+        gain_scale: float = 5.0,
+        min_cat_samples: int = 10,
+        cat_smooth: float = 10.0,
+        random_state: int | None = 42,
+    ) -> None:
+        self.feature_names = feature_names
+        self.feature_types = feature_types
+        self.max_bins = max_bins
+        self.max_interaction_bins = max_interaction_bins
+        self.interactions = interactions
+        self.validation_size = validation_size
+        self.outer_bags = outer_bags
+        self.learning_rate = learning_rate
+        self.greedy_ratio = greedy_ratio
+        self.smoothing_rounds = smoothing_rounds
+        self.interaction_smoothing_rounds = interaction_smoothing_rounds
+        self.max_rounds = max_rounds
+        self.early_stopping_rounds = early_stopping_rounds
+        self.early_stopping_tolerance = early_stopping_tolerance
+        self.min_samples_leaf = min_samples_leaf
+        self.min_hessian = min_hessian
+        self.reg_lambda = reg_lambda
+        self.max_delta_step = max_delta_step
+        self.gain_scale = gain_scale
+        self.min_cat_samples = min_cat_samples
+        self.cat_smooth = cat_smooth
+        self.random_state = random_state
+
+
+def _interactions(value: Any, n_features: int) -> dict[str, Any]:
+    """interpret's ``interactions`` as a trainer setting: a count, ``"3x"``,
+    or a fraction below 1 of the number of features."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.lower().endswith("x"):
+            raise ValueError("a string for interactions must end in 'x', such as '3x'")
+        multiple = float(text[:-1])
+        if multiple < 0:
+            raise ValueError("interactions cannot be negative")
+        return {"interactions_per_feature": multiple}
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError("interactions must be a number or a string such as '3x'")
+    if isinstance(value, (int, np.integer)):
+        if value < 0:
+            raise ValueError("interactions cannot be negative")
+        return {"interactions": int(value)}
+    if isinstance(value, (float, np.floating)):
+        if value < 0:
+            raise ValueError("interactions cannot be negative")
+        if value < 1:
+            return {"interactions": math.ceil(n_features * value)}
+        if float(value).is_integer():
+            return {"interactions": int(value)}
+        raise ValueError("interactions above 1 must be an int, not a float")
+    raise NotImplementedError(
+        "interactions as a list of feature pairs is not supported yet; pass a count or 'Nx'"
+    )
+
+
+def _all_numbers(rows: list[Any] | tuple[Any, ...]) -> bool:
+    """Whether every value of a list of rows is a plain number (or None), so
+    numpy can make one float array of them without changing any value."""
+    for row in rows:
+        values = row if isinstance(row, (list, tuple, np.ndarray)) else (row,)
+        for v in values:
+            if isinstance(v, (bool, str, bytes)) or not isinstance(
+                v, (int, float, np.integer, np.floating)
+            ):
+                return False
+    return True
+
+
+def _arrow_names(X: Any) -> list[str]:
+    for attr in ("column_names", "columns"):
+        names = getattr(X, attr, None)
+        if isinstance(names, (list, tuple)):
+            return [str(n) for n in names]
+    schema = getattr(X, "schema", None)
+    names = getattr(schema, "names", None)
+    return [str(n) for n in names] if names is not None else []
+
+
+def _not_fitted(estimator: Any) -> Exception:
+    try:
+        from sklearn.exceptions import NotFittedError
+
+        error: Exception = NotFittedError(
+            f"this {type(estimator).__name__} is not fitted yet; call fit first"
+        )
+        return error
+    except ImportError:  # pragma: no cover - exercised without scikit-learn
+        return AttributeError(f"this {type(estimator).__name__} is not fitted yet; call fit first")
