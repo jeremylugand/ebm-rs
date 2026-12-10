@@ -5,6 +5,9 @@ is needed neither to train nor to predict. The trainer lives in `src/train/`,
 behind the `train` feature, and is experimental until it reaches the
 milestones below.
 
+To use it, see the guides [for Python](../python/README.md#training-experimental) and
+[for Rust](../README.md#training-from-rust-experimental).
+
 ## How it follows interpret
 
 The target is the same accuracy as `interpret` with the same settings, not
@@ -34,7 +37,9 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 `scripts/compare_training.py`, interpret 0.7.8, default settings (14 outer
 bags), every core (Apple M5, 10 cores: 4 performance and 6 efficiency). Each
 dataset is split 80/20; both train on the same 80% and are scored on the same
-20%. Times are training alone, one run.
+20%. Times are training alone, one run, and predate the latest speedup
+([#18](https://github.com/jeremylugand/ebm-rs/pull/18)), which made adult
+and the 100,000-row synthetic set 1.3× to 1.5× faster.
 
 ### With pairs (the defaults: `interactions="3x"` or `"5x"`)
 
@@ -107,7 +112,9 @@ vary by up to 2×.
 - Continuous and nominal features from every `Column` type; missing values.
 - Sample weights; a seed (`random_state`) that makes training reproducible.
 - Output: an `Ebm` with standard deviations, bagged scores, bagged
-  intercepts and bin weights, written in `interpret`'s JSON.
+  intercepts and bin weights, written in `interpret`'s JSON with the fields
+  of `detail="all"` (except its settings), so that `interpret` 0.7.8 can load
+  it back with its private `_from_json`, for its plots.
 - Bags trained in parallel with the `parallel` feature.
 - Python: `ebm_rs.ExplainableBoostingClassifier` / `Regressor`, with
   scikit-learn's API and interpret's parameter names and defaults, taking

@@ -27,6 +27,9 @@
 //! let proba = model.predict_proba_batch(&columns)?; // n_rows * n_classes, row-major
 //! # Ok::<(), ebm::Error>(())
 //! ```
+//!
+//! With the `train` feature (experimental), the `train` module trains models
+//! in Rust, without InterpretML.
 
 #![warn(missing_docs)]
 

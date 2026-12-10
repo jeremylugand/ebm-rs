@@ -309,7 +309,14 @@ impl EbmTrainer {
                     .copied()
                     .flatten()
                     .unwrap_or_else(|| bin::default_kind(column));
-                bin::bin_feature(feature_names[i], column, kind, self.max_bins, pair_bins)
+                bin::bin_feature(
+                    feature_names[i],
+                    column,
+                    sample_weight,
+                    kind,
+                    self.max_bins,
+                    pair_bins,
+                )
             })
             .collect::<Result<_>>()?;
         let mains: Vec<Vec<usize>> = (0..features.len()).map(|i| vec![i]).collect();
@@ -338,7 +345,8 @@ impl EbmTrainer {
                     intercept: &intercept,
                     base: None,
                 };
-                let tables = boost::boost_bag(&data, &self.params, &roles, &mains, &init, &mut rng);
+                let (tables, steps) =
+                    boost::boost_bag(&data, &self.params, &roles, &mains, &init, &mut rng);
                 let strengths = if candidates.is_empty() {
                     Vec::new()
                 } else {
@@ -353,6 +361,7 @@ impl EbmTrainer {
                     rng,
                     intercept,
                     tables,
+                    steps: vec![steps],
                     strengths,
                 }
             })
@@ -389,8 +398,9 @@ impl EbmTrainer {
                 let mut rng = bag.rng.clone();
                 boost::boost_bag(&data, &params, &bag.roles, &terms, &init, &mut rng)
             });
-            for (bag, tables) in bags.iter_mut().zip(pair_tables) {
+            for (bag, (tables, steps)) in bags.iter_mut().zip(pair_tables) {
                 bag.tables.extend(tables);
+                bag.steps.push(steps);
             }
         }
         let terms: Vec<Vec<usize>> = mains
@@ -405,7 +415,7 @@ impl EbmTrainer {
             weights: sample_weight,
         };
         let model = finish(&data, &terms, bags);
-        to_ebm(&features, &terms, objective, classes.as_deref(), &model)
+        to_ebm(&data, &terms, classes.as_deref(), &model)
     }
 
     fn check(
@@ -583,6 +593,8 @@ struct Bag {
     intercept: Vec<f64>,
     /// One table per term: `n_bins * n_scores` values, class axis innermost.
     tables: Vec<Vec<f64>>,
+    /// Steps boosted: for the main effects, then for the pairs if any.
+    steps: Vec<usize>,
     /// How strongly each candidate pair interacts on this bag.
     strengths: Vec<f64>,
 }
@@ -631,6 +643,10 @@ struct Model {
     bagged_scores: Vec<Vec<Vec<f64>>>,
     /// Per term: the training weight in each bin.
     bin_weights: Vec<Vec<f64>>,
+    /// Per bag: the weight of its training rows.
+    bag_weights: Vec<f64>,
+    /// Per stage (main effects, pairs), per bag: steps boosted.
+    steps: Vec<Vec<usize>>,
 }
 
 /// Center every bag's terms (their weighted mean goes to the intercept),
@@ -731,6 +747,20 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
         }
     }
 
+    let bag_weights = bags
+        .iter()
+        .map(|b| {
+            let train = b.roles.iter().zip(data.weights);
+            train
+                .filter(|(role, _)| **role == Role::Train)
+                .map(|(_, w)| w)
+                .sum()
+        })
+        .collect();
+    let steps = (0..bags[0].steps.len())
+        .map(|stage| bags.iter().map(|b| b.steps[stage]).collect())
+        .collect();
+
     Model {
         intercept,
         bagged_intercept,
@@ -738,6 +768,8 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
         standard_deviations,
         bagged_scores,
         bin_weights,
+        bag_weights,
+        steps,
     }
 }
 
@@ -791,14 +823,16 @@ fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Vec<
     }
 }
 
-/// Build the model as `interpret`'s JSON, and load it.
+/// Build the model as `interpret`'s JSON, with every field `interpret`
+/// needs to load it back (those of `detail="all"`), and load it.
 fn to_ebm(
-    features: &[BinnedFeature],
+    data: &Data<'_>,
     terms: &[Vec<usize>],
-    objective: Objective,
     classes: Option<&[ClassLabel]>,
     model: &Model,
 ) -> Result<Ebm> {
+    let features = data.features;
+    let objective = data.objective;
     let k = objective.n_scores();
     let mut output = Map::new();
     match classes {
@@ -812,6 +846,12 @@ fn to_ebm(
         None => {
             output.insert("task".into(), json!("regression"));
         }
+    }
+    if let Labels::Values(y) = data.labels {
+        let low = y.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        output.insert("min_target".into(), float(low));
+        output.insert("max_target".into(), float(high));
     }
     let link = match objective {
         Objective::Rmse => "identity",
@@ -829,15 +869,23 @@ fn to_ebm(
                 if let Some(pair) = &f.pair {
                     levels.push(floats(&pair.cuts));
                 }
-                json!({
+                let mut feature = json!({
                     "name": f.name,
                     "type": "continuous",
+                    "num_unique_vals": f.summary.n_unique,
                     "cuts": levels,
-                })
+                });
+                if let Some((low, high, histogram)) = &f.summary.range {
+                    feature["min"] = float(*low);
+                    feature["max"] = float(*high);
+                    feature["histogram_weights"] = floats(histogram);
+                }
+                feature
             }
             Binning::Nominal(categories) => json!({
                 "name": f.name,
                 "type": "nominal",
+                "num_unique_vals": f.summary.n_unique,
                 "categories": [categories],
             }),
         })
@@ -879,6 +927,9 @@ fn to_ebm(
             "outputs": [output],
             "intercept": floats(&model.intercept),
             "bagged_intercept": bagged_intercept,
+            "bag_weights": floats(&model.bag_weights),
+            "best_iteration": model.steps,
+            "implementation": "ebm-rs",
             "features": features_json,
             "terms": terms_json,
         },

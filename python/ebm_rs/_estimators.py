@@ -303,7 +303,7 @@ class _ExplainableBoosting(_Base):
 
     def save(self, path: str | os.PathLike[str]) -> None:
         """Write the trained model in interpret's JSON format (load it with
-        :meth:`Ebm.load`, or in interpret)."""
+        :meth:`Ebm.load`)."""
         self._ebm().save(path)
 
     def _ebm(self) -> Ebm:
