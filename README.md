@@ -22,6 +22,9 @@ results to floating-point rounding, with a Rust core and Python bindings.
 
 It's also a Rust crate, [`ebm`](#from-rust), for scoring EBMs in Rust services.
 
+**New, experimental:** ebm-rs can also [train EBMs](#training-experimental), without
+`interpret`.
+
 ## Quick start (Python)
 
 ```bash
@@ -60,6 +63,40 @@ model.predict_proba(df)
 
 See the [Python guide](python/README.md) for every method, the supported input types
 and building from source.
+
+## Training (experimental)
+
+ebm-rs can train EBMs too, following `interpret`'s algorithm, with its parameter names
+and defaults and scikit-learn's API:
+
+```python
+from ebm_rs import ExplainableBoostingClassifier  # or ExplainableBoostingRegressor
+
+clf = ExplainableBoostingClassifier().fit(X_train, y_train)
+proba = clf.predict_proba(X_test)
+
+clf.save("model.json")  # load it with Ebm.load, from Python or Rust
+clf.ebm_  # the trained model, as an Ebm
+```
+
+- **As accurate:** close to `interpret` on five public datasets (on adult, an AUC of
+  0.9289 against 0.9288). The models are not identical to `interpret`'s: the two use
+  different random numbers, among other details.
+- **As fast or faster:** 1.1× to 2.3× faster on those datasets with the default settings.
+- **Not complete:** regression (squared error), binary and multiclass classification,
+  with pairs of features. No monotone constraints, ordinal features or other objectives
+  yet, and the API may still change.
+
+**It is not in 0.4.0,** the latest release. Until the next one, install from GitHub,
+which needs a [Rust toolchain](https://rustup.rs):
+
+```bash
+pip install "git+https://github.com/jeremylugand/ebm-rs#subdirectory=python"
+```
+
+See the [training guide](python/README.md#training-experimental) for the settings and
+limits, [Training from Rust](#training-from-rust-experimental), and
+[docs/training.md](docs/training.md) for the comparison with `interpret` and the roadmap.
 
 ## From Rust
 
@@ -176,6 +213,27 @@ columns are supported, with nulls as missing values: the same conversions the Py
 package applies to polars and pyarrow tables. The batch must come from the
 `arrow-array` version this crate depends on (60).
 
+### Training from Rust (experimental)
+
+The `train` feature trains a model from the same `Column`s. It is not in 0.4.0, so
+depend on the repository until the next release:
+
+```toml
+ebm = { git = "https://github.com/jeremylugand/ebm-rs", features = ["train"] }
+```
+
+```rust
+use ebm::train::{EbmTrainer, Target};
+
+// One label per row; `Target::Values` for a regressor.
+let model = EbmTrainer::classifier()
+    .interactions(0) // main effects only
+    .fit(&["age", "color", "visits"], &columns, Target::Classes(&labels))?;
+let proba = model.predict_proba_batch(&columns)?;
+```
+
+Bags are trained in parallel with the `parallel` feature.
+
 ## How it works
 
 A trained EBM is a set of lookup tables:
@@ -258,5 +316,5 @@ described in [SECURITY.md](SECURITY.md).
 [MIT](LICENSE).
 
 ebm-rs is an independent project, not affiliated with or endorsed by Microsoft or the
-InterpretML project. EBMs and the `interpret` package are theirs; this crate only reads
-the models `interpret` exports.
+InterpretML project. EBMs and the `interpret` package are theirs; this project reads
+the models `interpret` exports, and reimplements its training algorithm.

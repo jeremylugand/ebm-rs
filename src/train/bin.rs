@@ -31,6 +31,18 @@ pub(crate) struct BinnedFeature {
     /// for a continuous feature when interactions are trained. Nominal
     /// features keep their categories in interactions.
     pub pair: Option<PairLevel>,
+    /// What `interpret` keeps of the values, for its plots.
+    pub summary: Summary,
+}
+
+/// What `interpret` keeps of a feature's values besides its bins.
+#[derive(Debug, Clone)]
+pub(crate) struct Summary {
+    /// Distinct values, missing ones aside.
+    pub n_unique: usize,
+    /// The smallest and largest values (NaN when all are missing), and their
+    /// histogram, for a continuous feature.
+    pub range: Option<(f64, f64, Vec<f64>)>,
 }
 
 /// A continuous feature's binning in interaction terms.
@@ -83,12 +95,12 @@ pub(crate) fn default_kind(column: &Column<'_>) -> FeatureKind {
     }
 }
 
-/// Bin one column.
 /// Bin one column; with `max_interaction_bins`, a continuous feature also
 /// gets the coarser binning of interactions.
 pub(crate) fn bin_feature(
     name: &str,
     column: &Column<'_>,
+    weights: &[f64],
     kind: FeatureKind,
     max_bins: usize,
     max_interaction_bins: Option<usize>,
@@ -118,6 +130,7 @@ pub(crate) fn bin_feature(
                 binning: Binning::Continuous(cuts),
                 bins,
                 pair,
+                summary: summarize(&values, weights),
             })
         }
         FeatureKind::Nominal => {
@@ -142,6 +155,10 @@ pub(crate) fn bin_feature(
             Ok(BinnedFeature {
                 name: name.to_owned(),
                 n_bins: categories.len() + 2,
+                summary: Summary {
+                    n_unique: categories.len(),
+                    range: None,
+                },
                 binning: Binning::Nominal(categories),
                 bins,
                 pair: None,
@@ -269,6 +286,51 @@ fn categories(column: &Column<'_>) -> (Vec<u32>, Vec<String>) {
     (codes, names)
 }
 
+/// The distinct values, range and weighted histogram of a continuous
+/// feature. The histogram is laid out like a term: missing values, equal
+/// steps from the smallest value to the largest, then an empty unknown bin.
+fn summarize(values: &[f64], weights: &[f64]) -> Summary {
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|x| !x.is_nan()).collect();
+    sorted.sort_by(f64::total_cmp);
+    let low = sorted.first().copied().unwrap_or(f64::NAN);
+    let high = sorted.last().copied().unwrap_or(f64::NAN);
+    let cuts = histogram_cuts(&sorted, low, high);
+    let mut histogram = vec![0.0; cuts.len() + 3];
+    for (&x, &w) in values.iter().zip(weights) {
+        histogram[continuous_bin(&cuts, x)] += w;
+    }
+    sorted.dedup(); // -0.0 and 0.0 are the same value
+    Summary {
+        n_unique: sorted.len(),
+        range: Some((low, high, histogram)),
+    }
+}
+
+/// Evenly spaced cuts between `low` and `high`, as many as `interpret`
+/// makes: Doane's rule, which adds bins for skewed values. `interpret`
+/// computes the cuts again from the bounds when it loads a model, and fails
+/// if it finds fewer: none when they would be too close to tell apart.
+fn histogram_cuts(values: &[f64], low: f64, high: f64) -> Vec<f64> {
+    let range = high - low;
+    if values.len() < 3 || !range.is_finite() || range <= 0.0 {
+        return Vec::new();
+    }
+    let n = values.len() as f64;
+    // Scaled to 0..=1, so that the moments can't overflow.
+    let scaled = || values.iter().map(|&x| (x - low) / range);
+    let mean = scaled().sum::<f64>() / n;
+    let moment = |p: i32| scaled().map(|x| (x - mean).powi(p)).sum::<f64>() / n;
+    let skew = moment(3) / moment(2).powf(1.5);
+    let skew_error = (6.0 * (n - 2.0) / ((n + 1.0) * (n + 3.0))).sqrt();
+    let n_cuts = (1.0 + n.log2() + (1.0 + skew.abs() / skew_error).log2()) as usize;
+    let step = range / (n_cuts + 1) as f64;
+    let spacing = low.abs().max(high.abs()) * f64::EPSILON;
+    if step < 16.0 * spacing.max(f64::MIN_POSITIVE) {
+        return Vec::new();
+    }
+    (1..=n_cuts).map(|i| low + step * i as f64).collect()
+}
+
 /// The bin of `x` given sorted cuts: 0 for NaN, else 1 + the number of cuts
 /// `<= x` (a value equal to a cut belongs to the upper bin).
 pub(crate) fn continuous_bin(cuts: &[f64], x: f64) -> usize {
@@ -345,6 +407,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn summary_of_a_continuous_feature() {
+        // Weighted, laid out as missing, 8 equal steps of 0..=1, unknown.
+        let mut values = [0.0, 1.0].repeat(50);
+        values.push(f64::NAN);
+        let s = summarize(&values, &vec![2.0; 101]);
+        assert_eq!(s.n_unique, 2);
+        let (low, high, histogram) = s.range.unwrap();
+        assert_eq!((low, high), (0.0, 1.0));
+        let expected = [2.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0];
+        assert_eq!(histogram, expected); // 7 cuts, like interpret
+    }
+
+    #[test]
+    fn no_histogram_cuts_where_interpret_could_not_remake_them() {
+        let flat = |low: f64, high: f64| {
+            let values = [low, high].repeat(20);
+            let (.., histogram) = summarize(&values, &[1.0; 40]).range.unwrap();
+            assert_eq!(histogram, [0.0, 40.0, 0.0], "{low} {high}");
+        };
+        flat(1.0, 1.0);
+        flat(-0.0, 0.0);
+        flat(1.0, 1.0f64.next_up());
+        flat(1e-310, 2e-310);
+        flat(0.0, f64::INFINITY);
+        flat(f64::MIN, f64::MAX);
+        let (low, high, histogram) = summarize(&[f64::NAN; 4], &[1.0; 4]).range.unwrap();
+        assert!(low.is_nan() && high.is_nan());
+        assert_eq!(histogram, [4.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn few_values_get_a_bin_each() {
         let cuts = quantile_cuts(&[3.0, 1.0, 2.0, 2.0, f64::NAN, 1.0], 10);
         assert_eq!(cuts, vec![1.5, 2.5]);
@@ -407,6 +500,7 @@ mod tests {
         let f = bin_feature(
             "x",
             &Column::Values(&values),
+            &vec![1.0; values.len()],
             FeatureKind::Nominal,
             10,
             None,

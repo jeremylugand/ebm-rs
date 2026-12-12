@@ -200,6 +200,93 @@ def test_as_accurate_as_interpret() -> None:
     assert auc > reference_auc - 0.01, (auc, reference_auc)
 
 
+@pytest.mark.parametrize("task", ["binary", "multiclass", "regression"])
+def test_loads_in_interpret(task: str, tmp_path: Path) -> None:
+    """interpret loads our models (through a private function), predicts and
+    explains the same, and finds in them what it computes itself."""
+    glassbox = pytest.importorskip("interpret.glassbox")
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(0)
+    n = 500
+    X = pd.DataFrame(
+        {
+            "a": rng.normal(size=n),
+            "b": rng.exponential(size=n),
+            "c": rng.integers(0, 60, size=n) + 0.5,
+            "color": rng.choice(["red", "green", "blue"], size=n),
+        }
+    )
+    X.loc[::17, "b"] = np.nan
+    weights = rng.uniform(0.5, 2.0, size=n)
+    score = X["a"] + (X["color"] == "red") + X["a"] * X["b"].fillna(0)
+    regression = task == "regression"
+    y = {"binary": score > 0, "multiclass": score.round().clip(-1, 1), "regression": score}[task]
+    y = np.asarray(y if regression else y.astype(int).astype(str))
+
+    kind = "Regressor" if regression else "Classifier"
+    theirs = getattr(glassbox, f"ExplainableBoosting{kind}")
+    if not hasattr(theirs, "_from_json"):
+        pytest.skip("interpret no longer has _from_json")
+    settings: dict[str, Any] = {"outer_bags": 3, "max_rounds": 30, "interactions": 2}
+    ours = (ExplainableBoostingRegressor if regression else ExplainableBoostingClassifier)(
+        **settings
+    ).fit(X, y, sample_weight=weights)
+    path = tmp_path / "model.json"
+    ours.save(path)
+    loaded = theirs()._from_json(str(path))
+
+    method = "predict" if regression else "predict_proba"
+    np.testing.assert_allclose(
+        getattr(loaded, method)(X), getattr(ours, method)(X), rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(loaded.eval_terms(X), ours.eval_terms(X), rtol=1e-12, atol=1e-12)
+    assert loaded.term_names_ == ours.term_names_
+    everything = loaded.explain_global()  # without the pairs, for multiclass
+    n_plots = 4 if task == "multiclass" else 6
+    assert all(everything.data(i) is not None for i in range(n_plots))
+    assert loaded.explain_local(X[:2], y[:2]).data(0) is not None
+
+    trained = theirs(n_jobs=1, **settings).fit(X, y, sample_weight=weights)
+    np.testing.assert_array_equal(loaded.feature_bounds_, trained.feature_bounds_)
+    np.testing.assert_array_equal(loaded.unique_val_counts_, trained.unique_val_counts_)
+    for got, want in zip(loaded.histogram_weights_, trained.histogram_weights_, strict=True):
+        if got is not None:  # interpret's JSON has no histogram of nominal features
+            np.testing.assert_allclose(got, want)
+    assert loaded.best_iteration_.shape == trained.best_iteration_.shape == (2, 3)
+    assert (loaded.best_iteration_ > 0).all()
+    np.testing.assert_allclose(loaded.bag_weights_, trained.bag_weights_, rtol=0.1)
+    if regression:
+        assert (loaded.min_target_, loaded.max_target_) == (y.min(), y.max())
+
+
+def test_odd_columns_load_in_interpret(tmp_path: Path) -> None:
+    glassbox = pytest.importorskip("interpret.glassbox")
+    theirs = glassbox.ExplainableBoostingRegressor
+    if not hasattr(theirs, "_from_json"):
+        pytest.skip("interpret no longer has _from_json")
+    n = 100
+    X = {
+        "varied": np.arange(n, dtype=float),
+        "constant": np.ones(n),
+        "missing": np.full(n, np.nan),
+        "infinite": np.where(np.arange(n) % 3 == 0, np.inf, np.arange(n)),
+        "close": np.where(np.arange(n) % 2 == 0, 1.0, np.nextafter(1.0, 2.0)),
+        "huge": np.linspace(-1.7e308, 1.7e308, n),
+        "subnormal": np.arange(n) * 1e-310,
+        "timestamp": 1.7e18 + np.arange(n) * 1000.0,
+    }
+    ours = ExplainableBoostingRegressor(outer_bags=2, max_rounds=20).fit(X, np.arange(n) % 7)
+    path = tmp_path / "model.json"
+    ours.save(path)
+    # Saved again after loading, the model keeps what interpret needs.
+    Ebm.load(path, keep_all_fields=True).save(path)
+    loaded = theirs()._from_json(str(path))
+    rows = np.column_stack(list(X.values()))
+    np.testing.assert_allclose(loaded.predict(rows), ours.predict(X), rtol=1e-12)
+    everything = loaded.explain_global()
+    assert all(everything.data(i) is not None for i in range(len(loaded.term_names_)))
+
+
 def test_more_inputs() -> None:
     d = data()
     X = np.column_stack([d["columns"]["count"], d["columns"]["count"] * 2])

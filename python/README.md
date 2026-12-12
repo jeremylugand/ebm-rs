@@ -39,25 +39,8 @@ model = Ebm.from_interpret(fitted_ebm)
 database or object store. `detail="minimal"` gives the smallest file; `to_json()`'s other
 detail levels load too.
 
-**Trained by ebm-rs (experimental).** `interpret` isn't needed to train either:
-`ExplainableBoostingClassifier` and `ExplainableBoostingRegressor` follow its algorithm,
-parameter names and defaults (pairs included), with scikit-learn's API.
-
-```python
-from ebm_rs import ExplainableBoostingClassifier
-
-clf = ExplainableBoostingClassifier(interactions="3x").fit(X_train, y_train)
-proba = clf.predict_proba(X_test)
-clf.save("model.json")  # interpret's format: loads in ebm-rs and in interpret
-model = clf.ebm_  # the trained model, as an Ebm
-```
-
-`X` can be anything prediction takes (pandas, polars, pyarrow, numpy, a dict of
-columns). Models reach `interpret`'s accuracy, not its exact numbers, and train faster:
-see [the comparison](https://github.com/jeremylugand/ebm-rs/blob/main/docs/training.md).
-Not supported yet: ordinal features, monotone constraints, `inner_bags`, `exclude`,
-chosen pairs, objectives other than squared error and log loss. With scikit-learn
-installed, the estimators work with `clone`, pipelines and `cross_val_score`.
+**Trained by ebm-rs.** Experimental, and `interpret` isn't needed at all: see
+[Training](#training-experimental).
 
 ## Predicting
 
@@ -101,6 +84,78 @@ scoring in another thread finishes with the model it started with.
 deviations, bin weights, histograms), so that a saved model keeps them too. The
 edited terms are then saved with every bag set to the new scores and standard
 deviations of zero. Without it, `standard_deviations` and `bin_weights` return `None`.
+
+## Training (experimental)
+
+`ExplainableBoostingClassifier` and `ExplainableBoostingRegressor` train EBMs without
+`interpret`. They follow its algorithm, parameter names and defaults, with scikit-learn's
+API. They are not in 0.4.0: until the next release,
+[build from source](#building-from-source) or install from GitHub, which needs a Rust
+toolchain:
+
+```bash
+pip install "git+https://github.com/jeremylugand/ebm-rs#subdirectory=python"
+```
+
+```python
+from ebm_rs import Ebm, ExplainableBoostingClassifier
+
+clf = ExplainableBoostingClassifier().fit(X_train, y_train)
+
+clf.predict(X_test)
+clf.predict_proba(X_test)
+clf.score(X_test, y_test)  # accuracy, or R² for a regressor
+clf.eval_terms(X_test)  # per-term contributions
+clf.term_names_  # main effects, then pairs: ["age", ..., "age & color"]
+
+clf.ebm_  # the trained model, as an Ebm: to score single rows, inspect or edit
+clf.save("model.json")
+model = Ebm.load("model.json")  # wherever you predict, or from Rust
+```
+
+`X` can be anything [prediction takes](#inputs), and training uses every core (set
+`RAYON_NUM_THREADS` to use fewer). With scikit-learn installed, the estimators work with
+`clone`, pipelines and `cross_val_score`; it isn't required.
+
+The settings you are most likely to change:
+
+| Setting | Default | |
+|---|---|---|
+| `interactions` | `"3x"` (classifier), `"5x"` (regressor) | Pairs of features to add: a count, or a multiple of the number of features. `0` trains main effects only, much faster |
+| `outer_bags` | `14` | Models averaged into the final one. Fewer is faster, and a little less accurate |
+| `feature_types` | from the data | Per feature, `"continuous"` or `"nominal"`, or `None` to decide from the column: numbers are continuous, text and pandas categoricals nominal |
+| `learning_rate`, `max_rounds`, `early_stopping_rounds` | as `interpret` | How long and how finely to boost |
+| `random_state` | `42` | The same seed gives the same model; `None` picks one at random |
+
+Rows can be weighted with `fit(X, y, sample_weight=w)`.
+
+What to know before using it:
+
+- **Same accuracy, not the same model.** Scores come close to `interpret`'s but are not
+  identical, unlike predictions from a model `interpret` trained. Compare the two on your
+  own data first:
+  [docs/training.md](https://github.com/jeremylugand/ebm-rs/blob/main/docs/training.md)
+  has accuracy and times on five public datasets.
+- **Not supported yet:** ordinal features, monotone constraints, `inner_bags`, `exclude`,
+  choosing the pairs (a list for `interactions`), and objectives other than squared error
+  and log loss.
+- **No plots of its own:** for `interpret`'s, load the saved model there (below).
+- **Experimental:** the API, and the models a given seed gives, may change between
+  releases.
+
+To see a model in `interpret`'s plots, load its JSON there:
+
+```python
+from interpret import show
+from interpret.glassbox import ExplainableBoostingClassifier as InterpretClassifier
+
+ebm = InterpretClassifier()._from_json("model.json")
+show(ebm.explain_global())
+```
+
+`_from_json` is private to `interpret`, which calls it untested: it works with 0.7.8, and
+may stop working in another version. For files `interpret` wrote itself, it only loads
+those saved with `detail="all"`.
 
 ## Inputs
 

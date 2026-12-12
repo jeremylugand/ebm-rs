@@ -1715,7 +1715,8 @@ impl<'a> Booster<'a> {
 }
 
 /// Boost `terms` on one bag from `init`, following `interpret`'s schedule,
-/// and return each term's table (`n_bins * n_scores`, class axis innermost).
+/// and return each term's table (`n_bins * n_scores`, class axis innermost)
+/// and the number of steps boosted.
 pub(crate) fn boost_bag(
     data: &Data<'_>,
     params: &Params,
@@ -1723,7 +1724,7 @@ pub(crate) fn boost_bag(
     terms: &[Vec<usize>],
     init: &Init<'_>,
     rng: &mut Rng,
-) -> Vec<Vec<f64>> {
+) -> (Vec<Vec<f64>>, usize) {
     let n_terms = terms.len();
     let k = data.objective.n_scores();
     let mut model: Vec<Vec<f64>> = terms
@@ -1731,7 +1732,7 @@ pub(crate) fn boost_bag(
         .map(|t| vec![0.0; data.term_n_bins(t) * k])
         .collect();
     if n_terms == 0 {
-        return model;
+        return (model, 0);
     }
     let mut booster = Booster::new(data, params, roles, terms, init);
 
@@ -1873,7 +1874,7 @@ pub(crate) fn boost_bag(
         }
     }
 
-    if has_validation { best_model } else { model }
+    (if has_validation { best_model } else { model }, step_idx)
 }
 
 /// FAST, `interpret`'s interaction detection: how strongly each pair
@@ -2045,8 +2046,15 @@ mod tests {
         let features = [("a", &a), ("b", &b)]
             .map(|(name, values)| {
                 let column = Column::Numbers(values);
-                super::super::bin::bin_feature(name, &column, FeatureKind::Continuous, 32, Some(8))
-                    .unwrap()
+                super::super::bin::bin_feature(
+                    name,
+                    &column,
+                    &vec![1.0; n],
+                    FeatureKind::Continuous,
+                    32,
+                    Some(8),
+                )
+                .unwrap()
             })
             .to_vec();
         let mut rng = Rng::new(8);
