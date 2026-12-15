@@ -1,5 +1,11 @@
 # cargo-mutants configuration (https://mutants.rs). Run: cargo mutants -p ebm
 #
+# Not mutated: training (src/train/, feature `train`, experimental). The
+# weekly run builds without that feature, so its tests (tests/train.rs) don't
+# compile and every mutant there would count as missed; with the feature,
+# it adds some 1,800 mutants, more than the run's hour allows.
+exclude_globs = ["src/train/**"]
+#
 # Skipped: functions that only choose between equivalent strategies, so a
 # mutant there changes speed but never a result, and no test can catch it.
 # Each documents this at its definition; tests and fuzzing check that the
