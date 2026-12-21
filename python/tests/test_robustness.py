@@ -408,7 +408,7 @@ def test_a_rows_score_does_not_depend_on_other_rows(
         ("polars", _converted(pl.from_pandas, typed)),
         ("arrow", _converted(lambda t: pa.Table.from_pandas(t, preserve_index=False), typed)),
     ]:
-        if frame is not None and _keeps_types(typed, frame):
+        if frame is not None and _keeps_types(typed, frame) and _keeps_numbers(typed, frame):
             got = m.decision_function(frame)
             assert same(got[position], want), f"{kind} frame"
             one = m.decision_function(frame.slice(position, 1))
@@ -424,6 +424,30 @@ def _keeps_types(typed: Any, frame: Any) -> bool:
         )
         if "binary" in dtype.lower() and any(isinstance(v, str) for v in typed[name]):
             return False
+    return True
+
+
+def _keeps_numbers(typed: Any, frame: Any) -> bool:
+    """Whether converting to Arrow/polars kept each number, up to rounding to a
+    float. pyarrow casts an object column mixing np.uint64 and floats through
+    int64, so 2**64 - 1 becomes -1.0: the frame then holds other values."""
+    for name in typed.columns:
+        col = frame[name]
+        got = col.to_list() if hasattr(col, "to_list") else col.to_pylist()
+        for want, have in zip(typed[name], got, strict=True):
+            if not isinstance(want, (int, float, np.integer, np.floating)):
+                continue
+            try:
+                want = float(want)
+            except OverflowError:
+                return False
+            if have is None:  # polars and Arrow turn NaN into null
+                if not math.isnan(want):
+                    return False
+            elif not isinstance(have, (int, float)) or not (
+                want == float(have) or (math.isnan(want) and math.isnan(have))
+            ):
+                return False
     return True
 
 
