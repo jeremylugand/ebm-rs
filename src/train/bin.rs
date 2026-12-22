@@ -154,6 +154,10 @@ pub fn default_kind(column: &Column<'_>) -> FeatureKind {
     }
 }
 
+/// The bins every feature has besides those of its values: missing and
+/// unknown. `max_bins` and `max_interaction_bins` count them.
+const EDGE_BINS: usize = 2;
+
 /// Bin one column; with `max_interaction_bins`, a continuous feature also
 /// gets the coarser binning of interactions.
 pub(crate) fn bin_feature(
@@ -171,10 +175,10 @@ pub(crate) fn bin_feature(
                 let bins = values.iter().map(|&x| continuous_bin(cuts, x));
                 BinColumn::new(cuts.len() + 3, bins)
             };
-            let cuts = quantile_cuts(&values, max_bins);
+            let cuts = quantile_cuts(&values, max_bins - EDGE_BINS);
             let bins = bin_all(&cuts);
             let pair = max_interaction_bins.map(|max| {
-                let cuts = quantile_cuts(&values, max);
+                let cuts = quantile_cuts(&values, max - EDGE_BINS);
                 PairLevel {
                     n_bins: cuts.len() + 3,
                     bins: bin_all(&cuts),

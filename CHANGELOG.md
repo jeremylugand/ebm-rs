@@ -62,7 +62,8 @@ All notable changes to this project are listed here. The format follows
   loading it with every field takes 220 MB of memory instead of 1.6 GB, loading
   it for scoring 60 MB instead of 510 MB, and saving it 1 MB instead of 580 MB.
   Files over 16 MB load slower for scoring (0.6 s instead of 0.35 s for this
-  one); smaller ones are still read whole. Written files are the same.
+  one); smaller ones are still read whole, and load up to 10% faster. Written
+  files are the same.
 - **Breaking (Rust):** `Binned` is no longer generic over its index type: each
   binning is stored in the smallest of `u8`, `u16` and `u32` that holds its
   bins, so interactions take one byte per row even when a main term needs
