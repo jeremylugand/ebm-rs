@@ -21,7 +21,7 @@ use arrow_array::RecordBatch;
 use ebm::train::{EbmTrainer, Target, default_kind};
 use ebm::{
     BinLayout, ClassLabel, Column, Ebm, FeatureKind, Link, LoadOptions, Prediction, Task, TermRef,
-    Value,
+    Value, WriteOptions,
 };
 use numpy::{
     IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods,
@@ -834,15 +834,28 @@ impl Model {
     }
 
     /// The model in interpret's JSON format, edits included.
-    fn to_json_str(&self, py: Python<'_>) -> PyResult<String> {
+    /// Without `keep_all_fields`, only what scoring needs.
+    #[pyo3(signature = (keep_all_fields = true))]
+    fn to_json_str(&self, py: Python<'_>, keep_all_fields: bool) -> PyResult<String> {
         let m = self.ebm();
-        py.detach(|| m.to_json_string()).map_err(value_error)
+        let options = WriteOptions::new().keep_all_fields(keep_all_fields);
+        py.detach(|| m.to_json_string_with(&options))
+            .map_err(value_error)
     }
 
     /// Write the model in interpret's JSON format, edits included.
-    fn save(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+    /// Without `keep_all_fields`, only what scoring needs.
+    #[pyo3(signature = (path, keep_all_fields = true))]
+    fn save(
+        &self,
+        py: Python<'_>,
+        path: std::path::PathBuf,
+        keep_all_fields: bool,
+    ) -> PyResult<()> {
         let m = self.ebm();
-        py.detach(|| m.to_path(&path)).map_err(file_error)
+        let options = WriteOptions::new().keep_all_fields(keep_all_fields);
+        py.detach(|| m.to_path_with(&path, &options))
+            .map_err(file_error)
     }
 
     /// An independent copy. It costs next to nothing: the first edit of

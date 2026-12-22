@@ -112,17 +112,23 @@ class Ebm:
 
     # ---- saving -----------------------------------------------------------
 
-    def to_json(self) -> str:
-        """The model in interpret's JSON format, edits included."""
-        return self._model.to_json_str()
+    def to_json(self, *, keep_all_fields: bool = True) -> str:
+        """The model in interpret's JSON format, edits included.
+        See :meth:`save` for ``keep_all_fields``."""
+        return self._model.to_json_str(keep_all_fields)
 
-    def save(self, path: str | os.PathLike[str]) -> None:
+    def save(self, path: str | os.PathLike[str], *, keep_all_fields: bool = True) -> None:
         """Write the model in interpret's JSON format, edits included.
+
+        Everything the model holds is written. With ``keep_all_fields=False``,
+        only what scoring needs is: a trained model's file is then several
+        times smaller, with the same scores, but without the standard
+        deviations, bin weights and bagged scores, and interpret can't load it.
 
         Edited terms are written consistently: every bag holds the edited
         scores and their standard deviations are zero.
         """
-        self._model.save(os.fspath(path))
+        self._model.save(os.fspath(path), keep_all_fields)
 
     # ---- copying and pickling ---------------------------------------------
 

@@ -1,11 +1,15 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 
+use serde::Deserialize;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::{Error, Result, format_err};
-use crate::json::{CategoryEntry, ClassLabel, JsonF64, RawFeature, RawFile, RawTerm};
+use crate::json::{
+    CategoryEntry, ClassLabel, JsonF64, Others, RawFeature, RawFile, RawTerm, Skipped,
+};
+use crate::kept::Fields;
 use crate::write::Extra;
 
 /// One input value for one feature.
@@ -568,8 +572,13 @@ pub struct Ebm {
     pub(crate) intercept_edited: bool,
     /// Fields scoring doesn't need, kept only with
     /// [`LoadOptions::keep_all_fields`].
-    pub(crate) extra: Option<Box<Extra>>,
+    pub(crate) extra: Option<Box<Extra<Fields>>>,
 }
+
+/// Input up to this size is read whole before it is parsed, which is faster.
+/// More is parsed as it is read: the text of a large model takes more memory
+/// than the model.
+const READ_WHOLE: u64 = 16 << 20;
 
 /// How to load a model. The default reads only what scoring needs.
 #[derive(Debug, Clone, Default)]
@@ -578,8 +587,9 @@ pub struct LoadOptions {
     /// Also keep every field that scoring doesn't need (standard deviations,
     /// bagged scores, histograms, bin weights, ...), so that
     /// [`TermRef::standard_deviations`](crate::TermRef::standard_deviations)
-    /// is available and writing the model preserves them. Costs memory and
-    /// load time; off by default.
+    /// is available and writing the model preserves them. Costs memory (the
+    /// bagged scores alone are one more score table per bag) and load time;
+    /// off by default.
     pub keep_all_fields: bool,
 }
 
@@ -599,47 +609,76 @@ impl LoadOptions {
 impl Ebm {
     /// Load a model from the JSON written by `ebm.to_json(path)`.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        Self::from_reader(std::io::BufReader::new(file))
+        Self::from_path_with(path, &LoadOptions::new())
     }
 
     /// Load a model from a reader yielding the JSON written by `ebm.to_json()`.
-    pub fn from_reader(mut reader: impl Read) -> Result<Self> {
-        let mut s = String::new();
-        reader.read_to_string(&mut s)?;
-        Self::from_json_str(&s)
+    pub fn from_reader(reader: impl Read) -> Result<Self> {
+        Self::from_reader_with(reader, &LoadOptions::new())
     }
 
     /// Load a model from a string holding the JSON written by `ebm.to_json()`.
     pub fn from_json_str(s: &str) -> Result<Self> {
-        let raw: RawFile = serde_json::from_str(s)?;
-        Self::from_raw(raw)
+        Self::from_json_str_with(s, &LoadOptions::new())
     }
 
     /// Like [`from_path`](Self::from_path), with [`LoadOptions`].
     pub fn from_path_with(path: impl AsRef<Path>, options: &LoadOptions) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        Self::from_reader_with(std::io::BufReader::new(file), options)
+        Self::from_reader_with(std::fs::File::open(path)?, options)
     }
 
     /// Like [`from_reader`](Self::from_reader), with [`LoadOptions`].
     pub fn from_reader_with(mut reader: impl Read, options: &LoadOptions) -> Result<Self> {
-        let mut s = String::new();
-        reader.read_to_string(&mut s)?;
-        Self::from_json_str_with(&s, options)
+        let mut start = Vec::new();
+        let read = reader.by_ref().take(READ_WHOLE).read_to_end(&mut start)?;
+        if (read as u64) < READ_WHOLE {
+            let text = String::from_utf8(start)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))?;
+            return Self::from_json_str_with(&text, options);
+        }
+        // `BufReader` outside: reading byte by byte is several times slower
+        // through `chain`.
+        let text = io::BufReader::with_capacity(1 << 16, start.as_slice().chain(reader));
+        let json = &mut serde_json::Deserializer::from_reader(text);
+        let model = Self::read(json, options).and_then(|model| {
+            json.end()?;
+            Ok(model)
+        });
+        model.map_err(|e| match e {
+            Error::Json(e) if e.is_io() => Error::Io(e.into()),
+            e => e,
+        })
     }
 
     /// Like [`from_json_str`](Self::from_json_str), with [`LoadOptions`].
     pub fn from_json_str_with(s: &str, options: &LoadOptions) -> Result<Self> {
-        let mut model = Self::from_json_str(s)?;
-        if options.keep_all_fields {
-            // A second pass, so the default path stays as lean as before.
-            model.extra = Some(Box::new(Extra::read(s, &model)?));
-        }
+        let json = &mut serde_json::Deserializer::from_str(s);
+        let model = Self::read(json, options)?;
+        json.end()?;
         Ok(model)
     }
 
-    fn from_raw(raw: RawFile) -> Result<Self> {
+    fn read<'de, R: serde_json::de::Read<'de>>(
+        json: &mut serde_json::Deserializer<R>,
+        options: &LoadOptions,
+    ) -> Result<Self> {
+        if options.keep_all_fields {
+            Self::from_raw_keeping_all(RawFile::deserialize(json)?)
+        } else {
+            let (model, _) = Self::from_raw(RawFile::<Skipped>::deserialize(json)?)?;
+            Ok(model)
+        }
+    }
+
+    /// The model of a file read (or built) with every field.
+    pub(crate) fn from_raw_keeping_all(raw: RawFile<Fields>) -> Result<Self> {
+        let (mut model, extra) = Self::from_raw(raw)?;
+        model.extra = Some(Box::new(extra));
+        Ok(model)
+    }
+
+    /// The model, and the fields scoring doesn't need.
+    fn from_raw<O: Others>(raw: RawFile<O>) -> Result<(Self, Extra<O>)> {
         if !raw.version.starts_with("1.") {
             return format_err(format!("unsupported JSON version '{}'", raw.version));
         }
@@ -655,6 +694,7 @@ impl Ebm {
             "classification" => {
                 let classes = output
                     .classes
+                    .0
                     .ok_or_else(|| Error::Format("classification model has no classes".into()))?;
                 let expected = match link {
                     Link::Logit if classes.len() == 2 => 1,
@@ -691,11 +731,13 @@ impl Ebm {
             other => return format_err(format!("unsupported task '{other}'")),
         };
 
-        let features = ebm
+        let (features, feature_extras): (Vec<_>, Vec<_>) = ebm
             .features
             .into_iter()
             .map(build_feature)
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
         let mut by_name = HashMap::with_capacity(features.len());
         for (i, f) in features.iter().enumerate() {
             if by_name.insert(f.name.as_str(), i).is_some() {
@@ -708,13 +750,16 @@ impl Ebm {
             first_slot.push(slots.len());
             slots.extend((0..f.levels.len()).map(|level| (fi, level)));
         }
-        let (terms, term_meta): (Vec<_>, Vec<_>) = ebm
-            .terms
-            .into_iter()
-            .map(|t| build_term(t, &features, &first_slot, &by_name, n_scores))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .unzip();
+        let n_terms = ebm.terms.len();
+        let mut terms = Vec::with_capacity(n_terms);
+        let mut term_meta = Vec::with_capacity(n_terms);
+        let mut term_extras = Vec::with_capacity(n_terms);
+        for raw in ebm.terms {
+            let (term, meta, extra) = build_term(raw, &features, &first_slot, &by_name, n_scores)?;
+            terms.push(term);
+            term_meta.push(meta);
+            term_extras.push(extra);
+        }
 
         let mut used = vec![false; slots.len()];
         for term in &terms {
@@ -725,7 +770,14 @@ impl Ebm {
         let used_slots = (0..slots.len()).filter(|&s| used[s]).collect();
         let edited_terms = vec![false; terms.len()];
 
-        Ok(Ebm {
+        let extra = Extra {
+            file: raw.others,
+            ebm: ebm.others,
+            output: output.others,
+            features: feature_extras,
+            terms: term_extras,
+        };
+        let model = Ebm {
             features,
             slots,
             used_slots,
@@ -739,7 +791,8 @@ impl Ebm {
             edited_terms,
             intercept_edited: false,
             extra: None,
-        })
+        };
+        Ok((model, extra))
     }
 
     /// Whether the model is a classifier (and its classes) or a regressor.
@@ -911,7 +964,7 @@ impl Ebm {
     }
 }
 
-fn build_feature(raw: RawFeature) -> Result<Feature> {
+fn build_feature<O>(raw: RawFeature<O>) -> Result<(Feature, O)> {
     let kind = match raw.kind.as_str() {
         "continuous" => FeatureKind::Continuous,
         "nominal" => FeatureKind::Nominal,
@@ -1005,20 +1058,21 @@ fn build_feature(raw: RawFeature) -> Result<Feature> {
     if levels.is_empty() {
         return format_err(format!("feature '{}' has no binning levels", raw.name));
     }
-    Ok(Feature {
+    let feature = Feature {
         name: raw.name,
         kind,
         levels,
-    })
+    };
+    Ok((feature, raw.others))
 }
 
-fn build_term(
-    raw: RawTerm,
+fn build_term<O>(
+    raw: RawTerm<O>,
     features: &[Feature],
     first_slot: &[usize],
     by_name: &HashMap<&str, usize>,
     n_scores: usize,
-) -> Result<(Term, TermMeta)> {
+) -> Result<(Term, TermMeta, O)> {
     let name = raw.term_features.join(" & ");
     let n_dims = raw.term_features.len();
     if n_dims == 0 {
@@ -1054,8 +1108,9 @@ fn build_term(
             Error::Format(format!("term '{name}': score dimensions are too large"))
         })?;
     }
-    let mut scores = Vec::new();
-    flatten_scores(&raw.scores, &shape, &mut scores)
+    let scores = raw
+        .scores
+        .into_table(&shape)
         .map_err(|e| Error::Format(format!("term '{name}': {e}")))?;
     let term = Term { name, dims, scores };
     let meta = TermMeta {
@@ -1063,37 +1118,7 @@ fn build_term(
         levels: term_levels,
         shape,
     };
-    Ok((term, meta))
-}
-
-pub(crate) fn flatten_scores(
-    v: &serde_json::Value,
-    shape: &[usize],
-    out: &mut Vec<f64>,
-) -> std::result::Result<(), String> {
-    match shape.split_first() {
-        None => {
-            let x = match v {
-                serde_json::Value::Number(n) => n.as_f64(),
-                serde_json::Value::String(s) => crate::json::special_float(s),
-                _ => None,
-            };
-            out.push(x.ok_or_else(|| format!("expected a score, found {v}"))?);
-            Ok(())
-        }
-        Some((&n, rest)) => {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| "scores are nested too shallowly".to_string())?;
-            if arr.len() != n {
-                return Err(format!(
-                    "expected {n} entries along an axis, found {}",
-                    arr.len()
-                ));
-            }
-            arr.iter().try_for_each(|x| flatten_scores(x, rest, out))
-        }
-    }
+    Ok((term, meta, raw.others))
 }
 
 pub(crate) fn sigmoid(x: f64) -> f64 {

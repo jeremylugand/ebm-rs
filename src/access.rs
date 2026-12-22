@@ -277,12 +277,15 @@ impl Ebm {
     }
 
     fn term_ref<'m>(&'m self, index: usize, term: &'m Term) -> TermRef<'m> {
-        let extra = self.extra.as_deref();
+        let meta = &self.term_meta[index];
+        let extra = self.extra.as_deref().and_then(|e| e.terms.get(index));
+        let table = |key: &str, shape: &[usize]| extra?.get(key)?.table(shape);
         TermRef {
             term,
-            meta: &self.term_meta[index],
-            std_devs: extra.and_then(|e| e.standard_deviations(index)),
-            bin_weights: extra.and_then(|e| e.bin_weights(index)),
+            meta,
+            std_devs: table("standard_deviations", &meta.shape),
+            // One weight per cell: multiclass models have no class axis here.
+            bin_weights: table("bin_weights", &meta.shape[..meta.features.len()]),
         }
     }
 

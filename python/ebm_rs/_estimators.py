@@ -298,14 +298,16 @@ class _ExplainableBoosting(_Base):
         """A term's score table, as interpret's ``term_scores_[term]``."""
         return self._ebm().term_scores(term)
 
-    def to_json(self) -> str:
-        """The trained model in interpret's JSON format."""
-        return self._ebm().to_json()
+    def to_json(self, *, keep_all_fields: bool = True) -> str:
+        """The trained model in interpret's JSON format.
+        See :meth:`save` for ``keep_all_fields``."""
+        return self._ebm().to_json(keep_all_fields=keep_all_fields)
 
-    def save(self, path: str | os.PathLike[str]) -> None:
+    def save(self, path: str | os.PathLike[str], *, keep_all_fields: bool = True) -> None:
         """Write the trained model in interpret's JSON format (load it with
-        :meth:`Ebm.load`)."""
-        self._ebm().save(path)
+        :meth:`Ebm.load`). With ``keep_all_fields=False``, only what scoring
+        needs is written: see :meth:`Ebm.save`."""
+        self._ebm().save(path, keep_all_fields=keep_all_fields)
 
     def _ebm(self) -> Ebm:
         ebm: Ebm | None = getattr(self, "ebm_", None)

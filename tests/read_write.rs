@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use ebm::{BinLayout, BinningRef, Column, Ebm, Error, LoadOptions, Value};
+use ebm::{BinLayout, BinningRef, Column, Ebm, Error, LoadOptions, Value, WriteOptions};
 use serde_json::{Value as Json, json};
 
 const FIXTURES: [&str; 5] = [
@@ -662,4 +662,78 @@ fn a_failing_writer_is_an_io_error() {
     let m = Ebm::from_json_str(&fixture_text("multiclass")).unwrap();
     let err = m.to_writer(Full).unwrap_err();
     assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull));
+}
+
+#[test]
+fn a_model_can_be_written_without_the_fields_scoring_ignores() {
+    let load_all = LoadOptions::new().keep_all_fields(true);
+    let only_scoring = WriteOptions::new().keep_all_fields(false);
+    for name in FIXTURES {
+        let text = fixture_text(name);
+        let mut full = Ebm::from_json_str_with(&text, &load_all).unwrap();
+        let mut lean = Ebm::from_json_str(&text).unwrap();
+        // As if the other fields had never been read, edits included.
+        for _ in 0..2 {
+            let written = full.to_json_string_with(&only_scoring).unwrap();
+            assert_eq!(written, lean.to_json_string().unwrap(), "{name}");
+            assert!(!written.contains("bagged"), "{name}");
+            let mut bytes = Vec::new();
+            full.to_writer_with(&mut bytes, &only_scoring).unwrap();
+            assert_eq!(bytes, written.as_bytes());
+            for model in [&mut full, &mut lean] {
+                model.term_scores_mut(0).unwrap()[1] += 1.0;
+                model.intercept_mut()[0] += 1.0;
+            }
+        }
+    }
+
+    let model = Ebm::from_json_str_with(&full_model().to_string(), &load_all).unwrap();
+    let path = std::env::temp_dir().join(format!("ebm-rs-lean-{}.json", std::process::id()));
+    model.to_path_with(&path, &only_scoring).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(written, model.to_json_string_with(&only_scoring).unwrap());
+    // By default, everything is written.
+    let default = model.to_json_string_with(&WriteOptions::default()).unwrap();
+    assert_eq!(default, model.to_json_string().unwrap());
+    assert!(default.contains("bagged_scores"));
+}
+
+/// Large input is parsed as it is read: same models, same errors.
+#[test]
+fn large_input_loads_like_small_input() {
+    let options = LoadOptions::new().keep_all_fields(true);
+    let small = fixture_text("multiclass");
+    let padding = "x".repeat(17 << 20);
+    let large = small.replacen('{', &format!("{{\"padding\": \"{padding}\", "), 1);
+
+    let expected = Ebm::from_json_str(&small).unwrap();
+    let model = Ebm::from_reader(large.as_bytes()).unwrap();
+    assert_same_model(&model, &expected);
+    let model = Ebm::from_reader_with(large.as_bytes(), &options).unwrap();
+    let expected = Ebm::from_json_str_with(&large, &options).unwrap();
+    assert!(model.to_json_string().unwrap() == expected.to_json_string().unwrap());
+
+    let truncated = &large.as_bytes()[..large.len() - 5];
+    let trailing = format!("{large} 1");
+    for text in [truncated, trailing.as_bytes()] {
+        let error = Ebm::from_reader(text).unwrap_err();
+        assert!(matches!(error, Error::Json(_)), "{error}");
+    }
+
+    struct Fails;
+    impl std::io::Read for Fails {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("unplugged"))
+        }
+    }
+    for start in [&b"{"[..], truncated] {
+        let error = Ebm::from_reader(std::io::Read::chain(start, Fails)).unwrap_err();
+        assert!(matches!(&error, Error::Io(_)), "{error}");
+        assert!(error.to_string().contains("unplugged"), "{error}");
+    }
+    let mut invalid = b"\"\xff".to_vec();
+    assert!(matches!(Ebm::from_reader(&invalid[..]), Err(Error::Io(_))));
+    invalid.resize(17 << 20, b' ');
+    assert!(Ebm::from_reader(&invalid[..]).is_err());
 }

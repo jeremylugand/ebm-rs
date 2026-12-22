@@ -2,171 +2,159 @@
 //! fields kept for that with [`LoadOptions::keep_all_fields`].
 //!
 //! The JSON is rebuilt from the model, like `interpret`'s `to_json()`, so a
-//! model loaded with the default options costs nothing extra. Floats are
+//! model loaded with the default options costs nothing extra. It is written
+//! as it is built: a large model's text never is in memory, unless asked for. Floats are
 //! written in their shortest exact form, so loading the written file gives
 //! bit-identical scores.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde_json::{Map, Value as Json, json};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use crate::error::{Error, Result};
-use crate::json::ClassLabel;
-use crate::model::{Binning, Ebm, FeatureKind, Task, flatten_scores};
+use crate::json::{ClassLabel, JsonF64};
+use crate::kept::{Fields, Kept, nested};
+use crate::model::{Binning, Ebm, FeatureKind, Task};
 
-/// Fields of the model file that scoring doesn't need, kept so that writing
-/// the model preserves them.
+/// The fields of a model file that scoring doesn't need, kept so that writing
+/// the model preserves them: those of each object the model is read from.
 #[derive(Debug, Clone)]
-pub(crate) struct Extra {
-    file: Map<String, Json>,
-    ebm: Map<String, Json>,
-    output: Map<String, Json>,
-    features: Vec<Map<String, Json>>,
-    terms: Vec<Map<String, Json>>,
-    /// Parsed `standard_deviations` of each term, when present and well formed.
-    std_devs: Vec<Option<Vec<f64>>>,
-    /// Parsed `bin_weights` of each term, when present and well formed.
-    bin_weights: Vec<Option<Vec<f64>>>,
+pub(crate) struct Extra<O> {
+    pub file: O,
+    pub ebm: O,
+    pub output: O,
+    pub features: Vec<O>,
+    pub terms: Vec<O>,
 }
 
-impl Extra {
-    /// Read the extra fields of the file `s` that `model` was loaded from.
-    pub(crate) fn read(s: &str, model: &Ebm) -> Result<Self> {
-        let doc: Json = serde_json::from_str(s)?;
-        Ok(Self::from_doc(doc, model))
+/// How to write a model. The default writes everything the model holds.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct WriteOptions {
+    /// Also write the fields that scoring doesn't need (standard deviations,
+    /// bagged scores, histograms, bin weights, ...), when the model has them:
+    /// it was trained by this crate, or loaded with
+    /// [`LoadOptions::keep_all_fields`](crate::LoadOptions::keep_all_fields).
+    /// On by default. Without them, the file is several times smaller and
+    /// gives the same scores, but `interpret` can't read it back.
+    pub keep_all_fields: bool,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        WriteOptions {
+            keep_all_fields: true,
+        }
+    }
+}
+
+impl WriteOptions {
+    /// The default options: write everything the model holds.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// The extra fields of the parsed file. Fields are moved out of `doc`,
-    /// not copied: a large model's file holds over 100 MB of bagged
-    /// scores, and copying them made loading 20% slower.
-    fn from_doc(mut doc: Json, model: &Ebm) -> Self {
-        /// Remove the keys the model itself writes, keeping the rest.
-        fn take_others(v: Json, known: &[&str]) -> Map<String, Json> {
-            let mut map = match v {
-                Json::Object(map) => map,
-                _ => Map::new(),
-            };
-            for k in known {
-                map.remove(*k);
-            }
-            map
-        }
-        fn take_list(v: &mut Json, key: &str) -> Vec<Json> {
-            match v.get_mut(key).map(Json::take) {
-                Some(Json::Array(a)) => a,
-                _ => Vec::new(),
-            }
-        }
-        let mut ebm = doc.get_mut("ebm").map(Json::take).unwrap_or_default();
-        let features: Vec<_> = take_list(&mut ebm, "features")
-            .into_iter()
-            .map(|f| take_others(f, &["name", "type", "cuts", "categories"]))
-            .collect();
-        let terms: Vec<_> = take_list(&mut ebm, "terms")
-            .into_iter()
-            .map(|t| take_others(t, &["term_features", "scores"]))
-            .collect();
-        // A table of `key` with this shape in each term, when well formed.
-        let tables = |key: &str, without_class_axis: bool| {
-            terms
-                .iter()
-                .zip(&model.term_meta)
-                .map(|(extra, meta)| {
-                    let mut shape = meta.shape.as_slice();
-                    if without_class_axis && model.n_scores() > 1 {
-                        shape = &shape[..shape.len() - 1];
+    /// Set [`keep_all_fields`](Self::keep_all_fields).
+    pub fn keep_all_fields(mut self, keep: bool) -> Self {
+        self.keep_all_fields = keep;
+        self
+    }
+}
+
+/// A part of the JSON to write. It borrows the model's tables, so that only
+/// their text goes through memory, a piece at a time.
+enum Node<'a> {
+    Text(&'a str),
+    Float(f64),
+    Floats(&'a [f64]),
+    /// A row-major table and its shape.
+    Table(&'a [f64], &'a [usize]),
+    /// This many zeros in place of a table's scores, with its shape.
+    Zeros(&'a [usize]),
+    /// The categories of each bin.
+    Categories(&'a [Vec<String>]),
+    Classes(&'a [ClassLabel]),
+    Kept(&'a Kept),
+    List(Vec<Node<'a>>),
+    /// The same entry, this many times.
+    Repeat(usize, Box<Node<'a>>),
+    /// Written in the order of the keys.
+    Object(BTreeMap<&'a str, Node<'a>>),
+}
+
+impl Serialize for Node<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Node::Text(text) => s.serialize_str(text),
+            Node::Float(x) => JsonF64(*x).serialize(s),
+            Node::Floats(xs) => s.collect_seq(xs.iter().copied().map(JsonF64)),
+            Node::Table(values, shape) => nested(values, shape).serialize(s),
+            Node::Zeros(shape) => match shape {
+                [] => JsonF64(0.0).serialize(s),
+                [n, rest @ ..] => repeat(s, *n, &Node::Zeros(rest)),
+            },
+            Node::Categories(bins) => {
+                let mut seq = s.serialize_seq(Some(bins.len()))?;
+                for bin in *bins {
+                    match bin.as_slice() {
+                        [one] => seq.serialize_element(one)?,
+                        many => seq.serialize_element(many)?,
                     }
-                    let mut out = Vec::new();
-                    flatten_scores(extra.get(key)?, shape, &mut out).ok()?;
-                    Some(out)
-                })
-                .collect()
-        };
-        let std_devs = tables("standard_deviations", false);
-        // One weight per cell: multiclass models have no class axis here.
-        let bin_weights = tables("bin_weights", true);
-        let output = take_list(&mut ebm, "outputs")
-            .into_iter()
-            .next()
-            .map(|o| take_others(o, &["task", "classes", "link", "link_param"]))
-            .unwrap_or_default();
-        Extra {
-            file: take_others(doc, &["version", "ebm"]),
-            ebm: take_others(ebm, &["outputs", "intercept", "features", "terms"]),
-            output,
-            features,
-            terms,
-            std_devs,
-            bin_weights,
-        }
-    }
-
-    pub(crate) fn standard_deviations(&self, term: usize) -> Option<&[f64]> {
-        self.std_devs.get(term)?.as_deref()
-    }
-
-    pub(crate) fn bin_weights(&self, term: usize) -> Option<&[f64]> {
-        self.bin_weights.get(term)?.as_deref()
-    }
-}
-
-/// A float as `interpret` writes it: a number, or `"nan"`, `"+inf"`, `"-inf"`.
-pub(crate) fn float(x: f64) -> Json {
-    match serde_json::Number::from_f64(x) {
-        Some(n) => Json::Number(n),
-        None if x.is_nan() => json!("nan"),
-        None if x == f64::INFINITY => json!("+inf"),
-        None => json!("-inf"),
-    }
-}
-
-pub(crate) fn floats(xs: &[f64]) -> Json {
-    Json::Array(xs.iter().copied().map(float).collect())
-}
-
-/// Nest a row-major table back into arrays, one level per axis.
-pub(crate) fn nest(values: &[f64], shape: &[usize]) -> Json {
-    match shape {
-        [] | [_] => floats(values),
-        [n, rest @ ..] => {
-            let n = *n;
-            let step = values.len() / n.max(1);
-            Json::Array(
-                (0..n)
-                    .map(|i| nest(&values[i * step..(i + 1) * step], rest))
-                    .collect(),
-            )
+                }
+                seq.end()
+            }
+            Node::Classes(classes) => s.collect_seq(classes.iter().map(Label)),
+            Node::Kept(kept) => kept.serialize(s),
+            Node::List(entries) => s.collect_seq(entries),
+            Node::Repeat(n, entry) => repeat(s, *n, entry),
+            Node::Object(fields) => {
+                let mut map = s.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
         }
     }
 }
 
-pub(crate) fn class_label(label: &ClassLabel) -> Json {
-    match label {
-        ClassLabel::Bool(b) => json!(b),
-        ClassLabel::Int(i) => json!(i),
-        ClassLabel::Float(x) => float(*x),
-        ClassLabel::Str(s) => json!(s),
+fn repeat<S: Serializer>(s: S, n: usize, entry: &Node<'_>) -> std::result::Result<S::Ok, S::Error> {
+    s.collect_seq(std::iter::repeat_n(entry, n))
+}
+
+struct Label<'a>(&'a ClassLabel);
+
+impl Serialize for Label<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.0 {
+            ClassLabel::Bool(b) => s.serialize_bool(*b),
+            ClassLabel::Int(i) => s.serialize_i64(*i),
+            ClassLabel::Float(x) => JsonF64(*x).serialize(s),
+            ClassLabel::Str(text) => s.serialize_str(text),
+        }
     }
 }
 
-/// Number of entries of the array `key` in `extra`, if there is one.
-fn n_bags(extra: Option<&Map<String, Json>>, key: &str) -> Option<usize> {
-    extra?.get(key)?.as_array().map(Vec::len)
+/// An object with these fields and the `extra` ones, which don't overwrite
+/// what the model writes.
+fn object<'a>(
+    fields: impl IntoIterator<Item = (&'a str, Node<'a>)>,
+    extra: Option<&'a Fields>,
+) -> Node<'a> {
+    let extra = extra.into_iter().flatten();
+    let mut all: BTreeMap<&str, Node<'_>> =
+        extra.map(|(k, v)| (k.as_str(), Node::Kept(v))).collect();
+    all.extend(fields);
+    Node::Object(all)
 }
 
-/// Merge `extra` into `obj`, without overwriting what the model wrote.
-fn with_extra(mut obj: Map<String, Json>, extra: Option<&Map<String, Json>>) -> Json {
-    for (k, v) in extra.into_iter().flatten() {
-        obj.entry(k.clone()).or_insert_with(|| v.clone());
-    }
-    Json::Object(obj)
-}
-
-fn object(pairs: impl IntoIterator<Item = (&'static str, Json)>) -> Map<String, Json> {
-    pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+/// The number of entries of the array `key` in `extra`, if there is one.
+fn n_bags(extra: Option<&Fields>, key: &str) -> Option<usize> {
+    extra?.get(key)?.len()
 }
 
 /// Create a new file next to `path`. Its name is short, whatever `path`'s.
@@ -184,27 +172,22 @@ fn temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 impl Ebm {
-    fn to_json_value(&self) -> Json {
-        let extra = self.extra.as_deref();
+    /// The JSON to write.
+    fn to_node(&self, options: &WriteOptions) -> Node<'_> {
+        let extra = self.extra.as_deref().filter(|_| options.keep_all_fields);
 
-        let mut output = object([]);
+        let mut output = vec![("link", Node::Text(self.link.name()))];
         match &self.task {
             Task::Classification { classes } => {
-                output.insert("task".into(), json!("classification"));
-                output.insert(
-                    "classes".into(),
-                    Json::Array(classes.iter().map(class_label).collect()),
-                );
+                output.push(("task", Node::Text("classification")));
+                output.push(("classes", Node::Classes(classes)));
             }
-            Task::Regression => {
-                output.insert("task".into(), json!("regression"));
-            }
+            Task::Regression => output.push(("task", Node::Text("regression"))),
         }
-        output.insert("link".into(), json!(self.link.name()));
         if let Some(p) = self.link_param {
-            output.insert("link_param".into(), float(p));
+            output.push(("link_param", Node::Float(p)));
         }
-        let output = with_extra(output, extra.map(|e| &e.output));
+        let output = object(output, extra.map(|e| &e.output));
 
         let features = self.features.iter().enumerate().map(|(i, f)| {
             let kind = match f.kind {
@@ -212,26 +195,23 @@ impl Ebm {
                 FeatureKind::Nominal => "nominal",
                 FeatureKind::Ordinal => "ordinal",
             };
-            let mut obj = object([("name", json!(f.name)), ("type", json!(kind))]);
             let levels = f.levels.iter().map(|level| match level {
-                Binning::Continuous { cuts } => floats(cuts.as_slice()),
-                Binning::Categorical { categories, .. } => Json::Array(
-                    categories
-                        .iter()
-                        .map(|bin| match bin.as_slice() {
-                            [one] => json!(one),
-                            many => json!(many),
-                        })
-                        .collect(),
-                ),
+                Binning::Continuous { cuts } => Node::Floats(cuts.as_slice()),
+                Binning::Categorical { categories, .. } => Node::Categories(categories),
             });
             let key = if f.kind == FeatureKind::Continuous {
                 "cuts"
             } else {
                 "categories"
             };
-            obj.insert(key.into(), Json::Array(levels.collect()));
-            with_extra(obj, extra.and_then(|e| e.features.get(i)))
+            object(
+                [
+                    ("name", Node::Text(&f.name)),
+                    ("type", Node::Text(kind)),
+                    (key, Node::List(levels.collect())),
+                ],
+                extra.and_then(|e| e.features.get(i)),
+            )
         });
 
         let terms = self
@@ -243,50 +223,49 @@ impl Ebm {
                 let names = meta
                     .features
                     .iter()
-                    .map(|&fi| json!(self.features[fi].name))
+                    .map(|&fi| Node::Text(&self.features[fi].name))
                     .collect();
-                let scores = nest(&t.scores, &meta.shape);
-                let mut obj = object([
-                    ("term_features", Json::Array(names)),
-                    ("scores", scores.clone()),
-                ]);
+                let scores = || Node::Table(&t.scores, &meta.shape);
+                let mut fields = vec![("term_features", Node::List(names)), ("scores", scores())];
                 let term_extra = extra.and_then(|e| e.terms.get(i));
                 if self.edited_terms[i] {
                     // The bags no longer match an edited term: write every bag
                     // as the edited scores, with no spread between them, so
                     // the file stays consistent and `interpret` can read it.
                     if let Some(n) = n_bags(term_extra, "bagged_scores") {
-                        obj.insert("bagged_scores".into(), Json::Array(vec![scores; n]));
+                        fields.push(("bagged_scores", Node::Repeat(n, Box::new(scores()))));
                     }
                     if n_bags(term_extra, "standard_deviations").is_some() {
-                        let zeros = vec![0.0; t.scores.len()];
-                        obj.insert("standard_deviations".into(), nest(&zeros, &meta.shape));
+                        fields.push(("standard_deviations", Node::Zeros(&meta.shape)));
                     }
                 }
-                with_extra(obj, term_extra)
+                object(fields, term_extra)
             });
 
-        let mut ebm = object([
-            ("outputs", json!([output])),
-            ("intercept", floats(&self.intercept)),
-            ("features", Json::Array(features.collect())),
-            ("terms", Json::Array(terms.collect())),
-        ]);
+        let mut ebm = vec![
+            ("outputs", Node::List(vec![output])),
+            ("intercept", Node::Floats(&self.intercept)),
+            ("features", Node::List(features.collect())),
+            ("terms", Node::List(terms.collect())),
+        ];
         let ebm_extra = extra.map(|e| &e.ebm);
         if self.intercept_edited
             && let Some(n) = n_bags(ebm_extra, "bagged_intercept")
         {
             // Same as for edited terms: every bag gets the edited intercept.
             let one = match self.intercept.as_slice() {
-                [x] => float(*x),
-                xs => floats(xs),
+                [x] => Node::Float(*x),
+                xs => Node::Floats(xs),
             };
-            ebm.insert("bagged_intercept".into(), Json::Array(vec![one; n]));
+            ebm.push(("bagged_intercept", Node::Repeat(n, Box::new(one))));
         }
-        let ebm = with_extra(ebm, ebm_extra);
-
-        let file = object([("version", json!(self.version)), ("ebm", ebm)]);
-        with_extra(file, extra.map(|e| &e.file))
+        object(
+            [
+                ("version", Node::Text(&self.version)),
+                ("ebm", object(ebm, ebm_extra)),
+            ],
+            extra.map(|e| &e.file),
+        )
     }
 
     /// Write the model as `interpret`'s JSON (the format of `ebm.to_json()`).
@@ -299,13 +278,23 @@ impl Ebm {
     /// file back. Fields an edit made stale are rewritten to match the edit
     /// (see [`term_scores_mut`](Self::term_scores_mut)).
     pub fn to_json_string(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self.to_json_value())?)
+        self.to_json_string_with(&WriteOptions::new())
+    }
+
+    /// Like [`to_json_string`](Self::to_json_string), with [`WriteOptions`].
+    pub fn to_json_string_with(&self, options: &WriteOptions) -> Result<String> {
+        Ok(serde_json::to_string(&self.to_node(options))?)
     }
 
     /// Like [`to_json_string`](Self::to_json_string), into a writer.
     pub fn to_writer(&self, writer: impl Write) -> Result<()> {
+        self.to_writer_with(writer, &WriteOptions::new())
+    }
+
+    /// Like [`to_writer`](Self::to_writer), with [`WriteOptions`].
+    pub fn to_writer_with(&self, writer: impl Write, options: &WriteOptions) -> Result<()> {
         let mut writer = std::io::BufWriter::new(writer);
-        serde_json::to_writer(&mut writer, &self.to_json_value()).map_err(|e| {
+        serde_json::to_writer(&mut writer, &self.to_node(options)).map_err(|e| {
             if e.is_io() {
                 Error::Io(e.into())
             } else {
@@ -323,6 +312,11 @@ impl Ebm {
     /// new file is first written next to it, under a temporary name; where
     /// that isn't allowed, the existing file is written over directly.
     pub fn to_path(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.to_path_with(path, &WriteOptions::new())
+    }
+
+    /// Like [`to_path`](Self::to_path), with [`WriteOptions`].
+    pub fn to_path_with(&self, path: impl AsRef<Path>, options: &WriteOptions) -> Result<()> {
         // Through symbolic links, so that they aren't what is replaced.
         let path = match fs::canonicalize(&path) {
             Ok(target) => target,
@@ -332,7 +326,7 @@ impl Ebm {
         if let Some(existing) = &existing {
             if !existing.is_file() {
                 // A device or a pipe (a directory fails).
-                return self.to_writer(File::create(&path)?);
+                return self.to_writer_with(File::create(&path)?, options);
             }
             // A file that can't be written to can't be replaced either, though
             // moving another onto it would work.
@@ -341,11 +335,11 @@ impl Ebm {
         let (temporary, file) = match temporary_file(&path) {
             Ok(created) => created,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied && existing.is_some() => {
-                return self.to_writer(File::create(&path)?);
+                return self.to_writer_with(File::create(&path)?, options);
             }
             Err(e) => return Err(e.into()),
         };
-        let written = self.replace_with(file, &temporary, &path, existing);
+        let written = self.replace_with(file, &temporary, &path, existing, options);
         if written.is_err() {
             // The error to report is why writing failed, not this one's.
             let _ = fs::remove_file(&temporary);
@@ -360,31 +354,16 @@ impl Ebm {
         temporary: &Path,
         path: &Path,
         existing: Option<fs::Metadata>,
+        options: &WriteOptions,
     ) -> Result<()> {
         if let Some(existing) = existing {
             file.set_permissions(existing.permissions())?;
         }
-        self.to_writer(&file)?;
+        self.to_writer_with(&file, options)?;
         // On disk before it takes the old file's place, even if the power fails.
         file.sync_all()?;
         drop(file);
         fs::rename(temporary, path)?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // The reader's counterpart of `float`: the two must agree.
-    use crate::json::special_float;
-
-    #[test]
-    fn special_floats_round_trip() {
-        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let back = special_float(float(x).as_str().unwrap()).unwrap();
-            assert!(back.to_bits() == x.to_bits() || (x.is_nan() && back.is_nan()));
-        }
-        assert_eq!(float(-0.0), json!(-0.0));
     }
 }

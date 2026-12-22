@@ -84,6 +84,7 @@ scoring in another thread finishes with the model it started with.
 deviations, bin weights, histograms), so that a saved model keeps them too. The
 edited terms are then saved with every bag set to the new scores and standard
 deviations of zero. Without it, `standard_deviations` and `bin_weights` return `None`.
+`model.save(path, keep_all_fields=False)` leaves these fields out of the file.
 
 Models, and the estimators below, can be pickled (so `joblib` and `multiprocessing` work)
 and copied with `copy.deepcopy`: scores stay identical to the bit, and edits and kept
@@ -116,6 +117,10 @@ clf.ebm_  # the trained model, as an Ebm: to score single rows, inspect or edit
 clf.save("model.json")
 model = Ebm.load("model.json")  # wherever you predict, or from Rust
 ```
+
+The file holds everything `interpret` keeps of a model, including the scores of each of
+the 14 bags. To only predict, `clf.save("model.json", keep_all_fields=False)` writes a
+file several times smaller, with the same predictions (`interpret` can't load it).
 
 `X` can be anything [prediction takes](#inputs), and training uses every core (set
 `RAYON_NUM_THREADS` to use fewer). Ctrl-C stops it within about a second. With scikit-learn installed, the estimators work with
