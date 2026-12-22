@@ -106,9 +106,12 @@ pub fn check_loaded_model(m: &Ebm) {
         assert_eq!(e.n_terms(), n_terms);
         for (c, s) in score.iter().enumerate() {
             let sum = e.intercept()[c] + e.terms().map(|t| t[c]).sum::<f64>();
-            if sum.is_finite() && s.is_finite() {
+            // The two add up in different orders, so the rounding error grows
+            // with the values added, even when they cancel out.
+            let added = e.intercept()[c].abs() + e.terms().map(|t| t[c].abs()).sum::<f64>();
+            if added.is_finite() {
                 assert!(
-                    (sum - s).abs() <= 1e-9 * (1.0 + s.abs()),
+                    (sum - s).abs() <= 1e-9 * (1.0 + added),
                     "explanation sums to {sum}, score is {s}"
                 );
             }
