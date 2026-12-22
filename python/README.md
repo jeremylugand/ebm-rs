@@ -128,7 +128,7 @@ The settings you are most likely to change:
 | `interactions` | `"3x"` (classifier), `"5x"` (regressor) | Pairs of features to add: a count, or a multiple of the number of features. `0` trains main effects only, much faster |
 | `outer_bags` | `14` | Models averaged into the final one. Fewer is faster, and a little less accurate |
 | `feature_types` | from the data | Per feature, `"continuous"` or `"nominal"`, or `None` to decide from the column: numbers are continuous, text and pandas categoricals nominal |
-| `learning_rate`, `max_rounds`, `early_stopping_rounds` | as `interpret` | How long and how finely to boost |
+| `learning_rate`, `max_rounds`, `early_stopping_rounds` | as `interpret` | How long and how finely to boost. `early_stopping_rounds=0`, or any number from `max_rounds` up, turns early stopping off |
 | `random_state` | `42` | The same seed gives the same model; `None` picks one at random |
 
 Rows can be weighted with `fit(X, y, sample_weight=w)`.

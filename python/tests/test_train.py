@@ -376,12 +376,32 @@ def test_bad_classifier_input(make: Any, error: type[Exception], match: str) -> 
         ({"feature_types": ["ordinal", None, None]}, ValueError, "ordinal"),
         ({"feature_types": [None]}, ValueError, "feature_types"),
         ({"feature_names": ["a", "a", "b"]}, ValueError, "feature_names"),
+        ({"interactions": "nanx"}, ValueError, "interactions_per_feature"),
+        ({"min_hessian": float("nan")}, ValueError, "min_hessian"),
+        ({"reg_lambda": -5}, ValueError, "reg_lambda must be 0 or more, got -5"),
+        ({"greedy_ratio": -1}, ValueError, "greedy_ratio"),
+        ({"cat_smooth": float("nan")}, ValueError, "cat_smooth"),
+        ({"gain_scale": float("nan")}, ValueError, "gain_scale"),
+        ({"max_delta_step": float("nan")}, ValueError, "max_delta_step"),
+        ({"early_stopping_tolerance": float("nan")}, ValueError, "early_stopping_tolerance"),
+        ({"max_interaction_bins": 0}, ValueError, "max_interaction_bins"),
     ],
 )
 def test_bad_settings(settings: dict[str, Any], error: type[Exception], match: str) -> None:
     d = data()
     with pytest.raises(error, match=match):
         ExplainableBoostingRegressor(**settings, **FAST).fit(d["columns"], d["value"])
+
+
+def test_huge_early_stopping_rounds_turn_it_off() -> None:
+    d = data()
+
+    def model(rounds: int) -> str:
+        reg = ExplainableBoostingRegressor(early_stopping_rounds=rounds, **FAST)
+        text: str = reg.fit(d["columns"], d["value"]).to_json()
+        return text
+
+    assert model(2**60) == model(0)
 
 
 def test_bad_regressor_input() -> None:

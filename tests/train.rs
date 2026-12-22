@@ -632,3 +632,106 @@ fn a_cancel_flag_stops_training() {
     let result = fit(short.cancel_flag(flag));
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
 }
+
+#[test]
+fn meaningless_settings_are_errors() {
+    let x = [1.0, 2.0, 3.0];
+    let nan = f64::NAN;
+    let reg = EbmTrainer::regressor;
+    for (name, trainer) in [
+        ("min_hessian", reg().min_hessian(nan)),
+        ("min_hessian", reg().min_hessian(-1.0)),
+        ("reg_lambda", reg().reg_lambda(nan)),
+        ("reg_lambda", reg().reg_lambda(-5.0)),
+        ("greedy_ratio", reg().greedy_ratio(nan)),
+        ("greedy_ratio", reg().greedy_ratio(-1.0)),
+        ("cat_smooth", reg().cat_smooth(nan)),
+        ("cat_smooth", reg().cat_smooth(-1.0)),
+        ("gain_scale", reg().gain_scale(nan)),
+        ("gain_scale", reg().gain_scale(-1.0)),
+        ("gain_scale", reg().gain_scale(f64::INFINITY)),
+        ("max_delta_step", reg().max_delta_step(nan)),
+        (
+            "early_stopping_tolerance",
+            reg().early_stopping_tolerance(nan),
+        ),
+        ("max_interaction_bins", reg().max_interaction_bins(0)),
+        ("max_interaction_bins", reg().max_interaction_bins(1)),
+        (
+            "interactions_per_feature",
+            reg().interactions_per_feature(nan),
+        ),
+        (
+            "interactions_per_feature",
+            reg().interactions_per_feature(-1.0),
+        ),
+        ("learning_rate", reg().learning_rate(nan)),
+        ("validation_size", reg().validation_size(nan)),
+    ] {
+        match trainer.fit(&["x"], &[Column::Numbers(&x)], Target::Values(&x)) {
+            Err(Error::Training(message)) => assert!(message.starts_with(name), "{message}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+/// Unusual settings that `interpret` accepts too, and that mean something.
+#[test]
+fn extreme_settings_train() {
+    let data = Synthetic::new(400, 51);
+    let labels = binary_labels(&data, 52);
+    let inf = f64::INFINITY;
+    let clf = || EbmTrainer::classifier().outer_bags(2).max_rounds(50);
+    for (i, trainer) in [
+        clf().min_hessian(0.0),
+        clf().min_hessian(inf),
+        clf().reg_lambda(inf),
+        clf().greedy_ratio(0.0),
+        clf().greedy_ratio(inf),
+        clf().cat_smooth(0.0),
+        clf().cat_smooth(inf),
+        clf().gain_scale(0.0),
+        clf().max_delta_step(-1.0),
+        clf().max_delta_step(inf),
+        clf().early_stopping_tolerance(-0.01),
+        clf().early_stopping_tolerance(1.5),
+        clf().early_stopping_tolerance(inf),
+        clf().max_interaction_bins(2),
+        clf().interactions_per_feature(inf),
+        clf().smoothing_rounds(usize::MAX),
+        clf().min_samples_leaf(0).min_cat_samples(0),
+        clf().max_rounds(0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let model = trainer
+            .fit(&NAMES, &data.columns(), Target::Classes(&labels))
+            .unwrap();
+        let mut scores = model.terms().flat_map(|t| t.scores());
+        assert!(scores.all(|s| s.is_finite()), "case {i}");
+    }
+}
+
+/// More rounds than are ever boosted turn early stopping off, like 0,
+/// without allocating a window of that size.
+#[test]
+fn huge_early_stopping_rounds_turn_it_off() {
+    let data = Synthetic::new(300, 53);
+    let fit = |rounds| {
+        EbmTrainer::regressor()
+            .outer_bags(2)
+            .smoothing_rounds(10)
+            .max_rounds(400)
+            .early_stopping_rounds(rounds)
+            .fit(&NAMES, &data.columns(), Target::Values(&data.score))
+            .unwrap()
+            .to_json_string()
+            .unwrap()
+    };
+    let off = fit(0);
+    assert_ne!(fit(1), off);
+    for rounds in [400, 1 << 60, usize::MAX] {
+        assert_eq!(fit(rounds), off, "{rounds}");
+    }
+}

@@ -5,7 +5,7 @@
 //! missing bin.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::error::{Error, Result};
@@ -1734,6 +1734,59 @@ impl<'a> Booster<'a> {
     }
 }
 
+/// The validation metrics of the last `len` steps, for early stopping. It
+/// grows as steps are added, so that a huge `len` (a natural way to turn
+/// early stopping off) costs nothing.
+struct Window {
+    len: usize,
+    metrics: VecDeque<f64>,
+    /// The metrics that are the smallest from their step on, with that step:
+    /// the first is the window's minimum.
+    minima: VecDeque<(usize, f64)>,
+    step: usize,
+}
+
+impl Window {
+    fn new(len: usize) -> Self {
+        Window {
+            len,
+            metrics: VecDeque::new(),
+            minima: VecDeque::new(),
+            step: 0,
+        }
+    }
+
+    /// Add a step's metric, and return the one that leaves the window: the
+    /// metric `len` steps ago, infinite when there are fewer steps.
+    fn push(&mut self, metric: f64) -> f64 {
+        while self.minima.back().is_some_and(|&(_, m)| m >= metric) {
+            self.minima.pop_back();
+        }
+        if !metric.is_nan() {
+            self.minima.push_back((self.step, metric));
+        }
+        self.step += 1;
+        if self
+            .minima
+            .front()
+            .is_some_and(|&(s, _)| self.step - s > self.len)
+        {
+            self.minima.pop_front();
+        }
+        self.metrics.push_back(metric);
+        if self.metrics.len() > self.len {
+            self.metrics.pop_front().expect("just pushed")
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// The smallest metric in the window, NaN aside.
+    fn min(&self) -> f64 {
+        self.minima.front().map_or(f64::INFINITY, |&(_, m)| m)
+    }
+}
+
 /// Boost `terms` on one bag from `init`, following `interpret`'s schedule,
 /// and return each term's table (`n_bins * n_scores`, class axis innermost)
 /// and the number of steps boosted.
@@ -1769,13 +1822,8 @@ pub(crate) fn boost_bag(
 
     let mut min_metric = f64::INFINITY;
     let mut min_prev_metric = f64::INFINITY;
-    let circular_len = if has_validation {
-        params.early_stopping_rounds * n_terms
-    } else {
-        0
-    };
-    let mut circular = vec![f64::INFINITY; circular_len];
-    let mut circular_idx = 0;
+    let mut window = (has_validation && params.early_stopping_rounds > 0)
+        .then(|| Window::new(params.early_stopping_rounds.saturating_mul(n_terms)));
 
     let max_steps = params.max_rounds.saturating_mul(n_terms);
     let greedy_ratio = params.greedy_ratio.min(params.max_rounds as f64);
@@ -1867,14 +1915,13 @@ pub(crate) fn boost_bag(
                     tolerance = 0.0;
                 }
                 min_metric = min_metric.min(cur_metric);
-                if !circular.is_empty() && smoothing_rounds == 0 {
-                    // No early stopping while smoothing: random splits make
-                    // the metric too noisy.
-                    let toss = std::mem::replace(&mut circular[circular_idx], cur_metric);
-                    circular_idx = (circular_idx + 1) % circular.len();
-                    min_prev_metric = min_prev_metric.min(toss);
-                    let recent = circular.iter().copied().fold(f64::INFINITY, f64::min);
-                    if min_prev_metric - tolerance <= recent {
+                // No early stopping while smoothing: random splits make the
+                // metric too noisy.
+                if smoothing_rounds == 0
+                    && let Some(window) = &mut window
+                {
+                    min_prev_metric = min_prev_metric.min(window.push(cur_metric));
+                    if min_prev_metric - tolerance <= window.min() {
                         break;
                     }
                 }
@@ -2031,6 +2078,26 @@ mod tests {
     use super::*;
     use crate::batch::Column;
     use crate::model::FeatureKind;
+
+    /// The window agrees with scanning the last metrics at every step.
+    #[test]
+    fn window_keeps_the_last_metrics() {
+        let mut rng = Rng::fork(5, 0);
+        let mut metrics: Vec<f64> = (0..300).map(|_| rng.below(20) as f64).collect();
+        metrics[40] = f64::NAN;
+        metrics[41] = f64::INFINITY;
+        for len in [1, 2, 7, 64, 299, 300, usize::MAX] {
+            let mut window = Window::new(len);
+            for (i, &metric) in metrics.iter().enumerate() {
+                let left = window.push(metric);
+                let expected = i.checked_sub(len).map_or(f64::INFINITY, |j| metrics[j]);
+                assert_eq!(left.to_bits(), expected.to_bits(), "{len}, step {i}");
+                let recent = &metrics[(i + 1).saturating_sub(len)..=i];
+                let min = recent.iter().copied().fold(f64::INFINITY, f64::min);
+                assert_eq!(window.min(), min, "{len}, step {i}");
+            }
+        }
+    }
 
     fn params() -> Params {
         Params {

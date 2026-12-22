@@ -186,9 +186,11 @@ impl EbmTrainer {
         /// Most rounds over all terms (default 50,000).
         max_rounds: usize => params.max_rounds;
         /// Stop when this many rounds bring no improvement on the validation
-        /// rows (default 100). 0 turns early stopping off.
+        /// rows (default 100). 0 turns early stopping off, and so does any
+        /// number from `max_rounds` up.
         early_stopping_rounds: usize => params.early_stopping_rounds;
-        /// Smallest relative improvement counted by early stopping (default 1e-5).
+        /// Smallest relative improvement counted by early stopping (default
+        /// 1e-5). Negative values boost on past the best validation metric.
         early_stopping_tolerance: f64 => params.early_stopping_tolerance;
         /// Fewest training rows on each side of a split (default 4).
         min_samples_leaf: usize => params.min_samples_leaf;
@@ -197,7 +199,8 @@ impl EbmTrainer {
         min_hessian: f64 => params.min_hessian;
         /// L2 regularization of the leaf values (default 0).
         reg_lambda: f64 => params.reg_lambda;
-        /// Largest leaf value before the learning rate, 0 for no limit (default 0).
+        /// Largest leaf value before the learning rate, 0 or less for no
+        /// limit (default 0).
         max_delta_step: f64 => params.max_delta_step;
         /// How much the gain of nominal features is scaled up when picking the
         /// next term to boost (default 5).
@@ -515,7 +518,45 @@ impl EbmTrainer {
         if self.max_bins < 2 {
             return err("max_bins must be at least 2".into());
         }
+        if self.max_interaction_bins < 2 {
+            return err("max_interaction_bins must be at least 2".into());
+        }
+        if let Interactions::PerFeature(x) = self.interactions
+            && (x.is_nan() || x < 0.0)
+        {
+            return err(format!(
+                "interactions_per_feature must be 0 or more, got {x}"
+            ));
+        }
         let p = &self.params;
+        // Infinity is fine for these: as many greedy steps as rounds, no
+        // split, no effect or no ordering of the categories.
+        for (name, value) in [
+            ("greedy_ratio", p.greedy_ratio),
+            ("min_hessian", p.min_hessian),
+            ("reg_lambda", p.reg_lambda),
+            ("cat_smooth", p.cat_smooth),
+        ] {
+            if value.is_nan() || value < 0.0 {
+                return err(format!("{name} must be 0 or more, got {value}"));
+            }
+        }
+        if !(p.gain_scale >= 0.0 && p.gain_scale.is_finite()) {
+            return err(format!(
+                "gain_scale must be finite and 0 or more, got {}",
+                p.gain_scale
+            ));
+        }
+        // Negative values have a meaning, in interpret too: no limit, and
+        // boosting on past the best validation metric.
+        for (name, value) in [
+            ("max_delta_step", p.max_delta_step),
+            ("early_stopping_tolerance", p.early_stopping_tolerance),
+        ] {
+            if value.is_nan() {
+                return err(format!("{name} must not be NaN"));
+            }
+        }
         if !(p.learning_rate > 0.0 && p.learning_rate.is_finite()) {
             return err("learning_rate must be positive".into());
         }

@@ -26,6 +26,8 @@ All notable changes to this project are listed here. The format follows
   selection when it is installed), `interpret`'s parameter names and
   defaults, any input prediction takes. `clf.ebm_` is the trained `Ebm`.
   Ctrl-C stops `fit` within about a second.
+  Settings that make no sense (NaN, negative regularization, ...) raise a
+  `ValueError` that names them.
 - Python: `Ebm` and the fitted estimators can be pickled (so also saved with
   `joblib` and sent to other processes) and copied with `copy.deepcopy`.
   Scores are bit-identical, and edits and the fields kept by
