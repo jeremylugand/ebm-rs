@@ -470,6 +470,10 @@ def _pandas_column_spec(name: str, s: Any, continuous: bool) -> _Spec:
             # through its categories' text (numpy's), so True is "True"
             # (unknown) and float32 0.1 is "0.1".
             categories = np.asarray(categories.to_numpy()).astype(np.str_)
+        elif categories.dtype.kind in "mM" or isinstance(categories.dtype, pd.IntervalDtype):
+            # interpret names these by numpy's text too: a timestamp is
+            # "2024-01-01T00:00:00.000000", an interval of pd.cut "(0.5, 1.0]".
+            categories = categories.to_numpy(np.str_)
         return ("codes", codes, categories.tolist())
     if dtype.kind in "iu":
         # Exact integers; nullable dtypes (Int64, UInt8, ...) carry a mask.

@@ -259,9 +259,10 @@ impl EbmTrainer {
     }
 
     /// Whether each feature, in feature order, keeps the order of its
-    /// categories when it is nominal and given as [`Column::Codes`]. By
-    /// default, categories are sorted by name (by value when they are all
-    /// numbers).
+    /// categories when it is nominal and given as [`Column::Codes`]. Then the
+    /// categories no row has are kept too, and score like their neighbors.
+    /// By default, they are dropped, and the others are sorted by name (by
+    /// value when they are all numbers).
     ///
     /// The first rounds of boosting learn neighboring categories together,
     /// so an order that means something (days, sizes) helps when many

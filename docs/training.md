@@ -18,13 +18,13 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 | Step | interpret | ebm-rs |
 | --- | --- | --- |
 | Continuous binning | quantile, `max_bins=1024`, the missing and unknown bins included | same count; cuts between distinct values; a value is never split |
-| Feature types | numbers, and text when all of it spells numbers, are continuous; other text and categoricals nominal (ordered categoricals ordinal) | same, except that ordered categoricals are nominal; pandas categoricals keep the order of their categories, as in `interpret` (from Rust, `keep_category_order`) |
+| Feature types | numbers, and text when all of it spells numbers, are continuous; other text and categoricals nominal (ordered categoricals ordinal) | same, except that ordered categoricals are nominal; pandas categoricals keep their categories as they are, those without rows included, in their order, as in `interpret` (from Rust, `keep_category_order`) |
 | Nominal binning | one bin per category | one bin per category, spelled as interpret spells them |
 | Bags | 14 outer bags, 15% validation, stratified | same |
 | Initial score | mean, or log of class frequencies | same |
 | Schedule | cyclic smoothing rounds with random splits (75, or 500 for regression), then greedy steps (`greedy_ratio=10`) on the term of largest gain. Random splits ignore `min_samples_leaf`, `min_hessian` and `min_cat_samples` | same state machine, same heap ordering; random splits still need a hessian of 1e-4 on each side, or `min_hessian` if it is lower |
 | Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` (for each class), steps times (K − 1) / K with K classes (3 or more); `max_delta_step`, when set, counts in the gains too | same, but one step moves log odds by at most 10: interpret's scores can overflow with a learning rate near 1 and three classes or more |
-| Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), or at random at each step with 3 classes or more; rare ones grouped (`min_cat_samples=10`) at whichever end of the order is best, gain scaled by 5 | same, except that missing values are a leaf of their own instead of a category |
+| Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), or at random at each step with 3 classes or more; rare ones, those without rows included, grouped (`min_cat_samples=10`) at whichever end of the order is best, gain scaled by 5 | same, except that missing values are a leaf of their own instead of a category |
 | Early stopping | window of `100 × n_terms` steps, relative tolerance 1e-5, best model kept | same |
 | Pair ranking | FAST on each bag's training rows at its main effects' scores: best cross split (one cut per feature) of every pair; pairs ranked per bag, ranks averaged. A pair whose table would have over 2^20 cells (two features of more than 1,024 categories, for example) isn't measured and comes last | same |
 | Pairs kept | `interactions="3x"` (classifiers) or `"5x"` (regressors) times the number of features | same |

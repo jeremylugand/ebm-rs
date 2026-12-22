@@ -1069,7 +1069,8 @@ fn smoothing_rounds_cut_categories_in_name_order() {
     }
 }
 
-/// Categories given as codes are sorted by name, or keep their order when asked.
+/// Categories given as codes are sorted by name, or keep their order when asked:
+/// then those no row has are kept too.
 #[test]
 fn categories_keep_their_order_when_asked() {
     let categories = ["low", "never seen", "mid", "high"].map(ebm::Value::Text);
@@ -1093,16 +1094,57 @@ fn categories_keep_their_order_when_asked() {
         );
         let feature = loaded.feature(0).unwrap();
         let bins = feature.binning(0).unwrap();
-        let mut names: Vec<(usize, String)> = ["low", "mid", "high"]
+        let mut names: Vec<(usize, String)> = ["low", "never seen", "mid", "high"]
             .iter()
+            .filter(|c| bins.bin(ebm::Value::Text(c)) != bins.unknown_bin())
             .map(|c| (bins.bin(ebm::Value::Text(c)), (*c).to_string()))
             .collect();
         names.sort();
         names.into_iter().map(|(_, c)| c).collect::<Vec<_>>()
     };
-    assert_eq!(order(&[true]), ["low", "mid", "high"]);
+    assert_eq!(order(&[true]), ["low", "never seen", "mid", "high"]);
     assert_eq!(order(&[false]), ["high", "low", "mid"]);
     assert_eq!(order(&[]), ["high", "low", "mid"]);
+}
+
+/// As in `interpret`, a category without rows (in the whole table, or only in a
+/// bag's training rows) takes the score of the side of the cut it is on: when
+/// smoothing, its neighbors'; then, the rare categories'.
+#[test]
+fn categories_without_rows_take_a_score() {
+    let categories = ["a", "b", "never seen", "c", "d"].map(ebm::Value::Text);
+    let codes: Vec<i32> = (0..400).map(|r| [0, 1, 3, 4][r % 4]).collect();
+    let column = Column::Codes {
+        codes: &codes,
+        categories: &categories,
+    };
+    let values: Vec<f64> = codes.iter().map(|&c| f64::from(c)).collect();
+    let labels: Vec<ClassLabel> = (0..400).map(|r| ClassLabel::Int(r % 4 % 3)).collect();
+    let fit = |trainer: EbmTrainer, target: Target<'_>, smoothing: usize| {
+        let model = trainer
+            .outer_bags(1)
+            .validation_size(0.0)
+            .interactions(0)
+            .smoothing_rounds(smoothing)
+            .max_rounds(300)
+            .keep_category_order(&[true])
+            .fit(&["x"], &[column], target)
+            .unwrap();
+        let scores = model.term(0).unwrap().scores().to_vec();
+        let k = scores.len() / 7; // 5 categories, missing and unknown
+        (0..7)
+            .map(|b| scores[b * k..(b + 1) * k].to_vec())
+            .collect::<Vec<_>>()
+    };
+    let smooth = fit(EbmTrainer::regressor(), Target::Values(&values), 300);
+    let of = |b: usize| smooth[b][0];
+    assert!(of(2) + 0.1 < of(3) && of(3) + 0.1 < of(4), "{smooth:?}");
+    assert_eq!(smooth[6], [0.0], "unknown values still add nothing");
+    // Greedy steps, with one score or several.
+    let greedy = fit(EbmTrainer::regressor(), Target::Values(&values), 0);
+    assert_ne!(greedy[3], [0.0], "{greedy:?}");
+    let classes = fit(EbmTrainer::classifier(), Target::Classes(&labels), 0);
+    assert!(classes[3].iter().any(|&s| s != 0.0), "{classes:?}");
 }
 
 /// As in `interpret`, a pair whose table would have over 2^20 cells ranks last,

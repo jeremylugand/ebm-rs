@@ -170,7 +170,8 @@ const EDGE_BINS: usize = 2;
 
 /// Bin one column; with `max_interaction_bins`, a continuous feature also
 /// gets the coarser binning of interactions. With `keep_order`, a nominal
-/// feature given as [`Column::Codes`] keeps the order of its categories.
+/// feature given as [`Column::Codes`] keeps its categories as they are: in
+/// their order, with those no row has.
 pub(crate) fn bin_feature(
     name: &str,
     column: &Column<'_>,
@@ -207,25 +208,17 @@ pub(crate) fn bin_feature(
             })
         }
         FeatureKind::Nominal => {
-            let (codes, names) = categories(column);
+            let keep_order = keep_order && matches!(column, Column::Codes { .. });
+            let (codes, names) = categories(column, keep_order);
             // Bin order: the given one, else by numeric value when every
             // category spells a number, else alphabetical. The smoothing
             // rounds cut the categories in this order.
             let mut order: Vec<usize> = (0..names.len()).collect();
-            match column {
-                Column::Codes { categories, .. } if keep_order => {
-                    let mut ranks: HashMap<String, usize> = HashMap::new();
-                    for (rank, name) in categories.iter().map(category_name).enumerate() {
-                        if let Some(name) = name {
-                            ranks.entry(name).or_insert(rank);
-                        }
-                    }
-                    order.sort_by_key(|&i| ranks[&names[i]]);
-                }
-                _ => match names.iter().map(|n| parse_float(n)).collect() {
+            if !keep_order {
+                match names.iter().map(|n| parse_float(n)).collect() {
                     Some::<Vec<f64>>(xs) => order.sort_by(|&a, &b| xs[a].total_cmp(&xs[b])),
                     None => order.sort_by(|&a, &b| names[a].cmp(&names[b])),
-                },
+                }
             }
             let mut bin_of = vec![0; names.len()];
             for (pos, &code) in order.iter().enumerate() {
@@ -318,8 +311,9 @@ fn category_name(v: &Value<'_>) -> Option<String> {
 }
 
 /// A column's values as category codes (`u32::MAX` for missing), and the
-/// name of each code, in order of first appearance.
-fn categories(column: &Column<'_>) -> (Vec<u32>, Vec<String>) {
+/// name of each code, in order of first appearance; or, with `declared`, in
+/// the order of a [`Column::Codes`]'s categories, those no row has included.
+fn categories(column: &Column<'_>, declared: bool) -> (Vec<u32>, Vec<String>) {
     let mut ids: HashMap<String, u32> = HashMap::new();
     let mut names = Vec::new();
     let mut code = |name: Option<String>| -> u32 {
@@ -352,6 +346,20 @@ fn categories(column: &Column<'_>) -> (Vec<u32>, Vec<String>) {
             .map(|t| code(t.map(|s| s.trim_end_matches('\0').to_owned())))
             .collect(),
         Column::Values(values) => values.iter().map(|v| code(category_name(v))).collect(),
+        Column::Codes {
+            codes: raw,
+            categories,
+        } if declared => {
+            let table: Vec<u32> = categories.iter().map(|c| code(category_name(c))).collect();
+            raw.iter()
+                .map(|&c| {
+                    usize::try_from(c)
+                        .ok()
+                        .and_then(|c| table.get(c).copied())
+                        .unwrap_or(u32::MAX)
+                })
+                .collect()
+        }
         Column::Codes {
             codes: raw,
             categories,
@@ -638,12 +646,12 @@ mod tests {
             missing: Some(&missing),
         };
         same(numbers("x", &column).unwrap(), &[nan, 1.0, 2.0, 2.0]);
-        let (codes, names) = categories(&column);
+        let (codes, names) = categories(&column, false);
         assert_eq!(
             (codes, names),
             (vec![u32::MAX, 0, 1, 1], vec!["1".into(), "2".into()])
         );
-        let (codes, names) = categories(&Column::Numbers(&expected));
+        let (codes, names) = categories(&Column::Numbers(&expected), false);
         assert_eq!(codes, vec![u32::MAX, 0, 1, 2]);
         assert_eq!(names, ["1", "2.5", "2"]);
         let bad = numbers("x", &Column::Values(&[Value::Text("red")])).unwrap_err();

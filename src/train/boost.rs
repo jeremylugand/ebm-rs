@@ -1070,10 +1070,11 @@ impl<'a> Booster<'a> {
         // The bins to split, as groups in split order: every interval for a
         // continuous feature; for a nominal one, the categories seen often
         // enough, ordered by their mean gradient (at random with several
-        // classes), then the rare ones together. Random splits take every
-        // category on its own, in the order of their bins (their names, or
-        // the one given): when it means something (dates), neighbors learn
-        // from each other.
+        // classes), then the rare ones together, those without rows here
+        // included: they take the score of the side they are on, as in
+        // `interpret`. Random splits take every category on its own, in the
+        // order of their bins (their names, or the one given): when it means
+        // something (dates), neighbors learn from each other.
         // A group is a range of `order`, which lists bins.
         let mut order: Vec<usize> = Vec::with_capacity(n_bins);
         let mut groups: Vec<(usize, usize)> = Vec::with_capacity(n_bins);
@@ -1081,14 +1082,14 @@ impl<'a> Booster<'a> {
         // The group of rare categories, if any: the last one.
         let mut rare_group = None;
         if nominal {
-            let min_cat_samples = if random { 1 } else { p.min_cat_samples.max(1) };
+            let min_cat_samples = if random { 0 } else { p.min_cat_samples.max(1) };
             let mut frequent: Vec<usize> = Vec::new();
             let mut rare: Vec<usize> = Vec::new();
             for (b, &count) in hist.count.iter().enumerate().take(n_bins - 1).skip(1) {
                 let count = count as usize;
                 if count >= min_cat_samples {
                     frequent.push(b);
-                } else if count > 0 {
+                } else {
                     rare.push(b);
                 }
             }
@@ -1247,8 +1248,7 @@ impl<'a> Booster<'a> {
             }
             None => {}
         }
-        // Empty continuous bins took their interval's value above; empty
-        // nominal categories were left out of the groups and stay at zero.
+        // Bins without rows took their side's value above.
 
         // The missing bin is its own leaf.
         let mut missing = Leaf::new(k);
