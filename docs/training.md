@@ -22,13 +22,13 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 | Bags | 14 outer bags, 15% validation, stratified | same |
 | Initial score | mean, or log of class frequencies | same |
 | Schedule | cyclic smoothing rounds with random splits (75, or 500 for regression), then greedy steps (`greedy_ratio=10`) on the term of largest gain | same state machine, same heap ordering |
-| Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` | same, but one step moves log odds by at most 10: interpret's scores can overflow with a learning rate near 1 and three classes or more. `min_hessian` applies to the sum over the classes, not to each |
+| Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` | same, but one step moves log odds by at most 10: interpret's scores can overflow with a learning rate near 1 and three classes or more. `min_hessian` applies to the sum over the classes, not to each. With K classes (3 or more), interpret's steps are K / (K − 1) times shorter: it multiplies the hessian by that |
 | Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), rare ones grouped (`min_cat_samples=10`), gain scaled by 5 | same idea; grouping of rare categories differs in detail |
 | Early stopping | window of `100 × n_terms` steps, relative tolerance 1e-5, best model kept | same |
 | Pair ranking | FAST on each bag's training rows at its main effects' scores: best cross split (one cut per feature) of every pair; pairs ranked per bag, ranks averaged | same |
 | Pairs kept | `interactions="3x"` (classifiers) or `"5x"` (regressors) times the number of features | same |
 | Pair binning | second level, `max_interaction_bins=64`; nominal features keep their categories | same; the second level is kept only for features in a pair |
-| Pair boosting | from each bag's main effects, `interaction_smoothing_rounds` (75, or 100 for regression), same schedule and early stopping, trees of up to 4 leaves (a cut on one feature, then a cut of each side on the other) | same; the missing bin is an ordinary bin at the low end |
+| Pair boosting | from each bag's main effects, `interaction_smoothing_rounds` (75, or 100 for regression), same schedule and early stopping, trees of exactly 3 leaves (a cut on one feature, then a cut of one side on the other), or no tree when a leaf would be too small | same trees; the missing bin is an ordinary bin at the low end. The random cuts of the smoothing rounds differ: interpret draws one cut per feature (a 2 × 2 grid), ebm-rs a cut of one feature, then one of each side on the other |
 | After boosting | center terms on bin weights, zero the missing and unknown bins without training weight, average bags, refit the intercept | same, with bounded steps for the intercept, which interpret's can send to 1e76 when a class has almost no weight (pairs are centered, not purified, as with interpret's default `purify_result=False`) |
 | Term order | mains, then pairs sorted by feature index | same |
 
@@ -37,7 +37,8 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 `scripts/compare_training.py`, interpret 0.7.8, default settings (14 outer
 bags), every core (Apple M5, 10 cores: 4 performance and 6 efficiency). Each
 dataset is split 80/20; both train on the same 80% and are scored on the same
-20%. Times are training alone, one run, and predate the latest speedup
+20%. Times are training alone, one run. Those of the main effects only
+predate the latest speedup
 ([#18](https://github.com/jeremylugand/ebm-rs/pull/18)), which made adult
 and the 100,000-row synthetic set 1.3× to 1.5× faster.
 
@@ -48,18 +49,18 @@ and the 100,000-row synthetic set 1.3× to 1.5× faster.
 | breast_cancer (455 rows, 30 features) | AUC | 0.9931 | 0.9927 |
 | wine (142 rows, 13 features) | accuracy | 1.0 | 1.0 |
 | diabetes (353 rows, 10 features) | RMSE | 59.26 | 58.50 |
-| california (16,512 rows, 8 features) | RMSE | 0.4508 | 0.4486 |
+| california (16,512 rows, 8 features) | RMSE | 0.4508 | 0.4504 |
 | adult (39,073 rows, 14 features) | AUC | 0.9288 | 0.9289 |
 
 | dataset | interpret | ebm-rs | ebm-rs vs interpret |
 |---|---:|---:|---|
-| breast_cancer | 6.43 s | 3.03 s | 2.1× faster |
-| wine | 2.50 s | 2.27 s | 1.1× faster |
-| diabetes | 3.06 s | 1.51 s | 2.0× faster |
-| california | 23.4 s | 10.2 s | 2.3× faster |
-| adult | 155 s | 90 s | 1.7× faster |
+| breast_cancer | 6.40 s | 2.98 s | 2.1× faster |
+| wine | 2.59 s | 2.35 s | 1.1× faster |
+| diabetes | 3.13 s | 1.55 s | 2.0× faster |
+| california | 22.5 s | 12.6 s | 1.8× faster |
+| adult | 157 s | 61 s | 2.6× faster |
 
-The pairs' 2D split search tries every tree of up to four leaves on tables
+The pairs' 2D split search tries every tree of three leaves on tables
 of up to 66 × 66 bins, at every step; it skips cuts that repeat the previous
 one (empty rows of the table) and has a scalar version for one score per
 row, both checked against a brute-force search.
@@ -90,9 +91,9 @@ Binary target, 10 continuous and 2 nominal features (`--scaling`), one run:
 
 | rows | interpret, mains only | ebm-rs, mains only | interpret, with pairs | ebm-rs, with pairs |
 |---:|---:|---:|---:|---:|
-| 10,000 | 2.98 s | 1.04 s (2.9× faster) | 7.29 s | 3.97 s (1.8× faster) |
-| 30,000 | 4.28 s | 3.40 s (1.3× faster) | 11.1 s | 8.44 s (1.3× faster) |
-| 100,000 | 18.0 s | 15.3 s (1.2× faster) | 32.4 s | 26.5 s (1.2× faster) |
+| 10,000 | 2.98 s | 1.04 s (2.9× faster) | 7.95 s | 3.84 s (2.1× faster) |
+| 30,000 | 4.28 s | 3.40 s (1.3× faster) | 13.1 s | 7.08 s (1.9× faster) |
+| 100,000 | 18.0 s | 15.3 s (1.2× faster) | 39.3 s | 23.5 s (1.7× faster) |
 
 Both take about the same number of boosting steps before early stopping.
 ebm-rs wins most on small data, where interpret's fixed costs dominate, and
