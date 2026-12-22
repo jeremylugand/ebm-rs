@@ -261,6 +261,8 @@ struct Model {
     feature_keys: Vec<Py<PyString>>,
     /// Class labels as Python objects (empty for regression).
     classes: Vec<Py<PyAny>>,
+    /// Whether what scoring doesn't need was kept when loading.
+    keep_all_fields: bool,
 }
 
 fn class_to_py(py: Python<'_>, c: &ClassLabel) -> PyResult<Py<PyAny>> {
@@ -321,7 +323,7 @@ impl Model {
         self.to_numpy(py, op, out, n)
     }
 
-    fn new(py: Python<'_>, ebm: Ebm) -> PyResult<Self> {
+    fn new(py: Python<'_>, ebm: Ebm, keep_all_fields: bool) -> PyResult<Self> {
         let feature_keys = ebm
             .feature_names()
             .map(|name| PyString::new(py, name).unbind())
@@ -338,6 +340,7 @@ impl Model {
             inner: RwLock::new(Arc::new(ebm)),
             feature_keys,
             classes,
+            keep_all_fields,
         })
     }
 
@@ -751,7 +754,7 @@ impl Model {
         let ebm = py
             .detach(|| Ebm::from_path_with(&path, &options))
             .map_err(file_error)?;
-        Model::new(py, ebm)
+        Model::new(py, ebm, keep_all_fields)
     }
 
     /// Load a model from a JSON string in interpret's `to_json` format.
@@ -760,7 +763,7 @@ impl Model {
     fn from_json_str(py: Python<'_>, json: &str, keep_all_fields: bool) -> PyResult<Self> {
         let options = LoadOptions::new().keep_all_fields(keep_all_fields);
         let ebm = Ebm::from_json_str_with(json, &options).map_err(value_error)?;
-        Model::new(py, ebm)
+        Model::new(py, ebm, keep_all_fields)
     }
 
     /// The model in interpret's JSON format, edits included.
@@ -773,6 +776,23 @@ impl Model {
     fn save(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
         let m = self.ebm();
         py.detach(|| m.to_path(&path)).map_err(file_error)
+    }
+
+    /// An independent copy. It costs next to nothing: the first edit of
+    /// either model is what copies the tables.
+    fn copy(&self, py: Python<'_>) -> Self {
+        Model {
+            inner: RwLock::new(self.ebm()),
+            feature_keys: self.feature_keys.iter().map(|k| k.clone_ref(py)).collect(),
+            classes: self.classes.iter().map(|c| c.clone_ref(py)).collect(),
+            keep_all_fields: self.keep_all_fields,
+        }
+    }
+
+    /// Whether the model keeps what scoring doesn't need.
+    #[getter]
+    fn keep_all_fields(&self) -> bool {
+        self.keep_all_fields
     }
 
     #[getter]
@@ -1301,7 +1321,8 @@ fn train(
         })
     }
     .map_err(value_error)?;
-    Model::new(py, ebm)
+    // A trained model has every field, as `interpret` would write it.
+    Model::new(py, ebm, true)
 }
 
 #[pymodule]

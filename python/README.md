@@ -85,6 +85,10 @@ deviations, bin weights, histograms), so that a saved model keeps them too. The
 edited terms are then saved with every bag set to the new scores and standard
 deviations of zero. Without it, `standard_deviations` and `bin_weights` return `None`.
 
+Models, and the estimators below, can be pickled (so `joblib` and `multiprocessing` work)
+and copied with `copy.deepcopy`: scores stay identical to the bit, and edits and kept
+fields are included. Editing a copy leaves the original unchanged.
+
 ## Training (experimental)
 
 `ExplainableBoostingClassifier` and `ExplainableBoostingRegressor` train EBMs without

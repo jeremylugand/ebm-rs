@@ -23,6 +23,11 @@ All notable changes to this project are listed here. The format follows
   scikit-learn's `fit` / `predict` API (and its `clone`, pipelines and model
   selection when it is installed), `interpret`'s parameter names and
   defaults, any input prediction takes. `clf.ebm_` is the trained `Ebm`.
+- Python: `Ebm` and the fitted estimators can be pickled (so also saved with
+  `joblib` and sent to other processes) and copied with `copy.deepcopy`.
+  Scores are bit-identical, and edits and the fields kept by
+  `keep_all_fields` are included. `copy.copy(ebm)` now gives an independent
+  model too: before, editing the copy also edited the original.
 - Rust: `ebm::arrow_columns(batch, names, f)` reads named columns of an
   Arrow record batch without a model (feature `arrow`).
 - Rust: fill one `Binned` batch by batch, without gathering the raw columns
