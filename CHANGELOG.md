@@ -14,6 +14,10 @@ All notable changes to this project are listed here. The format follows
   each, the error was twice `interpret`'s. Models with nominal features change;
   with hundreds of rare categories in no order, their error can be about 3%
   higher, as `interpret`'s is.
+- Training keeps the order of a pandas categorical's categories, as `interpret`
+  does, instead of sorting them by name. With days written as `14 Mar 2024`, the
+  error was twice `interpret`'s. From Rust, ask for it with the new
+  `EbmTrainer::keep_category_order`.
 - Training with a high `min_hessian` is as accurate as with `interpret`: the
   smoothing rounds no longer follow it above 1e-4.
 - Python, without scikit-learn installed: the estimators' `score` was wrong,

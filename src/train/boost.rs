@@ -1071,8 +1071,9 @@ impl<'a> Booster<'a> {
         // continuous feature; for a nominal one, the categories seen often
         // enough, ordered by their mean gradient (at random with several
         // classes), then the rare ones together. Random splits take every
-        // category on its own, in the order of their names: when it means
-        // something (dates), neighbors learn from each other.
+        // category on its own, in the order of their bins (their names, or
+        // the one given): when it means something (dates), neighbors learn
+        // from each other.
         // A group is a range of `order`, which lists bins.
         let mut order: Vec<usize> = Vec::with_capacity(n_bins);
         let mut groups: Vec<(usize, usize)> = Vec::with_capacity(n_bins);
@@ -1092,7 +1093,7 @@ impl<'a> Booster<'a> {
                 }
             }
             if random {
-                // Already in the order of their names.
+                // Already in the order of their bins.
             } else if k > 1 {
                 // With several classes, no order suits them all (a category's
                 // gradients sum to zero over the classes): each step tries a
@@ -2252,6 +2253,7 @@ mod tests {
                     FeatureKind::Continuous,
                     32,
                     Some(8),
+                    false,
                 )
                 .unwrap()
             })

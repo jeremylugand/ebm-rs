@@ -115,9 +115,10 @@ class _ExplainableBoosting(_Base):
         or a list of rows) and ``y``, with optional per-row weights.
 
         Columns are binned as interpret bins them: numbers are continuous,
-        pandas categoricals nominal, and text nominal unless all of it spells
-        numbers, unless ``feature_types`` says otherwise. The GIL is released
-        while training, on every core.
+        pandas categoricals nominal (their categories keep their order), and
+        text nominal unless all of it spells numbers, unless
+        ``feature_types`` says otherwise. The GIL is released while training,
+        on every core.
         """
         names, data, kinds = self._columns(X)
         n_features = len(names) if names is not None else len(_arrow_names(data))
@@ -127,6 +128,7 @@ class _ExplainableBoosting(_Base):
             weights = _one_dimension(np.asarray(sample_weight, dtype=np.float64), "sample_weight")
             weights = _aligned(np.ascontiguousarray(weights))
         params = self._settings(n_features)
+        params["keep_category_order"] = _have_ordered_categories(X)
         model = _train(self._task, names, data, kinds, target, weights, params)
         self.ebm_ = Ebm(model)
         self.feature_names_in_ = np.asarray(self.ebm_.feature_names, dtype=object)
@@ -479,6 +481,15 @@ def _one_dimension(array: np.ndarray, name: str) -> np.ndarray:
     if array.ndim != 1:
         raise ValueError(f"{name} must be 1-D, got shape {array.shape}")
     return array
+
+
+def _have_ordered_categories(X: Any) -> list[bool]:
+    """Whether each column says in which order its categories go, as pandas
+    categoricals do (``ordered`` or not), and as interpret reads them."""
+    pd = sys.modules.get("pandas")
+    if pd is None or not isinstance(X, pd.DataFrame):
+        return []
+    return [isinstance(dtype, pd.CategoricalDtype) for dtype in X.dtypes]
 
 
 def _like_predictions(y: np.ndarray, pred: np.ndarray) -> np.ndarray:

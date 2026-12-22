@@ -373,6 +373,34 @@ def test_dates_as_text_are_learned_as_well_as_in_interpret() -> None:
     assert error < 1.05 * expected
 
 
+@pytest.mark.parametrize("ordered", [False, True])
+def test_pandas_categoricals_keep_their_order(ordered: bool) -> None:
+    """As in interpret: here the names, once sorted, mix the days up. Ordered
+    ones are nominal too, where interpret makes them ordinal by default."""
+    glassbox = pytest.importorskip("interpret.glassbox")
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(0)
+    codes = rng.integers(0, 300, 3000)
+    names = pd.date_range("2024-01-01", periods=300).strftime("%d %b %Y")
+    X = pd.DataFrame({"day": pd.Categorical.from_codes(codes, names, ordered=ordered)})
+    y = np.sin(codes / 40) + rng.normal(0, 0.3, 3000)
+    settings: dict[str, Any] = {"outer_bags": 2, "interactions": 0}
+    ours = ExplainableBoostingRegressor(**settings).fit(X[:1500], y[:1500])
+    reference = glassbox.ExplainableBoostingRegressor(
+        n_jobs=1, feature_types=["nominal"], **settings
+    )
+    reference.fit(X[:1500], y[:1500])
+    used = set(X["day"][:1500])
+    assert list(ours.ebm_.bins[0][0]) == [c for c in reference.bins_[0][0] if c in used]
+    error, expected = (
+        np.sqrt(np.mean((m.predict(X[1500:]) - y[1500:]) ** 2)) for m in (ours, reference)
+    )
+    assert error < 1.05 * expected
+    # Text has no order of its own: its names are sorted.
+    text = ExplainableBoostingRegressor(**settings).fit(X[:1500].astype(str), y[:1500])
+    assert list(text.ebm_.bins[0][0]) == sorted(used)
+
+
 def test_max_bins_counts_the_missing_and_unknown_bins() -> None:
     glassbox = pytest.importorskip("interpret.glassbox")
     rng = np.random.default_rng(0)

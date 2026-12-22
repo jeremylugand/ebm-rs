@@ -91,6 +91,7 @@ pub struct EbmTrainer {
     outer_bags: usize,
     random_state: u64,
     feature_kinds: Vec<Option<FeatureKind>>,
+    keep_category_order: Vec<bool>,
     params: Params,
     interactions: Interactions,
     max_interaction_bins: usize,
@@ -126,6 +127,7 @@ impl EbmTrainer {
             outer_bags: 14,
             random_state: 42,
             feature_kinds: Vec::new(),
+            keep_category_order: Vec::new(),
             interactions: Interactions::PerFeature(3.0),
             max_interaction_bins: 64,
             interaction_smoothing_rounds: 75,
@@ -256,6 +258,19 @@ impl EbmTrainer {
         self
     }
 
+    /// Whether each feature, in feature order, keeps the order of its
+    /// categories when it is nominal and given as [`Column::Codes`]. By
+    /// default, categories are sorted by name (by value when they are all
+    /// numbers).
+    ///
+    /// The first rounds of boosting learn neighboring categories together,
+    /// so an order that means something (days, sizes) helps when many
+    /// categories have few rows.
+    pub fn keep_category_order(mut self, keep: &[bool]) -> Self {
+        self.keep_category_order = keep.to_vec();
+        self
+    }
+
     /// A flag that stops training: once another thread sets it,
     /// [`fit`](Self::fit) returns [`Error::Cancelled`], usually within
     /// milliseconds (longer on millions of rows, while they are being
@@ -354,6 +369,7 @@ impl EbmTrainer {
                     kind,
                     self.max_bins,
                     pair_bins,
+                    self.keep_category_order.get(i) == Some(&true),
                 )
             })
             .collect::<Result<_>>()?;

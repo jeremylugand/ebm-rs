@@ -169,7 +169,8 @@ pub fn default_kind(column: &Column<'_>) -> FeatureKind {
 const EDGE_BINS: usize = 2;
 
 /// Bin one column; with `max_interaction_bins`, a continuous feature also
-/// gets the coarser binning of interactions.
+/// gets the coarser binning of interactions. With `keep_order`, a nominal
+/// feature given as [`Column::Codes`] keeps the order of its categories.
 pub(crate) fn bin_feature(
     name: &str,
     column: &Column<'_>,
@@ -177,6 +178,7 @@ pub(crate) fn bin_feature(
     kind: FeatureKind,
     max_bins: usize,
     max_interaction_bins: Option<usize>,
+    keep_order: bool,
 ) -> Result<BinnedFeature> {
     match kind {
         FeatureKind::Continuous => {
@@ -206,13 +208,24 @@ pub(crate) fn bin_feature(
         }
         FeatureKind::Nominal => {
             let (codes, names) = categories(column);
-            // Bin order: by numeric value when every category spells a number,
-            // else alphabetical. Only affects display: nominal bins have no order.
+            // Bin order: the given one, else by numeric value when every
+            // category spells a number, else alphabetical. The smoothing
+            // rounds cut the categories in this order.
             let mut order: Vec<usize> = (0..names.len()).collect();
-            let numeric: Option<Vec<f64>> = names.iter().map(|n| parse_float(n)).collect();
-            match numeric {
-                Some(xs) => order.sort_by(|&a, &b| xs[a].total_cmp(&xs[b])),
-                None => order.sort_by(|&a, &b| names[a].cmp(&names[b])),
+            match column {
+                Column::Codes { categories, .. } if keep_order => {
+                    let mut ranks: HashMap<String, usize> = HashMap::new();
+                    for (rank, name) in categories.iter().map(category_name).enumerate() {
+                        if let Some(name) = name {
+                            ranks.entry(name).or_insert(rank);
+                        }
+                    }
+                    order.sort_by_key(|&i| ranks[&names[i]]);
+                }
+                _ => match names.iter().map(|n| parse_float(n)).collect() {
+                    Some::<Vec<f64>>(xs) => order.sort_by(|&a, &b| xs[a].total_cmp(&xs[b])),
+                    None => order.sort_by(|&a, &b| names[a].cmp(&names[b])),
+                },
             }
             let mut bin_of = vec![0; names.len()];
             for (pos, &code) in order.iter().enumerate() {
@@ -576,6 +589,7 @@ mod tests {
             FeatureKind::Nominal,
             10,
             None,
+            false,
         )
         .unwrap();
         assert!(matches!(&f.binning, Binning::Nominal(c) if c == &["10", "2", "a"]));

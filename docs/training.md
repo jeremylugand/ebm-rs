@@ -18,7 +18,7 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 | Step | interpret | ebm-rs |
 | --- | --- | --- |
 | Continuous binning | quantile, `max_bins=1024`, the missing and unknown bins included | same count; cuts between distinct values; a value is never split |
-| Feature types | numbers, and text when all of it spells numbers, are continuous; other text and categoricals nominal (ordered categoricals ordinal) | same, except that ordered categoricals are nominal |
+| Feature types | numbers, and text when all of it spells numbers, are continuous; other text and categoricals nominal (ordered categoricals ordinal) | same, except that ordered categoricals are nominal; pandas categoricals keep the order of their categories, as in `interpret` (from Rust, `keep_category_order`) |
 | Nominal binning | one bin per category | one bin per category, spelled as interpret spells them |
 | Bags | 14 outer bags, 15% validation, stratified | same |
 | Initial score | mean, or log of class frequencies | same |

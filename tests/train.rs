@@ -1069,6 +1069,42 @@ fn smoothing_rounds_cut_categories_in_name_order() {
     }
 }
 
+/// Categories given as codes are sorted by name, or keep their order when asked.
+#[test]
+fn categories_keep_their_order_when_asked() {
+    let categories = ["low", "never seen", "mid", "high"].map(ebm::Value::Text);
+    let codes: Vec<i32> = (0..90).map(|r| [3, 0, 2][r % 3]).collect();
+    let y: Vec<f64> = codes.iter().map(|&c| f64::from(c)).collect();
+    let column = Column::Codes {
+        codes: &codes,
+        categories: &categories,
+    };
+    let order = |keep: &[bool]| {
+        let model = EbmTrainer::regressor()
+            .outer_bags(1)
+            .keep_category_order(keep)
+            .fit(&["size"], &[column], Target::Values(&y))
+            .unwrap();
+        // Through a file: the order is kept there too, and so are the scores.
+        let loaded = Ebm::from_json_str(&model.to_json_string().unwrap()).unwrap();
+        assert_eq!(
+            model.predict_batch(&[column]).unwrap(),
+            loaded.predict_batch(&[column]).unwrap()
+        );
+        let feature = loaded.feature(0).unwrap();
+        let bins = feature.binning(0).unwrap();
+        let mut names: Vec<(usize, String)> = ["low", "mid", "high"]
+            .iter()
+            .map(|c| (bins.bin(ebm::Value::Text(c)), (*c).to_string()))
+            .collect();
+        names.sort();
+        names.into_iter().map(|(_, c)| c).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&[true]), ["low", "mid", "high"]);
+    assert_eq!(order(&[false]), ["high", "low", "mid"]);
+    assert_eq!(order(&[]), ["high", "low", "mid"]);
+}
+
 /// As in `interpret`, a pair whose table would have over 2^20 cells ranks last,
 /// however strong it is. The missing bin counts only when a row is in it.
 #[test]
