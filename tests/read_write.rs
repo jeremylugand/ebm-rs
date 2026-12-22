@@ -1,8 +1,11 @@
 //! Read access to features, binning and terms, in-place edits, and writing
 //! models back to JSON.
 
+mod common;
+
 use std::path::PathBuf;
 
+use common::{bits, fixture_cases, fixture_path, to_value};
 use ebm::{BinLayout, BinningRef, Column, Ebm, Error, LoadOptions, Value, WriteOptions};
 use serde_json::{Value as Json, json};
 
@@ -15,38 +18,7 @@ const FIXTURES: [&str; 5] = [
 ];
 
 fn fixture_text(name: &str) -> String {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    std::fs::read_to_string(dir.join(format!("{name}.model.json"))).unwrap()
-}
-
-fn fixture_rows(name: &str) -> Vec<Vec<Json>> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let text = std::fs::read_to_string(dir.join(format!("{name}.cases.json"))).unwrap();
-    let raw: Json = serde_json::from_str(&text).unwrap();
-    raw["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r.as_array().unwrap().clone())
-        .collect()
-}
-
-fn to_value(v: &Json) -> Value<'_> {
-    match v {
-        Json::Null => Value::Missing,
-        Json::Number(n) => Value::Number(n.as_f64().unwrap()),
-        Json::String(s) => Value::Text(s),
-        Json::Object(o) => match o["float"].as_str().unwrap() {
-            "+inf" => Value::Number(f64::INFINITY),
-            "-inf" => Value::Number(f64::NEG_INFINITY),
-            other => panic!("unknown special float {other}"),
-        },
-        other => panic!("unexpected input value {other}"),
-    }
-}
-
-fn bits(xs: &[f64]) -> Vec<u64> {
-    xs.iter().map(|x| x.to_bits()).collect()
+    std::fs::read_to_string(fixture_path(&format!("{name}.model.json"))).unwrap()
 }
 
 /// Same structure and bit-identical tables, intercept and cuts.
@@ -87,7 +59,7 @@ fn every_fixture_round_trips_bit_for_bit() {
             let written = model.to_json_string().unwrap();
             let back = Ebm::from_json_str_with(&written, &options).unwrap();
             assert_same_model(&model, &back);
-            for input in fixture_rows(name) {
+            for input in fixture_cases(name).rows {
                 let row: Vec<Value> = input.iter().map(to_value).collect();
                 let (a, b) = (
                     model.decision_function(&row).unwrap(),

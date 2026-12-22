@@ -5,63 +5,21 @@
 
 use std::collections::HashMap;
 
+use crate::access::BinIndex;
 use crate::batch::Column;
+use crate::binned::{Bins, with_bins};
 use crate::error::{Error, Result};
 use crate::model::{FeatureKind, Value, interpret_float_str, parse_float};
 
-/// A bin index type: one column's bins are stored in the narrowest that fits.
-pub(crate) trait Bin: Copy + Send + Sync {
-    fn index(self) -> usize;
-}
-impl Bin for u8 {
-    #[inline(always)]
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-impl Bin for u16 {
-    #[inline(always)]
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-impl Bin for u32 {
-    #[inline(always)]
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// Run `$body` with `$bins` bound to the column's slice, whatever its type.
-macro_rules! with_bins {
-    ($column:expr, $bins:ident => $body:expr) => {
-        match $column {
-            $crate::train::bin::BinColumn::U8($bins) => $body,
-            $crate::train::bin::BinColumn::U16($bins) => $body,
-            $crate::train::bin::BinColumn::U32($bins) => $body,
-        }
-    };
-}
-pub(crate) use with_bins;
-
-/// A term's bin for each row, in the narrowest type that fits: a half to a
-/// quarter of the memory each boosting step streams through.
-#[derive(Debug, Clone)]
-pub(crate) enum BinColumn {
-    U8(Vec<u8>),
-    U16(Vec<u16>),
-    U32(Vec<u32>),
-}
-
-impl BinColumn {
+impl Bins {
     /// Bins below `n_bins`, row by row.
     pub fn new(n_bins: usize, bins: impl Iterator<Item = usize>) -> Self {
         if n_bins <= 1 << 8 {
-            BinColumn::U8(bins.map(|b| b as u8).collect())
+            Bins::U8(bins.map(|b| b as u8).collect())
         } else if n_bins <= 1 << 16 {
-            BinColumn::U16(bins.map(|b| b as u16).collect())
+            Bins::U16(bins.map(|b| b as u16).collect())
         } else {
-            BinColumn::U32(bins.map(|b| b as u32).collect())
+            Bins::U32(bins.map(|b| b as u32).collect())
         }
     }
 
@@ -89,7 +47,7 @@ pub(crate) struct BinnedFeature {
     /// Bins including the missing and unknown bins.
     pub n_bins: usize,
     /// One bin index per row.
-    pub bins: BinColumn,
+    pub bins: Bins,
     /// The coarser binning of interaction terms, when they are trained: for a
     /// continuous feature (`max_interaction_bins`), and for a nominal one
     /// with categories no row has. Other nominal features keep their
@@ -114,7 +72,7 @@ pub(crate) struct Summary {
 pub(crate) struct PairLevel {
     pub binning: PairBinning,
     pub n_bins: usize,
-    pub bins: BinColumn,
+    pub bins: Bins,
 }
 
 /// How [`PairLevel`] bins the values.
@@ -130,7 +88,7 @@ pub(crate) enum PairBinning {
 impl BinnedFeature {
     /// The bins of every row and their number, in one-feature terms or
     /// (with `pair`) in interactions.
-    pub fn level(&self, pair: bool) -> (&BinColumn, usize) {
+    pub fn level(&self, pair: bool) -> (&Bins, usize) {
         match (&self.pair, pair) {
             (Some(level), true) => (&level.bins, level.n_bins),
             _ => (&self.bins, self.n_bins),
@@ -197,7 +155,7 @@ pub(crate) fn bin_feature(
             let values = numbers(name, column)?;
             let bin_all = |cuts: &[f64]| {
                 let bins = values.iter().map(|&x| continuous_bin(cuts, x));
-                BinColumn::new(cuts.len() + 3, bins)
+                Bins::new(cuts.len() + 3, bins)
             };
             let cuts = quantile_cuts(&values, max_bins - EDGE_BINS);
             let bins = bin_all(&cuts);
@@ -239,7 +197,7 @@ pub(crate) fn bin_feature(
                 u32::MAX => 0,
                 c => bin_of[c as usize],
             });
-            let bins = BinColumn::new(names.len() + 2, bins);
+            let bins = Bins::new(names.len() + 2, bins);
             let pair = max_interaction_bins.and_then(|_| group_unused(&bins, names.len()));
             let categories: Vec<String> = order.into_iter().map(|i| names[i].clone()).collect();
             Ok(BinnedFeature {
@@ -264,7 +222,7 @@ pub(crate) fn bin_feature(
 /// shares the bin of the closest one that has rows, the first on ties. A table
 /// filtered from a larger one can declare many thousands, and a bin for each
 /// would make a pair's table huge. `None` when every category has rows.
-fn group_unused(bins: &BinColumn, n_categories: usize) -> Option<PairLevel> {
+fn group_unused(bins: &Bins, n_categories: usize) -> Option<PairLevel> {
     let n_rows = with_bins!(bins, bins => bins.len());
     let mut has_rows = vec![false; n_categories + 2];
     for r in 0..n_rows {
@@ -292,7 +250,7 @@ fn group_unused(bins: &BinColumn, n_categories: usize) -> Option<PairLevel> {
     });
     Some(PairLevel {
         n_bins,
-        bins: BinColumn::new(n_bins, pair_bins),
+        bins: Bins::new(n_bins, pair_bins),
         binning: PairBinning::Groups(groups),
     })
 }

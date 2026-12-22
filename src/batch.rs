@@ -71,6 +71,22 @@ impl Column<'_> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Fails if the missing flags of an integer column have a different
+    /// length than its values. `column` is its index, for the error.
+    pub(crate) fn check_mask(&self, column: usize) -> Result<()> {
+        match self {
+            Column::Integers {
+                values,
+                missing: Some(mask),
+            } if mask.len() != values.len() => Err(Error::MaskLength {
+                column,
+                values: values.len(),
+                mask: mask.len(),
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl<'a> From<&'a [f64]> for Column<'a> {
@@ -102,6 +118,18 @@ impl<'a> From<&'a [Value<'a>]> for Column<'a> {
 
 pub(crate) fn output_len(rows: usize, width: usize) -> Result<usize> {
     rows.checked_mul(width).ok_or(Error::OutputTooLarge)
+}
+
+/// Fails unless `out` holds exactly `expected` values.
+pub(crate) fn check_output<T>(out: &[T], expected: usize) -> Result<()> {
+    if out.len() == expected {
+        Ok(())
+    } else {
+        Err(Error::OutputLength {
+            expected,
+            got: out.len(),
+        })
+    }
 }
 
 pub(crate) fn output_buffer<T: Clone>(rows: usize, width: usize, value: T) -> Result<Vec<T>> {
@@ -314,18 +342,7 @@ impl Ebm {
             });
         }
         for (column, c) in columns.iter().enumerate() {
-            if let Column::Integers {
-                values,
-                missing: Some(mask),
-            } = c
-                && mask.len() != values.len()
-            {
-                return Err(Error::MaskLength {
-                    column,
-                    values: values.len(),
-                    mask: mask.len(),
-                });
-            }
+            c.check_mask(column)?;
         }
         Ok(n)
     }
@@ -423,13 +440,7 @@ impl Ebm {
     ) -> Result<()> {
         let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
-        let expected = output_len(n, k)?;
-        if out.len() != expected {
-            return Err(Error::OutputLength {
-                expected,
-                got: out.len(),
-            });
-        }
+        check_output(out, output_len(n, k)?)?;
         self.for_each_chunk(out, n, k, parallel, |start, scratch, chunk| {
             self.score_chunk(&batch, start, &mut scratch.bins, chunk);
         });

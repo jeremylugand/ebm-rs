@@ -15,8 +15,8 @@ import numpy as np
 from . import (
     Ebm,
     _aligned,
-    _array_spec,
-    _integer_spec,
+    _mapping_column_spec,
+    _matrix_specs,
     _pandas_column_spec,
     _plain_array,
     _Spec,
@@ -188,24 +188,18 @@ class _ExplainableBoosting(_Base):
             return names, specs, types
         if isinstance(X, Mapping):
             names = self._names([str(k) for k in X])
-            specs = []
-            for name, col in zip(names, X.values(), strict=True):
-                if isinstance(col, (str, bytes, bytearray)):
-                    raise TypeError(f"column {name!r}: expected a 1-D array of values")
-                if isinstance(col, np.ndarray) or hasattr(col, "__array__"):
-                    specs.append(_array_spec(col))
-                else:
-                    specs.append(("values", list(col)))
+            columns = zip(names, X.values(), strict=True)
+            specs = [_mapping_column_spec(name, col) for name, col in columns]
             return names, specs, self._types(len(names))
         if hasattr(X, "__arrow_c_stream__") and not isinstance(X, np.ndarray):
             X = _without_polars_nulls(X)
-            columns = _arrow_names(X)
-            if self.feature_names is not None and list(self.feature_names) != columns:
+            found = _arrow_names(X)
+            if self.feature_names is not None and list(self.feature_names) != found:
                 raise ValueError(
                     "feature_names must match the columns of a table; "
                     "select or rename the columns instead"
                 )
-            return None, X, self._types(len(columns)) if columns else []
+            return None, X, self._types(len(found)) if found else []
         if type(X).__name__ == "LazyFrame":
             raise TypeError("call .collect() on the polars LazyFrame first")
         if isinstance(X, (str, bytes, bytearray)):
@@ -219,14 +213,7 @@ class _ExplainableBoosting(_Base):
         if arr.ndim != 2:
             raise ValueError(f"expected a 2-D array (rows x features), got {arr.ndim}-D")
         names = self._names([f"feature_{j:04d}" for j in range(arr.shape[1])], positional=True)
-        if arr.dtype.kind in "iu":
-            specs = [_integer_spec(arr[:, j]) for j in range(arr.shape[1])]
-        elif arr.dtype.kind in "bf":
-            Xf = _aligned(np.asfortranarray(arr, dtype=np.float64))
-            specs = [("numbers", Xf[:, j]) for j in range(arr.shape[1])]
-        else:
-            specs = [("values", arr[:, j].tolist()) for j in range(arr.shape[1])]
-        return names, specs, self._types(len(names))
+        return names, _matrix_specs(arr), self._types(len(names))
 
     def _names(self, found: list[str], *, positional: bool = False) -> list[str]:
         if self.feature_names is None:

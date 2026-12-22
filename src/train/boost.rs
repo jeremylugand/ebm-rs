@@ -8,9 +8,11 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use crate::access::BinIndex;
+use crate::binned::{Bins, with_bins};
 use crate::error::{Error, Result};
 
-use super::bin::{Bin, BinColumn, BinnedFeature, with_bins};
+use super::bin::BinnedFeature;
 use super::fastmath;
 use super::rng::Rng;
 
@@ -405,7 +407,7 @@ impl Ord for Key {
 /// The training or the validation rows of a bag, gathered together.
 struct Part {
     /// Per term.
-    bins: Vec<BinColumn>,
+    bins: Vec<Bins>,
     y: Vec<f64>,
     w: Vec<f64>,
     /// `n * k` scores, row-major.
@@ -419,7 +421,7 @@ impl Part {
                 .iter()
                 .map(|t| {
                     let bins = rows.iter().map(|&r| data.term_bin(t, r));
-                    BinColumn::new(data.term_n_bins(t), bins)
+                    Bins::new(data.term_n_bins(t), bins)
                 })
                 .collect(),
             y: rows.iter().map(|&r| data.labels.get(r)).collect(),
@@ -468,7 +470,13 @@ impl Histogram {
 /// Add the training rows' gradients and hessians to `hist`, row by row
 /// (with several scores per row: one score per row sums by bin instead).
 #[inline(always)]
-fn fill_histogram<B: Bin>(bins: &[B], grad: &[f64], hess: &[f64], k: usize, hist: &mut Histogram) {
+fn fill_histogram<B: BinIndex>(
+    bins: &[B],
+    grad: &[f64],
+    hess: &[f64],
+    k: usize,
+    hist: &mut Histogram,
+) {
     for (i, &b) in bins.iter().enumerate() {
         let b = b.index();
         for c in 0..k {
@@ -488,7 +496,7 @@ fn fill_histogram<B: Bin>(bins: &[B], grad: &[f64], hess: &[f64], k: usize, hist
 /// term of `next`, when it has fewer bins than rows.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn apply_train<B: Bin, N: Bin, const FUSE: bool>(
+fn apply_train<B: BinIndex, N: BinIndex, const FUSE: bool>(
     objective: Objective,
     bins: &[B],
     update: &[f64],
@@ -574,7 +582,7 @@ fn apply_train<B: Bin, N: Bin, const FUSE: bool>(
 /// row's loss into `losses` (a loop on plain arrays, which the compiler
 /// vectorizes), then their sum, in row order.
 #[inline(never)]
-fn apply_validation<B: Bin>(
+fn apply_validation<B: BinIndex>(
     objective: Objective,
     bins: &[B],
     update: &[f64],
@@ -604,7 +612,7 @@ fn apply_validation<B: Bin>(
 /// share a bin. Otherwise row by row, for terms with more bins than rows.
 /// Either way, the same sums in the same order.
 #[inline(always)]
-fn sum_rows<N: Bin>(
+fn sum_rows<N: BinIndex>(
     by_bin: Option<(&[u32], &[u32])>,
     bins: &[N],
     values: &[f64],
@@ -659,7 +667,7 @@ fn sum_by_bin_2(
 
 /// [`sum_rows`] for two values per row.
 #[inline(always)]
-fn sum_rows_2<N: Bin>(
+fn sum_rows_2<N: BinIndex>(
     by_bin: Option<(&[u32], &[u32])>,
     bins: &[N],
     (a, b): (&[f64], &[f64]),
@@ -689,7 +697,7 @@ fn binary_gradients(y: &[f64], w: &[f64], scores: &[f64], grad: &mut [f64], hess
 /// [`apply_validation`] for log loss on two classes. Not inlined, to keep
 /// the other objectives' loop as it was.
 #[inline(never)]
-fn binary_validation<B: Bin>(
+fn binary_validation<B: BinIndex>(
     bins: &[B],
     update: &[f64],
     (y, w, scores): (&[f64], &[f64], &mut [f64]),
@@ -2075,12 +2083,12 @@ pub(crate) fn pair_strengths(
     }
     drop(scores);
     // Each feature's interaction bins for the training rows, gathered once.
-    let mut gathered: Vec<Option<BinColumn>> = data.features.iter().map(|_| None).collect();
+    let mut gathered: Vec<Option<Bins>> = data.features.iter().map(|_| None).collect();
     for pair in pairs {
         for &f in pair {
             gathered[f].get_or_insert_with(|| {
                 let (bins, n_bins) = data.features[f].level(true);
-                BinColumn::new(n_bins, rows.iter().map(|&r| bins.get(r)))
+                Bins::new(n_bins, rows.iter().map(|&r| bins.get(r)))
             });
         }
     }
