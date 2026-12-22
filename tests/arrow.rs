@@ -41,7 +41,17 @@ fn batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
 }
 
 fn scores(m: &Ebm, b: &RecordBatch) -> ebm::Result<Vec<f64>> {
-    m.with_arrow_columns(b, |columns| m.decision_function_batch(columns))
+    let one = m.with_arrow_columns(b, |columns| m.decision_function_batch(columns));
+    #[cfg(feature = "parallel")]
+    {
+        let many = m.with_arrow_columns_par(b, |columns| m.decision_function_batch(columns));
+        match (&one, &many) {
+            (Ok(one), Ok(many)) => assert_eq!(one, many),
+            (Err(one), Err(many)) => assert_eq!(one.to_string(), many.to_string()),
+            _ => panic!("{one:?} on one thread, {many:?} on several"),
+        }
+    }
+    one
 }
 
 fn row_scores(m: &Ebm, rows: &[[Value<'_>; 2]]) -> Vec<f64> {
@@ -72,7 +82,7 @@ fn columns_are_matched_by_name_and_extra_columns_ignored() {
     #[cfg(feature = "parallel")]
     {
         let par = m
-            .with_arrow_columns(&b, |columns| m.decision_function_batch_par(columns))
+            .with_arrow_columns_par(&b, |columns| m.decision_function_batch_par(columns))
             .unwrap();
         assert_eq!(par, [21.0, 3.0, 40.0]);
     }

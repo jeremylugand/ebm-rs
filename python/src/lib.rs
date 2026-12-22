@@ -38,13 +38,17 @@ fn value_error(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
-/// Run `f`, which may use rayon, on a thread pool of this very process.
+/// Run `f`, which uses rayon if `parallel`, on a thread pool of this very
+/// process; if not, on this thread.
 ///
 /// Threads don't survive a fork: in a process forked after rayon started its
 /// global pool (a `multiprocessing` or gunicorn worker), work given to that
 /// pool would wait forever. So the first process to call this uses the
 /// global pool, and one forked from it a pool of its own.
-fn with_threads<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+fn with_threads<T: Send>(parallel: bool, f: impl FnOnce() -> T + Send) -> T {
+    if !parallel {
+        return f();
+    }
     // No locks here: another thread could hold one at the time of the fork.
     static GLOBAL_POOL_OWNER: AtomicU32 = AtomicU32::new(0);
     static FORKED_POOL: AtomicPtr<(u32, rayon::ThreadPool)> = AtomicPtr::new(std::ptr::null_mut());
@@ -355,7 +359,7 @@ impl Model {
         let n = columns.first().map_or(n_rows, Column::len);
         let m = self.ebm();
         let out = py
-            .detach(|| with_threads(|| Self::run(&m, op, &columns, parallel, n)))
+            .detach(|| with_threads(parallel, || Self::run(&m, op, &columns, parallel, n)))
             .map_err(value_error)?;
         self.to_numpy(py, op, out, n)
     }
@@ -792,9 +796,12 @@ fn score_record_batch(
     batch: &RecordBatch,
     parallel: bool,
 ) -> Result<Output, String> {
-    m.with_arrow_columns(batch, |columns| {
-        Model::run(m, op, columns, parallel, batch.num_rows())
-    })
+    let run = |columns: &[Column<'_>]| Model::run(m, op, columns, parallel, batch.num_rows());
+    if parallel {
+        m.with_arrow_columns_par(batch, run)
+    } else {
+        m.with_arrow_columns(batch, run)
+    }
     .map_err(|e| e.to_string())
 }
 
@@ -1169,7 +1176,7 @@ impl Model {
         let n: usize = batches.iter().map(RecordBatch::num_rows).sum();
         let m = self.ebm();
         let score = || {
-            with_threads(|| {
+            with_threads(parallel, || {
                 if batches.is_empty() {
                     batches.push(RecordBatch::new_empty(schema));
                 }
@@ -1329,7 +1336,7 @@ fn interruptible<T: Send>(
                 .name("ebm-rs-fit".into())
                 .spawn_scoped(scope, move || {
                     let _finish = finish;
-                    with_threads(f)
+                    with_threads(true, f)
                 })?;
             let running = || {
                 let guard = finished.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1446,7 +1453,7 @@ fn train(
             let batch = arrow_select::concat::concat_batches(&schema, &batches)
                 .map_err(|e| ebm::Error::Training(e.to_string()))?;
             let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            ebm::arrow_columns(&batch, &name_refs, |columns| {
+            ebm::arrow_columns_par(&batch, &name_refs, |columns| {
                 fit(&trainer, &name_refs, columns)
             })
         })?

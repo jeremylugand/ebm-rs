@@ -39,6 +39,11 @@ All notable changes to this project are listed here. The format follows
   of a column when it isn't given.
 - Rust: `ebm::arrow_columns(batch, names, f)` reads named columns of an
   Arrow record batch without a model (feature `arrow`).
+- Rust: `Ebm::with_arrow_columns_par` and `ebm::arrow_columns_par` convert a
+  large batch's columns on every core (features `arrow` and `parallel`): 5 to
+  6 times faster on 64K rows of 50 columns, so reading Arrow batches one after
+  another and binning them with `bin_columns_into` takes half the time.
+  Python uses them, except with `parallel=False`.
 - Rust: fill one `Binned` batch by batch, without gathering the raw columns
   first: `Ebm::new_binned(n_rows)` then `Ebm::bin_columns_into(&mut binned,
   first_row, columns)` for each batch, in any order. Rows that don't fit fail
@@ -47,11 +52,6 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
-- Rust: `Ebm::with_arrow_columns` converts a large batch's columns in
-  parallel with the `parallel` feature: 5 to 6 times faster on 64K rows of 50
-  columns, so reading Arrow batches one after another and binning them with
-  `bin_columns_into` takes half the time. Results and errors are unchanged:
-  an unsupported column is still reported in feature order.
 - **Breaking (Rust):** `Binned` is no longer generic over its index type: each
   binning is stored in the smallest of `u8`, `u16` and `u32` that holds its
   bins, so interactions take one byte per row even when a main term needs

@@ -1,6 +1,6 @@
-"""What a process can do to a model: fork after using every core, and run out
-of space while saving. Not collected on Windows, which has neither fork nor
-file size limits (see conftest.py)."""
+"""What a process can do to a model: fork after using every core, stay on one
+thread, and run out of space while saving. Not collected on Windows, which has
+neither fork nor file size limits (see conftest.py)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "breast_cancer.model.json"
 
 SETUP = """
 import os, signal, sys, time
@@ -93,3 +95,40 @@ print(open(path, "rb").read() == before, os.listdir(os.path.dirname(path)))
         str(tmp_path / "model.json"),
     )
     assert out.splitlines() == ["OSError", "True ['model.json']"]
+
+
+@pytest.mark.parametrize("table", ["numpy", "arrow"])
+def test_parallel_false_starts_no_thread(table: str) -> None:
+    if table == "arrow":
+        pytest.importorskip("pyarrow")
+    code = """
+import os, subprocess, sys
+import numpy as np
+from ebm_rs import Ebm
+def threads():
+    if os.path.isdir("/proc/self/task"):
+        return len(os.listdir("/proc/self/task"))
+    lines = subprocess.run(["ps", "-M", str(os.getpid())], capture_output=True, text=True).stdout
+    return len(lines.splitlines()) - 1
+model = Ebm.load(sys.argv[1])
+X = np.random.default_rng(0).normal(size=(200_000, len(model.feature_names)))
+X[::3] = np.nan
+if sys.argv[2] == "arrow":
+    import pyarrow as pa
+    columns = zip(model.feature_names, X.T)
+    X = pa.table({name: pa.array(x, from_pandas=True) for name, x in columns})
+before = threads()
+one = model.decision_function(X, parallel=False)
+print(threads() - before)
+many = model.decision_function(X)
+print(threads() > before or os.cpu_count() == 1, np.array_equal(one, many))
+"""
+    done = subprocess.run(  # noqa: S603 - our own code
+        [sys.executable, "-c", code, str(FIXTURE), table],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["0", "True", "True"]

@@ -284,8 +284,8 @@ impl Ebm {
     /// `Decimal` shows), dictionaries of any of these (each category is
     /// binned once) and null columns. Nulls are missing values.
     ///
-    /// Large batches are converted one column per task on rayon's thread
-    /// pool when the `parallel` feature is on (the default).
+    /// Runs on the calling thread: `with_arrow_columns_par` (feature
+    /// `parallel`, on by default) uses every core for large batches.
     ///
     /// Needs the `arrow` feature. The record batch must come from the
     /// `arrow-array` version this crate depends on.
@@ -301,6 +301,19 @@ impl Ebm {
         let names: Vec<&str> = self.feature_names().collect();
         arrow_columns(batch, &names, f)
     }
+
+    /// Multi-core [`with_arrow_columns`](Self::with_arrow_columns): a large
+    /// batch's columns are converted one per task on rayon's thread pool.
+    /// The columns and errors are the same.
+    #[cfg(feature = "parallel")]
+    pub fn with_arrow_columns_par<T>(
+        &self,
+        batch: &RecordBatch,
+        f: impl FnOnce(&[Column<'_>]) -> Result<T>,
+    ) -> Result<T> {
+        let names: Vec<&str> = self.feature_names().collect();
+        arrow_columns_par(batch, &names, f)
+    }
 }
 
 /// Call `f` with the columns of `batch` named `names`, in that order,
@@ -315,8 +328,28 @@ pub fn arrow_columns<T>(
     names: &[&str],
     f: impl FnOnce(&[Column<'_>]) -> Result<T>,
 ) -> Result<T> {
+    arrow_columns_impl(batch, names, false, f)
+}
+
+/// Multi-core [`arrow_columns`]: a large batch's columns are converted one
+/// per task on rayon's thread pool. The columns and errors are the same.
+#[cfg(feature = "parallel")]
+pub fn arrow_columns_par<T>(
+    batch: &RecordBatch,
+    names: &[&str],
+    f: impl FnOnce(&[Column<'_>]) -> Result<T>,
+) -> Result<T> {
+    arrow_columns_impl(batch, names, true, f)
+}
+
+fn arrow_columns_impl<T>(
+    batch: &RecordBatch,
+    names: &[&str],
+    parallel: bool,
+    f: impl FnOnce(&[Column<'_>]) -> Result<T>,
+) -> Result<T> {
     let indexes = feature_indexes(&batch.schema(), names.iter().copied())?;
-    let parallel = arrow_uses_threads(batch.num_rows(), indexes.len());
+    let parallel = parallel && arrow_uses_threads(batch.num_rows(), indexes.len());
     let normalized = map_features(&indexes, parallel, |_, i| {
         normalize_arrow_decimals(batch.column(i).as_ref())
     });

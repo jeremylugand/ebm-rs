@@ -203,10 +203,12 @@ ebm = { version = "0.4", features = ["arrow"] }
 ```
 
 ```rust
-let proba = model.with_arrow_columns(&record_batch, |columns| {
+let proba = model.with_arrow_columns_par(&record_batch, |columns| {
     model.predict_proba_batch_par(columns)
 })?;
 ```
+
+`with_arrow_columns` does the same on the calling thread.
 
 Numbers, booleans, integers of any width (kept exact), text, decimals and dictionary
 columns are supported, with nulls as missing values: the same conversions the Python
