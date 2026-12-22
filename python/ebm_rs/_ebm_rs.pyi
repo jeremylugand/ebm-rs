@@ -1,11 +1,12 @@
 """Type stubs for the compiled extension. Use `ebm_rs.Ebm` instead."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
+_Stage = Literal["binning", "main_effects", "ranking_pairs", "pairs", "finishing"]
 _Op = Literal["decision_function", "predict_proba", "predict", "explain"]
 # One column of a batch, as the compiled module expects it.
 _Spec = (
@@ -73,4 +74,5 @@ def train(
     target: NDArray[np.float64] | list[Any],
     sample_weight: NDArray[np.float64] | None,
     params: dict[str, Any],
+    callback: Callable[[_Stage, float, int | None, int | None, float | None], object] | None = None,
 ) -> Model: ...

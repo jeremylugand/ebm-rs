@@ -1,11 +1,11 @@
 //! Training models in Rust (feature `train`).
 #![cfg(feature = "train")]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ebm::train::{EbmTrainer, Target};
+use ebm::train::{EbmTrainer, Progress, Stage, Target};
 use ebm::{ClassLabel, Column, Ebm, Error, FeatureKind, Link, Task};
 
 /// A deterministic stream of floats in [0, 1).
@@ -858,6 +858,125 @@ fn a_cancel_flag_stops_training() {
     // Already set: nothing is trained.
     let result = fit(short.cancel_flag(flag));
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+}
+
+/// Train with `trainer`, and return the model with every progress report.
+fn fit_with_reports(trainer: EbmTrainer, data: &Synthetic) -> (Ebm, Vec<Progress>) {
+    let labels = binary_labels(data, 42);
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&reports);
+    let model = trainer
+        .on_progress(move |p| sink.lock().unwrap().push(*p))
+        .fit(&NAMES, &data.columns(), Target::Classes(&labels))
+        .unwrap();
+    let reports = reports.lock().unwrap().clone();
+    (model, reports)
+}
+
+/// Reports go through the stages in order, never go back, and end with 1,
+/// told once; watching changes nothing to the model.
+#[test]
+fn progress_goes_from_binning_to_a_ready_model() {
+    let data = Synthetic::new(1000, 41);
+    let labels = binary_labels(&data, 42);
+    for (pairs, stages) in [
+        (
+            2,
+            &[
+                Stage::Binning,
+                Stage::MainEffects,
+                Stage::Pairs,
+                Stage::Finishing,
+            ][..],
+        ),
+        (
+            0,
+            &[Stage::Binning, Stage::MainEffects, Stage::Finishing][..],
+        ),
+    ] {
+        let trainer = fast(EbmTrainer::classifier()).interactions(pairs);
+        let plain = trainer
+            .fit(&NAMES, &data.columns(), Target::Classes(&labels))
+            .unwrap();
+        let (model, reports) = fit_with_reports(trainer, &data);
+        assert_eq!(
+            model.to_json_string().unwrap(),
+            plain.to_json_string().unwrap()
+        );
+
+        assert_eq!(reports[0].fraction, 0.0);
+        assert!(reports.is_sorted_by(|a, b| a.stage <= b.stage && a.fraction <= b.fraction));
+        let mut seen: Vec<Stage> = reports.iter().map(|p| p.stage).collect();
+        seen.dedup();
+        // Too quick to be always seen, and only there with pairs.
+        assert!(pairs > 0 || !seen.contains(&Stage::RankingPairs));
+        seen.retain(|s| *s != Stage::RankingPairs);
+        assert_eq!(seen, stages);
+        let (last, before) = reports.split_last().unwrap();
+        assert_eq!((last.stage, last.fraction), (Stage::Finishing, 1.0));
+        assert!(before.iter().all(|p| p.fraction < 1.0));
+        for p in &reports {
+            if let Some(bag) = p.bag {
+                assert!(bag.index < 4, "{p:?}");
+                assert!(bag.metric.is_some_and(|m| m > 0.0 && m < 1.0), "{p:?}");
+            }
+        }
+    }
+}
+
+/// Without early stopping, the number of steps is known: the fraction is
+/// exact. Without validation rows, there is no metric.
+#[test]
+fn progress_without_early_stopping_is_exact() {
+    let data = Synthetic::new(1000, 41);
+    let trainer = EbmTrainer::classifier()
+        .outer_bags(1)
+        .validation_size(0.0)
+        .interactions(0)
+        .max_rounds(10_000);
+    let (_, reports) = fit_with_reports(trainer, &data);
+    let bags: Vec<_> = reports
+        .iter()
+        .filter_map(|p| p.bag.map(|bag| (p.fraction, bag)))
+        .collect();
+    assert!(!bags.is_empty());
+    for (fraction, bag) in bags {
+        assert_eq!((bag.index, bag.metric), (0, None));
+        // Binning and finishing are 1% each.
+        let expected = 0.01 + 0.98 * bag.step as f64 / 30_000.0;
+        assert!((fraction - expected).abs() < 1e-9, "{fraction} {bag:?}");
+    }
+}
+
+/// The callback can stop training with the cancel flag, and use rayon, whose
+/// threads may then take other bags in the middle of a call.
+#[test]
+fn a_progress_callback_can_cancel_and_use_rayon() {
+    let data = Synthetic::new(1000, 41);
+    let labels = binary_labels(&data, 42);
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&flag);
+    let last = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&last);
+    let result = EbmTrainer::classifier()
+        .early_stopping_rounds(0)
+        .max_rounds(1 << 40)
+        .cancel_flag(flag)
+        .on_progress(move |p| {
+            rayon::join(
+                || std::thread::sleep(Duration::from_millis(5)),
+                || std::thread::sleep(Duration::from_millis(5)),
+            );
+            *sink.lock().unwrap() = Some(*p);
+            if p.bag.is_some_and(|bag| bag.step > 100) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        })
+        .fit(&NAMES, &data.columns(), Target::Classes(&labels));
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    let last = last.lock().unwrap().unwrap();
+    assert_eq!(last.stage, Stage::MainEffects);
+    assert!(last.fraction < 0.5, "{last:?}");
 }
 
 #[test]

@@ -228,7 +228,13 @@ let proba = model.predict_proba_batch(&columns)?;
 ```
 
 Bags are trained in parallel with the `parallel` feature. To stop a training from another
-thread, give the trainer a flag with `cancel_flag`.
+thread, give the trainer a flag with `cancel_flag`. To show how far it is, in a terminal or
+a window, give it a function with `on_progress`:
+
+```rust
+let trainer = EbmTrainer::classifier()
+    .on_progress(|p| eprint!("\r{:3.0}% {:<13}", 100.0 * p.fraction, p.stage));
+```
 
 ## How it works
 

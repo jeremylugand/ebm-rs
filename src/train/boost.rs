@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 
 use super::bin::{Bin, BinColumn, BinnedFeature, with_bins};
 use super::fastmath;
+use super::progress::BagWatch;
 use super::rng::Rng;
 
 /// The loss being minimized.
@@ -1881,7 +1882,7 @@ impl Window {
 
 /// Boost `terms` on one bag from `init`, following `interpret`'s schedule,
 /// and return each term's table (`n_bins * n_scores`, class axis innermost)
-/// and the number of steps boosted.
+/// and the number of steps boosted. `watch` is told of every step.
 pub(crate) fn boost_bag(
     data: &Data<'_>,
     params: &Params,
@@ -1889,6 +1890,7 @@ pub(crate) fn boost_bag(
     terms: &[Vec<usize>],
     init: &Init<'_>,
     rng: &mut Rng,
+    mut watch: Option<&mut BagWatch<'_>>,
 ) -> Result<(Vec<Vec<f64>>, usize)> {
     data.check_cancelled()?;
     let n_terms = terms.len();
@@ -1927,6 +1929,10 @@ pub(crate) fn boost_bag(
     };
     let mut cyclic_state = cyclic_progress;
     let mut smoothing_rounds = params.smoothing_rounds;
+    // For `watch`: early stopping needs a full window after the smoothing
+    // rounds, and after the best step.
+    let window_len = window.as_ref().map(|w| w.len);
+    let mut best_step = smoothing_rounds.saturating_mul(n_terms);
 
     let mut order: Vec<usize> = (0..n_terms).collect();
     let mut heap: BinaryHeap<Key> = BinaryHeap::new();
@@ -1991,10 +1997,12 @@ pub(crate) fn boost_bag(
                 *m += u;
             }
             changed[term] = true;
-            if has_validation {
-                let cur_metric = data.objective.metric(loss, booster.validation_weight);
+            let cur_metric =
+                has_validation.then(|| data.objective.metric(loss, booster.validation_weight));
+            if let Some(cur_metric) = cur_metric {
                 if cur_metric < best_metric {
                     best_metric = cur_metric;
+                    best_step = best_step.max(step_idx);
                     for t in 0..n_terms {
                         if std::mem::take(&mut changed[t]) {
                             best_model[t].copy_from_slice(&model[t]);
@@ -2017,6 +2025,12 @@ pub(crate) fn boost_bag(
                         break;
                     }
                 }
+            }
+            if let Some(watch) = &mut watch {
+                let expected = window_len.map_or(max_steps, |len| {
+                    best_step.saturating_add(len).min(max_steps)
+                });
+                watch.boosted(step_idx, expected, cur_metric);
             }
         }
 
@@ -2053,6 +2067,7 @@ pub(crate) fn pair_strengths(
     roles: &[Role],
     pairs: &[[usize; 2]],
     init: &Init<'_>,
+    mut watch: Option<&mut BagWatch<'_>>,
 ) -> Result<Vec<f64>> {
     data.check_cancelled()?;
     let k = data.objective.n_scores();
@@ -2093,8 +2108,12 @@ pub(crate) fn pair_strengths(
     let mut prefix = Histogram::default();
     pairs
         .iter()
-        .map(|&[a, b]| {
+        .enumerate()
+        .map(|(i, &[a, b])| {
             data.check_cancelled()?;
+            if let Some(watch) = &mut watch {
+                watch.ranked(i, pairs.len());
+            }
             let n1 = data.features[a].level(true).1;
             let n2 = data.features[b].level(true).1;
             if n1.saturating_mul(n2) > MAX_PAIR_CELLS {

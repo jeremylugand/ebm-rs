@@ -43,6 +43,7 @@
 mod bin;
 mod boost;
 mod fastmath;
+mod progress;
 mod rng;
 
 use std::cmp::Ordering;
@@ -60,6 +61,8 @@ use crate::model::{Ebm, FeatureKind};
 pub use bin::default_kind;
 use bin::{BinnedFeature, Binning, PairBinning};
 use boost::{Data, Init, Labels, Objective, Params, Role};
+pub use progress::{BagProgress, Progress, Stage};
+use progress::{Callback, Costs, Reporter};
 use rng::Rng;
 
 /// What the model learns to predict, one entry per row.
@@ -97,6 +100,7 @@ pub struct EbmTrainer {
     max_interaction_bins: usize,
     interaction_smoothing_rounds: usize,
     cancel: Option<Arc<AtomicBool>>,
+    progress: Option<Callback>,
 }
 
 /// How many pairs to add to the main effects.
@@ -132,6 +136,7 @@ impl EbmTrainer {
             max_interaction_bins: 64,
             interaction_smoothing_rounds: 75,
             cancel: None,
+            progress: None,
             params: Params {
                 learning_rate: 0.015,
                 greedy_ratio: 10.0,
@@ -294,6 +299,29 @@ impl EbmTrainer {
         self
     }
 
+    /// A function called while [`fit`](Self::fit) runs, to show how far it is:
+    /// at the start of every stage, then about every 50 ms, and with a
+    /// [`fraction`](Progress::fraction) of 1 when the model is ready. It
+    /// changes nothing to the model.
+    ///
+    /// It is called from the threads that train, one call at a time. Those not
+    /// in a call go on training, but the one that is waits: keep it short.
+    /// To stop training from it, set the [`cancel_flag`](Self::cancel_flag).
+    ///
+    /// ```
+    /// # use ebm::{Column, train::{EbmTrainer, Target}};
+    /// let trainer = EbmTrainer::regressor().on_progress(|p| {
+    ///     eprint!("\r{:3.0}% {:<13}", 100.0 * p.fraction, p.stage);
+    /// });
+    /// let x: Vec<f64> = (0..100).map(f64::from).collect();
+    /// let model = trainer.fit(&["x"], &[Column::Numbers(&x)], Target::Values(&x))?;
+    /// # Ok::<(), ebm::Error>(())
+    /// ```
+    pub fn on_progress(mut self, callback: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
+        self.progress = Some(Callback::new(callback));
+        self
+    }
+
     /// Train a model on these features (one column per feature) and target.
     pub fn fit(
         &self,
@@ -351,6 +379,8 @@ impl EbmTrainer {
 
         // Binning; a second, coarser level for pairs.
         let cancel = self.cancel.as_deref();
+        let reporter = self.progress.as_ref().map(Reporter::new);
+        let reporter = reporter.as_ref();
         let n_pairs = self.n_pairs(columns.len());
         let pair_bins = (n_pairs > 0).then_some(self.max_interaction_bins);
         let mut features: Vec<BinnedFeature> = columns
@@ -358,6 +388,9 @@ impl EbmTrainer {
             .enumerate()
             .map(|(i, column)| {
                 boost::check_cancelled(cancel)?;
+                if let Some(reporter) = reporter {
+                    reporter.binning(i, columns.len());
+                }
                 let kind = self
                     .feature_kinds
                     .get(i)
@@ -386,7 +419,12 @@ impl EbmTrainer {
         } else {
             Vec::new()
         };
+        let costs = self.costs(&features, n_rows, candidates.len(), n_pairs);
         let bags: Vec<Bag> = {
+            let pass = reporter.map(|r| r.main_effects(self.outer_bags, &costs));
+            if let Some(pass) = &pass {
+                pass.start();
+            }
             let data = Data {
                 features: &features,
                 objective,
@@ -395,6 +433,7 @@ impl EbmTrainer {
                 cancel,
             };
             map_bags(self.outer_bags, |bag| {
+                let mut watch = pass.as_ref().map(|p| p.bag(bag));
                 let mut rng = Rng::fork(self.random_state, bag as u64 + 1);
                 let roles = self.split(&labels, n_rows, &mut rng);
                 let intercept = data.base_scores((0..n_rows).filter(|&r| roles[r] == Role::Train));
@@ -402,8 +441,18 @@ impl EbmTrainer {
                     intercept: &intercept,
                     base: None,
                 };
-                let (tables, steps) =
-                    boost::boost_bag(&data, &params, &roles, &mains, &init, &mut rng)?;
+                let (tables, steps) = boost::boost_bag(
+                    &data,
+                    &params,
+                    &roles,
+                    &mains,
+                    &init,
+                    &mut rng,
+                    watch.as_mut(),
+                )?;
+                if let Some(watch) = &mut watch {
+                    watch.boosting_done();
+                }
                 let strengths = if candidates.is_empty() {
                     Vec::new()
                 } else {
@@ -411,7 +460,14 @@ impl EbmTrainer {
                         intercept: &intercept,
                         base: Some((&mains, &tables)),
                     };
-                    boost::pair_strengths(&data, &params, &roles, &candidates, &init)?
+                    boost::pair_strengths(
+                        &data,
+                        &params,
+                        &roles,
+                        &candidates,
+                        &init,
+                        watch.as_mut(),
+                    )?
                 };
                 Ok(Bag {
                     roles,
@@ -446,14 +502,31 @@ impl EbmTrainer {
             };
             params.smoothing_rounds = self.interaction_smoothing_rounds;
             let terms: Vec<Vec<usize>> = pairs.iter().map(|p| p.to_vec()).collect();
+            let pass = reporter.map(|r| r.pairs(bags.len(), &costs));
+            if let Some(pass) = &pass {
+                pass.start();
+            }
             let pair_tables = map_bags(bags.len(), |i| {
+                let mut watch = pass.as_ref().map(|p| p.bag(i));
                 let bag = &bags[i];
                 let init = Init {
                     intercept: &bag.intercept,
                     base: Some((&mains, &bag.tables)),
                 };
                 let mut rng = bag.rng.clone();
-                boost::boost_bag(&data, &params, &bag.roles, &terms, &init, &mut rng)
+                let boosted = boost::boost_bag(
+                    &data,
+                    &params,
+                    &bag.roles,
+                    &terms,
+                    &init,
+                    &mut rng,
+                    watch.as_mut(),
+                )?;
+                if let Some(watch) = &mut watch {
+                    watch.boosting_done();
+                }
+                Ok(boosted)
             })?;
             for (bag, (tables, steps)) in bags.iter_mut().zip(pair_tables) {
                 bag.tables.extend(tables);
@@ -473,8 +546,54 @@ impl EbmTrainer {
             weights: sample_weight,
             cancel,
         };
+        if let Some(reporter) = reporter {
+            reporter.finishing(false);
+        }
         let model = finish(&data, &terms, bags)?;
-        to_ebm(&data, &terms, classes, model)
+        let model = to_ebm(&data, &terms, classes, model)?;
+        if let Some(reporter) = reporter {
+            reporter.finishing(true);
+        }
+        Ok(model)
+    }
+
+    /// What the parts of a bag's training should take, to tell progress:
+    /// measured on 500 to 100,000 rows, and only roughly right.
+    fn costs(
+        &self,
+        features: &[BinnedFeature],
+        n_rows: usize,
+        n_candidates: usize,
+        n_pairs: usize,
+    ) -> Costs {
+        /// Rounds main effects go on improving for after the smoothing ones.
+        const IMPROVING: usize = 250;
+        /// The time a main effect's step takes per row, when a pair's takes 1
+        /// per row and 1 per cell of its table.
+        const MAIN_ROW: f64 = 0.9;
+
+        let max_rounds = self.params.max_rounds.max(1);
+        let window = self.params.early_stopping_rounds;
+        let rounds = |smoothing: usize, improving: usize| {
+            if window == 0 || self.validation_size == 0.0 {
+                return max_rounds as f64;
+            }
+            let rounds = smoothing.saturating_add(improving).saturating_add(window);
+            rounds.min(max_rounds) as f64
+        };
+        let rows = n_rows as f64;
+        let n = features.len() as f64;
+        // The mean table over all pairs of two different features.
+        let bins = || features.iter().map(|f| f.level(true).1 as f64);
+        let cells = bins().sum::<f64>().powi(2) - bins().map(|b| b * b).sum::<f64>();
+        let pair_step = rows + cells / (n * (n - 1.0)).max(1.0);
+        let main_steps = n.max(1.0) * rounds(self.params.smoothing_rounds, IMPROVING);
+        Costs {
+            main_steps,
+            mains: MAIN_ROW * rows * main_steps,
+            ranking: pair_step * n_candidates as f64,
+            pairs: pair_step * n_pairs as f64 * rounds(self.interaction_smoothing_rounds, 0),
+        }
     }
 
     fn check(

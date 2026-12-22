@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use ebm::train::{EbmTrainer, Target, default_kind};
+use ebm::train::{EbmTrainer, Progress, Target, default_kind};
 use ebm::{
     BinLayout, ClassLabel, Column, Ebm, FeatureKind, Link, LoadOptions, Prediction, Task, TermRef,
     Value, WriteOptions,
@@ -1320,15 +1320,62 @@ fn trainer(task: &str, params: &Bound<'_, PyDict>) -> PyResult<EbmTrainer> {
     Ok(t)
 }
 
+/// Passes how far training is from its threads to a Python function, called
+/// from the thread that waits for them: training never waits for Python.
+struct ProgressRelay {
+    callback: Py<PyAny>,
+    /// The last report, until the function is told of it.
+    latest: Arc<Mutex<Option<Progress>>>,
+}
+
+impl ProgressRelay {
+    fn new(callback: Py<PyAny>) -> Self {
+        ProgressRelay {
+            callback,
+            latest: Arc::default(),
+        }
+    }
+
+    fn watch(&self, trainer: EbmTrainer) -> EbmTrainer {
+        let latest = Arc::clone(&self.latest);
+        trainer.on_progress(move |progress| {
+            *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(*progress);
+        })
+    }
+
+    /// Call the function, if there is anything new, as
+    /// `callback(stage, fraction, bag, step, metric)`.
+    fn tell(&self, py: Python<'_>) -> PyResult<()> {
+        // Not locked during the call.
+        let latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(p) = latest else {
+            return Ok(());
+        };
+        let (bag, step, metric) = match p.bag {
+            Some(bag) => (Some(bag.index), Some(bag.step), bag.metric),
+            None => (None, None, None),
+        };
+        self.callback
+            .call1(py, (p.stage.as_str(), p.fraction, bag, step, metric))?;
+        Ok(())
+    }
+}
+
 /// Run `f` without the GIL, so that Ctrl-C (or any signal whose Python
 /// handler raises) stops it: `cancel` is then set, which `f` must watch, and
-/// the handler's exception is returned.
+/// the handler's exception is returned. `progress` is told meanwhile, and
+/// stops `f` too if it raises.
 ///
 /// Python runs signal handlers on its main thread only, so `f` runs on
 /// another thread while this one, the main thread or not, checks for them.
 fn interruptible<T: Send>(
     py: Python<'_>,
     cancel: &AtomicBool,
+    progress: Option<&ProgressRelay>,
     f: impl FnOnce() -> T + Send,
 ) -> PyResult<T> {
     const CHECK_EVERY: Duration = Duration::from_millis(100);
@@ -1362,7 +1409,11 @@ fn interruptible<T: Send>(
             let mut signal = Ok(());
             while signal.is_ok() && running() {
                 // None when Python is shutting down: nothing left to check.
-                signal = Python::try_attach(|py| py.check_signals()).unwrap_or(Ok(()));
+                signal = Python::try_attach(|py| {
+                    py.check_signals()?;
+                    progress.map_or(Ok(()), |p| p.tell(py))
+                })
+                .unwrap_or(Ok(()));
             }
             if signal.is_err() {
                 cancel.store(true, Ordering::Relaxed);
@@ -1379,9 +1430,10 @@ fn interruptible<T: Send>(
 /// `__arrow_c_stream__`, whose columns `names` are used (all of them when
 /// `names` is None). `target` is a float64 array for regression, a list of
 /// labels for classification. The GIL is released while training, and Ctrl-C
-/// stops it.
+/// stops it. `callback`, if any, is called meanwhile (see `ProgressRelay`),
+/// and stops it by raising.
 #[pyfunction]
-#[pyo3(signature = (task, names, data, kinds, target, sample_weight, params))]
+#[pyo3(signature = (task, names, data, kinds, target, sample_weight, params, callback=None))]
 #[allow(clippy::too_many_arguments)]
 fn train(
     py: Python<'_>,
@@ -1392,6 +1444,7 @@ fn train(
     target: &Bound<'_, PyAny>,
     sample_weight: Option<PyReadonlyArray1<'_, f64>>,
     params: &Bound<'_, PyDict>,
+    callback: Option<Py<PyAny>>,
 ) -> PyResult<Model> {
     let mut kinds: Vec<Option<FeatureKind>> = kinds
         .iter()
@@ -1399,6 +1452,11 @@ fn train(
         .collect::<PyResult<_>>()?;
     let cancel = Arc::new(AtomicBool::new(false));
     let mut trainer = trainer(task, params)?.cancel_flag(Arc::clone(&cancel));
+    let progress = callback.map(ProgressRelay::new);
+    if let Some(progress) = &progress {
+        trainer = progress.watch(trainer);
+    }
+    let progress = progress.as_ref();
     let values: Option<PyReadonlyArray1<'_, f64>> = (task == "regression")
         .then(|| target.extract())
         .transpose()?;
@@ -1456,14 +1514,16 @@ fn train(
         }
         trainer = trainer.feature_kinds(&kinds);
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        interruptible(py, &cancel, || fit(&trainer, &name_refs, &columns))?
+        interruptible(py, &cancel, progress, || {
+            fit(&trainer, &name_refs, &columns)
+        })?
     } else {
         let table: PyTable = data.extract()?;
         let (batches, schema) = table.into_inner();
         let names: Vec<String> =
             names.unwrap_or_else(|| schema.fields().iter().map(|f| f.name().clone()).collect());
         trainer = trainer.feature_kinds(&kinds);
-        interruptible(py, &cancel, || {
+        interruptible(py, &cancel, progress, || {
             let batch = arrow_select::concat::concat_batches(&schema, &batches)
                 .map_err(|e| ebm::Error::Training(e.to_string()))?;
             let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1473,6 +1533,10 @@ fn train(
         })?
     }
     .map_err(value_error)?;
+    // What came since the last call: at least that training is done.
+    if let Some(progress) = progress {
+        progress.tell(py)?;
+    }
     // A trained model has every field, as `interpret` would write it.
     Model::new(py, ebm, true)
 }
