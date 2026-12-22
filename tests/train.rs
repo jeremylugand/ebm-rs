@@ -531,6 +531,146 @@ fn pairs_capture_an_interaction() {
     );
 }
 
+/// The largest intercept or term score, in absolute value.
+fn largest_score(model: &Ebm) -> f64 {
+    let scores = model.terms().flat_map(|t| t.scores());
+    let largest = |max: f64, s: &f64| {
+        assert!(s.is_finite(), "{s}");
+        max.max(s.abs())
+    };
+    model.intercept().iter().chain(scores).fold(0.0, largest)
+}
+
+/// Most bags have no training weight for a class whose rows weigh 0 but for
+/// one, so they start it from almost no probability. The final intercept
+/// still gives each class its share of the weight.
+#[test]
+fn a_class_with_little_weight_keeps_its_share() {
+    let n = 200;
+    let x: Vec<f64> = (0..n).map(|i| f64::from(i * 7919 % 101)).collect();
+    let weights: Vec<f64> = (0..n)
+        .map(|i| f64::from(u8::from(i % 20 != 0 || i == 0)))
+        .collect();
+    let total: f64 = weights.iter().sum();
+    for k in [2, 3] {
+        let last = k as i32 - 1;
+        let class = |i: i32| if i % 20 == 0 { last } else { i % last };
+        let y: Vec<ClassLabel> = (0..n).map(|i| ClassLabel::Int(class(i).into())).collect();
+        for seed in [1, 42] {
+            let columns = [Column::Numbers(&x)];
+            let model = EbmTrainer::classifier()
+                .random_state(seed)
+                .fit_weighted(&["x"], &columns, Target::Classes(&y), &weights)
+                .unwrap();
+            assert!(largest_score(&model) < 50.0, "{:?}", model.intercept());
+            let proba = model.predict_proba_batch(&columns).unwrap();
+            let (mut predicted, mut actual) = (vec![0.0; k], vec![0.0; k]);
+            for (i, &w) in (0..n).zip(&weights) {
+                actual[class(i) as usize] += w / total;
+                for c in 0..k {
+                    predicted[c] += proba[i as usize * k + c] * w / total;
+                }
+            }
+            for (p, a) in predicted.iter().zip(&actual) {
+                assert!((p - a).abs() < 1e-5, "{predicted:?} for {actual:?}");
+            }
+        }
+    }
+}
+
+/// Newton steps don't overshoot further and further with a high learning rate.
+#[test]
+fn a_high_learning_rate_does_not_diverge() {
+    let trainer = EbmTrainer::classifier()
+        .outer_bags(1)
+        .min_samples_leaf(1)
+        .validation_size(0.0);
+    let x = [0., 1., 1., 1., 2., 0., 1., 1.];
+    let y = [1, 1, 3, 0, 1, 2, 1, 1].map(ClassLabel::Int);
+    for rounds in [3, 11, 100] {
+        let model = trainer
+            .clone()
+            .max_rounds(rounds)
+            .learning_rate(1.0)
+            .fit(&["x"], &[Column::Numbers(&x)], Target::Classes(&y))
+            .unwrap();
+        let largest = largest_score(&model);
+        assert!(largest < 500.0, "{rounds} rounds: {largest}");
+    }
+
+    let mut rng = Lcg(61);
+    let mut below = |n: usize| (rng.next() * n as f64) as usize;
+    for i in 0..150 {
+        let k = 2 + i % 3;
+        let n = 8 + below(24);
+        let a: Vec<f64> = (0..n).map(|_| below(4) as f64).collect();
+        let b: Vec<f64> = (0..n).map(|_| below(4) as f64).collect();
+        let y: Vec<ClassLabel> = (0..n)
+            .map(|r| ClassLabel::Int(if r < k { r } else { below(k) } as i64))
+            .collect();
+        let model = trainer
+            .clone()
+            .interactions(i % 2)
+            .max_rounds(30)
+            .learning_rate(if i % 4 < 2 { 1.0 } else { 1.5 })
+            .fit(
+                &["a", "b"],
+                &[Column::Numbers(&a), Column::Numbers(&b)],
+                Target::Classes(&y),
+            )
+            .unwrap();
+        let largest = largest_score(&model);
+        assert!(largest < 500.0, "dataset {i}, {k} classes: {largest}");
+    }
+}
+
+/// Finite targets and weights whose sums or squares are not.
+#[test]
+fn overflows_are_errors() {
+    let x = [0., 1., 1., 1., 2., 0., 1., 1.];
+    let columns = [Column::Numbers(&x)];
+    let y = [1., 2., 3., 2., 1., 1., 3., 1.];
+    let classes = y.map(|y| ClassLabel::Int(y as i64));
+    let ones = [1.0; 8];
+    let regressor = EbmTrainer::regressor().max_rounds(10).min_samples_leaf(1);
+    let fit = |y: &[f64], w: &[f64]| {
+        let model = regressor.fit_weighted(&["x"], &columns, Target::Values(y), w)?;
+        Ok::<f64, Error>(largest_score(&model))
+    };
+    let message = |result: Result<f64, Error>| match result {
+        Err(Error::Training(message)) => message,
+        other => panic!("{other:?}"),
+    };
+    for largest in [f64::MAX, -f64::MAX, 1e160] {
+        let mut y = y;
+        y[2] = largest;
+        assert!(message(fit(&y, &ones)).contains("too large"), "{largest}");
+    }
+    for w in [1e308, 1e160] {
+        assert!(message(fit(&y, &[w; 8])).contains("too large"), "{w}");
+        let result = EbmTrainer::classifier()
+            .fit_weighted(&["x"], &columns, Target::Classes(&classes), &[w; 8])
+            .map(|model| largest_score(&model));
+        assert!(message(result).contains("too large"), "{w}");
+    }
+    // Large ones that don't overflow train the same model, scaled.
+    let largest = fit(&y, &ones).unwrap();
+    let scaled = fit(&y.map(|y| y * 1e100), &ones).unwrap() / 1e100;
+    assert!((scaled / largest - 1.0).abs() < 1e-9, "{scaled} {largest}");
+    let weighted = fit(&y, &[1e100; 8]).unwrap();
+    assert!((weighted / largest - 1.0).abs() < 1e-9, "{weighted}");
+
+    // Steps of more than twice the error grow it each time.
+    let result = regressor
+        .clone()
+        .learning_rate(3.0)
+        .max_rounds(2000)
+        .validation_size(0.0)
+        .fit(&["x"], &columns, Target::Values(&y))
+        .map(|model| largest_score(&model));
+    assert!(message(result).contains("learning_rate"));
+}
+
 /// Missing values and unknown categories that training never saw add
 /// nothing, in main effects and pairs, as in `interpret`.
 #[test]
