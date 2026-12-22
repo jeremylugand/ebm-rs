@@ -324,6 +324,9 @@ impl EbmTrainer {
             }
         };
 
+        let mut params = self.params.clone();
+        params.learning_rate *= objective.step_scale();
+
         // Binning; a second, coarser level for pairs.
         let cancel = self.cancel.as_deref();
         let n_pairs = self.n_pairs(columns.len());
@@ -377,7 +380,7 @@ impl EbmTrainer {
                     base: None,
                 };
                 let (tables, steps) =
-                    boost::boost_bag(&data, &self.params, &roles, &mains, &init, &mut rng)?;
+                    boost::boost_bag(&data, &params, &roles, &mains, &init, &mut rng)?;
                 let strengths = if candidates.is_empty() {
                     Vec::new()
                 } else {
@@ -385,7 +388,7 @@ impl EbmTrainer {
                         intercept: &intercept,
                         base: Some((&mains, &tables)),
                     };
-                    boost::pair_strengths(&data, &self.params, &roles, &candidates, &init)?
+                    boost::pair_strengths(&data, &params, &roles, &candidates, &init)?
                 };
                 Ok(Bag {
                     roles,
@@ -418,7 +421,6 @@ impl EbmTrainer {
                 weights: sample_weight,
                 cancel,
             };
-            let mut params = self.params.clone();
             params.smoothing_rounds = self.interaction_smoothing_rounds;
             let terms: Vec<Vec<usize>> = pairs.iter().map(|p| p.to_vec()).collect();
             let pair_tables = map_bags(bags.len(), |i| {
@@ -892,7 +894,8 @@ const MAX_INTERCEPT_STEP: f64 = 1.0;
 
 /// How much to add to `intercept` to best fit every row, given the terms'
 /// scores of each row: the mean residual for RMSE; for log loss, 100 Newton
-/// steps of size 0.25, as `interpret`'s final intercept rounds.
+/// steps of size 0.25 (see [`Objective::step_scale`]), as `interpret`'s final
+/// intercept rounds.
 fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Result<Vec<f64>> {
     let k = intercept.len();
     let n = data.n_rows();
@@ -906,6 +909,7 @@ fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Resu
             Ok(vec![sum / total])
         }
         Labels::Classes(y) => {
+            let step_size = 0.25 * data.objective.step_scale();
             let mut change = vec![0.0; k];
             let mut s = vec![0.0; k];
             let mut p = vec![0.0; k];
@@ -934,7 +938,7 @@ fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Resu
                     // The hessian can be zero with rows left to fit, when
                     // all scores are far off: step by the most then.
                     if g[c] != 0.0 {
-                        let step = 0.25 * g[c] / h[c];
+                        let step = step_size * g[c] / h[c];
                         change[c] -= step.clamp(-MAX_INTERCEPT_STEP, MAX_INTERCEPT_STEP);
                     }
                 }
