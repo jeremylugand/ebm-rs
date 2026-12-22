@@ -29,7 +29,7 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 | Pairs kept | `interactions="3x"` (classifiers) or `"5x"` (regressors) times the number of features | same |
 | Pair binning | second level, `max_interaction_bins=64`; nominal features keep their categories | same; the second level is kept only for features in a pair |
 | Pair boosting | from each bag's main effects, `interaction_smoothing_rounds` (75, or 100 for regression), same schedule and early stopping, trees of up to 4 leaves (a cut on one feature, then a cut of each side on the other) | same; the missing bin is an ordinary bin at the low end |
-| After boosting | center terms on bin weights, average bags, refit the intercept | same (pairs are centered, not purified, as with interpret's default `purify_result=False`) |
+| After boosting | center terms on bin weights, zero the missing and unknown bins without training weight, average bags, refit the intercept | same (pairs are centered, not purified, as with interpret's default `purify_result=False`) |
 | Term order | mains, then pairs sorted by feature index | same |
 
 ## Accuracy and speed against interpret
