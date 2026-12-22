@@ -270,8 +270,9 @@ def test_one_pair_tree_matches_interpret(task: str) -> None:
         ).fit(X, y)
         assert ours.term_features_[2] == (0, 1)
         got, expected = ours.term_scores(2), reference.term_scores_[2]
-        np.testing.assert_allclose(got, expected, atol=1e-9, err_msg=f"seed {seed}")
-        trees += bool(np.abs(expected).max() > 1e-9)
+        # On x86, interpret sums in single precision (AVX): it's off by about 1e-7.
+        np.testing.assert_allclose(got, expected, atol=1e-5, err_msg=f"seed {seed}")
+        trees += bool(np.abs(expected).max() > 1e-5)
     assert 0 < trees < 20  # both cases: a tree, and none allowed
 
 
