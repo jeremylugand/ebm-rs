@@ -17,14 +17,14 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 
 | Step | interpret | ebm-rs |
 | --- | --- | --- |
-| Continuous binning | quantile, `max_bins=1024` | quantile, cuts between distinct values; a value is never split |
+| Continuous binning | quantile, `max_bins=1024`, the missing and unknown bins included | same count; cuts between distinct values; a value is never split |
 | Feature types | numbers, and text when all of it spells numbers, are continuous; other text and categoricals nominal (ordered categoricals ordinal) | same, except that ordered categoricals are nominal |
 | Nominal binning | one bin per category | one bin per category, spelled as interpret spells them |
 | Bags | 14 outer bags, 15% validation, stratified | same |
 | Initial score | mean, or log of class frequencies | same |
-| Schedule | cyclic smoothing rounds with random splits (75, or 500 for regression), then greedy steps (`greedy_ratio=10`) on the term of largest gain | same state machine, same heap ordering |
-| Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` (for each class), steps times (K − 1) / K with K classes (3 or more) | same, but one step moves log odds by at most 10: interpret's scores can overflow with a learning rate near 1 and three classes or more |
-| Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), or at random at each step with 3 classes or more; rare ones grouped (`min_cat_samples=10`), gain scaled by 5 | same order; the group of rare categories is always at the end of it, and missing values are a leaf of their own instead of a category |
+| Schedule | cyclic smoothing rounds with random splits (75, or 500 for regression), then greedy steps (`greedy_ratio=10`) on the term of largest gain. Random splits ignore `min_samples_leaf`, `min_hessian` and `min_cat_samples` | same state machine, same heap ordering; random splits keep `min_hessian`, and try the categories in random order |
+| Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` (for each class), steps times (K − 1) / K with K classes (3 or more); `max_delta_step`, when set, counts in the gains too | same, but one step moves log odds by at most 10: interpret's scores can overflow with a learning rate near 1 and three classes or more |
+| Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), or at random at each step with 3 classes or more; rare ones grouped (`min_cat_samples=10`) at whichever end of the order is best, gain scaled by 5 | same, except that missing values are a leaf of their own instead of a category |
 | Early stopping | window of `100 × n_terms` steps, relative tolerance 1e-5, best model kept | same |
 | Pair ranking | FAST on each bag's training rows at its main effects' scores: best cross split (one cut per feature) of every pair; pairs ranked per bag, ranks averaged | same |
 | Pairs kept | `interactions="3x"` (classifiers) or `"5x"` (regressors) times the number of features | same |
@@ -38,36 +38,35 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 `scripts/compare_training.py`, interpret 0.7.8, default settings (14 outer
 bags), every core (Apple M5, 10 cores: 4 performance and 6 efficiency). Each
 dataset is split 80/20; both train on the same 80% and are scored on the same
-20%. Times are training alone, one run. Those of the main effects only
-predate the latest speedup
-([#18](https://github.com/jeremylugand/ebm-rs/pull/18)), which made adult
-and the 100,000-row synthetic set 1.3× to 1.5× faster.
+20%. Times are training alone, one run. Those of synthetic data with main
+effects only predate a speedup
+([#18](https://github.com/jeremylugand/ebm-rs/pull/18)) of 1.3× to 1.5× at
+100,000 rows.
 
 ### With pairs (the defaults: `interactions="3x"` or `"5x"`)
 
 | dataset | metric | interpret | ebm-rs |
 |---|---|---:|---:|
-| breast_cancer (455 rows, 30 features) | AUC | 0.9931 | 0.9927 |
+| breast_cancer (455 rows, 30 features) | AUC | 0.9931 | 0.9921 |
 | wine (142 rows, 13 features) | accuracy | 1.0 | 1.0 |
-| diabetes (353 rows, 10 features) | RMSE | 59.26 | 58.50 |
-| california (16,512 rows, 8 features) | RMSE | 0.4508 | 0.4504 |
+| diabetes (353 rows, 10 features) | RMSE | 59.26 | 58.54 |
+| california (16,512 rows, 8 features) | RMSE | 0.4508 | 0.4513 |
 | adult (39,073 rows, 14 features) | AUC | 0.9288 | 0.9289 |
 
 | dataset | interpret | ebm-rs | ebm-rs vs interpret |
 |---|---:|---:|---|
-| breast_cancer | 6.40 s | 2.98 s | 2.1× faster |
-| wine | 3.95 s | 12.3 s | 3.1× slower |
-| diabetes | 3.13 s | 1.55 s | 2.0× faster |
-| california | 22.5 s | 12.6 s | 1.8× faster |
-| adult | 157 s | 61 s | 2.6× faster |
+| breast_cancer | 6.88 s | 2.17 s | 3.2× faster |
+| wine | 2.74 s | 2.26 s | 1.2× faster |
+| diabetes | 3.27 s | 1.38 s | 2.4× faster |
+| california | 22.9 s | 12.7 s | 1.8× faster |
+| adult | 157 s | 64 s | 2.5× faster |
 
-On this split of wine, one bag is slow to stop early. When the classes are
-almost separable, tiny gains can go on up to `max_rounds`, in interpret too:
-over 32 splits of wine and iris, for 5 bags of 448 with ebm-rs and 4 with
-interpret.
+When the classes are almost separable, tiny gains can go on up to
+`max_rounds`, in interpret too: a few splits of wine take several times longer
+to train than this one, because one bag is slow to stop early.
 
 The pairs' 2D split search tries every tree of three leaves on tables
-of up to 66 × 66 bins, at every step; it skips cuts that repeat the previous
+of up to 64 × 64 bins, at every step; it skips cuts that repeat the previous
 one (empty rows of the table) and has a scalar version for one score per
 row, both checked against a brute-force search.
 
@@ -77,19 +76,19 @@ row, both checked against a brute-force search.
 |---|---|---:|---:|
 | breast_cancer (455 rows, 30 features) | AUC | 0.9917 | 0.9904 |
 | wine (142 rows, 13 features) | log loss | 0.0043 | 0.0043 |
-| diabetes (353 rows, 10 features) | RMSE | 59.09 | 58.20 |
-| california (16,512 rows, 8 features) | RMSE | 0.5511 | 0.5512 |
+| diabetes (353 rows, 10 features) | RMSE | 59.09 | 58.29 |
+| california (16,512 rows, 8 features) | RMSE | 0.5511 | 0.5510 |
 | adult (39,073 rows, 14 features) | AUC | 0.9279 | 0.9279 |
 
 Times: the median of 3 runs (`--repeat 3`), one run for adult.
 
 | dataset | interpret | ebm-rs | ebm-rs vs interpret |
 |---|---:|---:|---|
-| breast_cancer | 0.49 s | 0.16 s | 3.1× faster |
-| wine | 0.17 s | 0.08 s | 2.1× faster |
-| diabetes | 0.15 s | 0.05 s | 3.0× faster |
-| california | 3.39 s | 3.38 s | the same |
-| adult | 141 s | 81 s | 1.7× faster |
+| breast_cancer | 0.56 s | 0.13 s | 4.3× faster |
+| wine | 0.20 s | 0.08 s | 2.5× faster |
+| diabetes | 0.20 s | 0.06 s | 3.4× faster |
+| california | 4.51 s | 4.86 s | 1.1× slower |
+| adult | 166 s | 68 s | 2.4× faster |
 
 ### Synthetic data
 

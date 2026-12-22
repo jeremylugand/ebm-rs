@@ -163,7 +163,8 @@ impl EbmTrainer {
     }
 
     setters! {
-        /// Most bins per continuous feature (default 1024).
+        /// Most bins per continuous feature, including those of missing and
+        /// unknown values (default 1024).
         max_bins: usize => max_bins;
         /// Rows held out of each bag for early stopping: a fraction below 1,
         /// or a number of rows from 1 up (default 0.15). 0 turns early
@@ -193,7 +194,8 @@ impl EbmTrainer {
         /// Smallest relative improvement counted by early stopping (default
         /// 1e-5). Negative values boost on past the best validation metric.
         early_stopping_tolerance: f64 => params.early_stopping_tolerance;
-        /// Fewest training rows on each side of a split (default 4).
+        /// Fewest training rows on each side of a split (default 4). The
+        /// random splits of the smoothing rounds ignore it.
         min_samples_leaf: usize => params.min_samples_leaf;
         /// Smallest hessian sum on each side of a split (default 1e-4 for
         /// classifiers, 0 for regressors).
@@ -207,11 +209,13 @@ impl EbmTrainer {
         /// next term to boost (default 5).
         gain_scale: f64 => params.gain_scale;
         /// Fewest rows for a category to be split on its own; rarer
-        /// categories are grouped (default 10).
+        /// categories are grouped (default 10), except in the smoothing
+        /// rounds.
         min_cat_samples: usize => params.min_cat_samples;
         /// Smoothing of the gradient ratio that orders categories (default 10).
         cat_smooth: f64 => params.cat_smooth;
-        /// Most bins per continuous feature in pairs (default 64).
+        /// Most bins per continuous feature in pairs, counted like
+        /// [`max_bins`](Self::max_bins) (default 64).
         max_interaction_bins: usize => max_interaction_bins;
         /// Rounds of random splits when boosting pairs (default 75 for
         /// classifiers, 100 for regressors).
@@ -462,7 +466,7 @@ impl EbmTrainer {
         sample_weight: &[f64],
     ) -> Result<()> {
         let err = |msg: String| Err(Error::Training(msg));
-        let n_rows = sample_weight.len();
+        let n_rows = columns.first().map_or(target_len(target), Column::len);
         if feature_names.len() != columns.len() {
             return err(format!(
                 "{} feature names for {} columns",
@@ -478,7 +482,7 @@ impl EbmTrainer {
         for (i, column) in columns.iter().enumerate() {
             if column.len() != n_rows {
                 return err(format!(
-                    "column {i} has {} rows, but there are {n_rows} weights",
+                    "column {i} has {} rows, but column 0 has {n_rows}",
                     column.len()
                 ));
             }
@@ -497,8 +501,14 @@ impl EbmTrainer {
         }
         if target_len(target) != n_rows {
             return err(format!(
-                "the target has {} rows, but there are {n_rows} weights",
+                "the target has {} rows, but the columns have {n_rows}",
                 target_len(target)
+            ));
+        }
+        if sample_weight.len() != n_rows {
+            return err(format!(
+                "there are {} sample weights for {n_rows} rows",
+                sample_weight.len()
             ));
         }
         if n_rows == 0 {
@@ -528,11 +538,16 @@ impl EbmTrainer {
         if self.outer_bags == 0 {
             return err("outer_bags must be at least 1".into());
         }
-        if self.max_bins < 2 {
-            return err("max_bins must be at least 2".into());
-        }
-        if self.max_interaction_bins < 2 {
-            return err("max_interaction_bins must be at least 2".into());
+        for (name, bins) in [
+            ("max_bins", self.max_bins),
+            ("max_interaction_bins", self.max_interaction_bins),
+        ] {
+            if bins < 3 {
+                return err(format!(
+                    "{name} must be at least 3 (missing values, unknown values \
+                     and the others), got {bins}"
+                ));
+            }
         }
         if let Interactions::PerFeature(x) = self.interactions
             && (x.is_nan() || x < 0.0)

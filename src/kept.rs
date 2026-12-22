@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::Value as Json;
 
@@ -62,6 +62,15 @@ impl Integers {
             Integers::None => false,
             Integers::All => true,
             Integers::Some(each) => each[i],
+        }
+    }
+
+    /// Whether all are integers, if they are all the same.
+    fn same(&self) -> Option<bool> {
+        match self {
+            Integers::None => Some(false),
+            Integers::All => Some(true),
+            Integers::Some(_) => None,
         }
     }
 
@@ -221,6 +230,24 @@ enum Entries {
 }
 
 impl Entries {
+    fn new() -> Self {
+        Entries::Table(Table {
+            shape: vec![0],
+            values: Vec::new(),
+            integers: Integers::None,
+        })
+    }
+
+    fn finish(self) -> Kept {
+        match self {
+            Entries::Table(mut table) => {
+                table.values.shrink_to_fit();
+                Kept::Table(Box::new(table))
+            }
+            Entries::List(list) => Kept::List(list),
+        }
+    }
+
     fn push(&mut self, entry: Kept) {
         let table = match self {
             Entries::List(list) => return list.push(entry),
@@ -262,71 +289,146 @@ const MAX_EXACT: u64 = 1 << 53;
 
 impl<'de> Deserialize<'de> for Kept {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Kept;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON value")
-            }
-            fn visit_bool<E>(self, v: bool) -> Result<Kept, E> {
-                Ok(Kept::Other(v.into()))
-            }
-            fn visit_unit<E>(self) -> Result<Kept, E> {
-                Ok(Kept::Other(Json::Null))
-            }
-            fn visit_f64<E>(self, v: f64) -> Result<Kept, E> {
-                Ok(Kept::float(v))
-            }
-            fn visit_i64<E>(self, v: i64) -> Result<Kept, E> {
-                Ok(if v.unsigned_abs() <= MAX_EXACT {
-                    Kept::Number(Number {
-                        value: v as f64,
-                        integer: true,
-                    })
-                } else {
-                    Kept::Other(v.into())
-                })
-            }
-            fn visit_u64<E>(self, v: u64) -> Result<Kept, E> {
-                Ok(if v <= MAX_EXACT {
-                    Kept::Number(Number {
-                        value: v as f64,
-                        integer: true,
-                    })
-                } else {
-                    Kept::Other(v.into())
-                })
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Kept, E> {
-                Ok(match v {
-                    "nan" => Kept::float(f64::NAN),
-                    "+inf" => Kept::float(f64::INFINITY),
-                    "-inf" => Kept::float(f64::NEG_INFINITY),
-                    _ => Kept::Other(v.into()),
-                })
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Kept, A::Error> {
-                let mut entries = Entries::Table(Table {
-                    shape: vec![0],
-                    values: Vec::new(),
-                    integers: Integers::None,
-                });
-                while let Some(entry) = seq.next_element()? {
-                    entries.push(entry);
+        d.deserialize_any(AnyValue)
+    }
+}
+
+struct AnyValue;
+
+impl<'de> Visitor<'de> for AnyValue {
+    type Value = Kept;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Kept, E> {
+        Ok(Kept::Other(v.into()))
+    }
+    fn visit_unit<E>(self) -> Result<Kept, E> {
+        Ok(Kept::Other(Json::Null))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Kept, E> {
+        Ok(Kept::float(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Kept, E> {
+        Ok(if v.unsigned_abs() <= MAX_EXACT {
+            Kept::Number(Number {
+                value: v as f64,
+                integer: true,
+            })
+        } else {
+            Kept::Other(v.into())
+        })
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Kept, E> {
+        Ok(if v <= MAX_EXACT {
+            Kept::Number(Number {
+                value: v as f64,
+                integer: true,
+            })
+        } else {
+            Kept::Other(v.into())
+        })
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Kept, E> {
+        Ok(match v {
+            "nan" => Kept::float(f64::NAN),
+            "+inf" => Kept::float(f64::INFINITY),
+            "-inf" => Kept::float(f64::NEG_INFINITY),
+            _ => Kept::Other(v.into()),
+        })
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Kept, A::Error> {
+        let mut entries = Entries::new();
+        while seq.next_element_seed(Next(&mut entries))?.is_some() {}
+        Ok(entries.finish())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Kept, A::Error> {
+        Json::deserialize(MapAccessDeserializer::new(map)).map(Kept::Other)
+    }
+}
+
+/// The next entry of an array, read into it.
+struct Next<'a>(&'a mut Entries);
+
+impl<'de> DeserializeSeed<'de> for Next<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        match self.0 {
+            // Most of a table is rows of a few numbers (one per class): read
+            // them in place, not each into a table of its own.
+            Entries::Table(table) if table.shape.len() == 2 && table.integers.same().is_some() => {
+                if let Some(entry) = d.deserialize_any(Row(table))? {
+                    self.0.push(entry);
                 }
-                Ok(match entries {
-                    Entries::Table(mut table) => {
-                        table.values.shrink_to_fit();
-                        Kept::Table(Box::new(table))
-                    }
-                    Entries::List(list) => Kept::List(list),
-                })
             }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Kept, A::Error> {
-                Json::deserialize(MapAccessDeserializer::new(map)).map(Kept::Other)
-            }
+            entries => entries.push(Kept::deserialize(d)?),
         }
-        d.deserialize_any(V)
+        Ok(())
+    }
+}
+
+/// The next row of a table of two axes, whose numbers are all integers or all
+/// floats. Gives the entry back when it isn't a row like the others.
+struct Row<'a>(&'a mut Table);
+
+impl<'de> Visitor<'de> for Row<'_> {
+    type Value = Option<Kept>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        AnyValue.expecting(f)
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        AnyValue.visit_bool(v).map(Some)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        AnyValue.visit_unit().map(Some)
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        AnyValue.visit_f64(v).map(Some)
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        AnyValue.visit_i64(v).map(Some)
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        AnyValue.visit_u64(v).map(Some)
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        AnyValue.visit_str(v).map(Some)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        AnyValue.visit_map(map).map(Some)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let table = self.0;
+        let start = table.values.len();
+        let same = table.integers.same();
+        let other = loop {
+            match seq.next_element()? {
+                Some(Kept::Number(number)) if Some(number.integer) == same => {
+                    table.values.push(number.value);
+                }
+                other => break other,
+            }
+        };
+        let n = table.values.len() - start;
+        if other.is_none() && n == table.shape[1] {
+            table.shape[0] += 1;
+            return Ok(None);
+        }
+        // An entry of its own after all.
+        let mut entries = Entries::Table(Table {
+            shape: vec![n],
+            values: table.values.split_off(start),
+            integers: if n == 0 {
+                Integers::None
+            } else {
+                table.integers.clone()
+            },
+        });
+        if let Some(entry) = other {
+            entries.push(entry);
+            while seq.next_element_seed(Next(&mut entries))?.is_some() {}
+        }
+        Ok(Some(entries.finish()))
     }
 }
 
@@ -418,6 +520,18 @@ mod tests {
             "null",
             "true",
             "\"text\"",
+            // Rows unlike the ones before.
+            "[[1.0,2.0],[3.0,4.0],[5.0]]",
+            "[[1.0,2.0],[3.0,4.0,5.0],[6.0,7.0]]",
+            "[[1.0,2.0],[],[3.0,4.0]]",
+            "[[],[],[1.0]]",
+            "[[1.0,2.0],[3.0,4],[5,6]]",
+            "[[1,2],[3,4.0],[5,6]]",
+            "[[1.0,2.0],[3.0,null],[5.0,6.0]]",
+            "[[1.0,2.0],[3.0,[4.0]],[5.0,6.0]]",
+            "[[1.0,2.0],[\"nan\",\"text\"],[\"+inf\",6.0]]",
+            "[[1.0,2.0],{\"a\":[[1,2],[3]]},5.0,[6.0,7.0]]",
+            "[[[1.0,2.0],[3.0,4.0]],[[5.0,6.0],[7.0]]]",
             "[]",
             "[[],[]]",
             "[[[]]]",

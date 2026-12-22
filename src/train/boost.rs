@@ -295,6 +295,34 @@ pub(crate) type BaseTerms<'a> = (&'a [Vec<usize>], &'a [Vec<f64>]);
 /// side on the other feature, and the leaves' score.
 type PairTree = (usize, usize, Option<usize>, Option<usize>, f64);
 
+/// A cut of a main effect: the number of groups on its low side, and whether
+/// the rare categories are on that side too.
+type Cut = (usize, bool);
+
+impl Params {
+    fn gain(&self) -> Gain {
+        Gain {
+            lambda: self.reg_lambda,
+            max_step: if self.max_delta_step > 0.0 {
+                self.max_delta_step
+            } else {
+                f64::INFINITY
+            },
+        }
+    }
+
+    /// Fewest rows on each side of a split. As in `interpret`, the random
+    /// splits of the smoothing rounds only need one: with a high limit, most
+    /// of a feature could never be split.
+    fn min_leaf(&self, random: bool) -> usize {
+        if random {
+            1
+        } else {
+            self.min_samples_leaf.max(1)
+        }
+    }
+}
+
 /// The smallest hessian of a leaf over the scores. `min_hessian` applies to
 /// every class, as in `interpret`: on their sum, a leaf where one class is
 /// settled would keep pushing its score away for the sake of the others.
@@ -724,20 +752,10 @@ impl Leaf {
         smallest(&self.h)
     }
 
-    /// The loss decrease this leaf would bring on its own: `sum G² / (H + λ)`.
+    /// The loss decrease this leaf would bring on its own.
     #[inline(always)]
-    fn score(&self, lambda: f64) -> f64 {
-        self.g
-            .iter()
-            .zip(&self.h)
-            .map(|(&g, &h)| {
-                if h + lambda > 0.0 {
-                    g * g / (h + lambda)
-                } else {
-                    0.0
-                }
-            })
-            .sum()
+    fn score(&self, gain: Gain) -> f64 {
+        gain.sum(&self.g, &self.h)
     }
 
     /// The leaf's update: a Newton step, times the learning rate, no larger
@@ -755,6 +773,38 @@ impl Leaf {
                 (v * p.learning_rate).clamp(-max_update, max_update)
             })
             .collect()
+    }
+}
+
+/// The loss decrease a leaf brings on its own, which is what splits are
+/// compared by.
+#[derive(Clone, Copy)]
+struct Gain {
+    lambda: f64,
+    /// The largest step (`max_delta_step`), infinite without a limit.
+    max_step: f64,
+}
+
+impl Gain {
+    /// For one score: `G² / (H + λ)`, or less when the step is limited.
+    #[inline(always)]
+    fn of(self, g: f64, h: f64) -> f64 {
+        let d = h + self.lambda;
+        if d > 0.0 {
+            if self.max_step == f64::INFINITY || g.abs() <= self.max_step * d {
+                g * g / d
+            } else {
+                self.max_step * (2.0 * g.abs() - self.max_step * d)
+            }
+        } else {
+            0.0
+        }
+    }
+
+    /// Over the scores.
+    #[inline(always)]
+    fn sum(self, g: &[f64], h: &[f64]) -> f64 {
+        g.iter().zip(h).map(|(&g, &h)| self.of(g, h)).sum()
     }
 }
 
@@ -1009,17 +1059,21 @@ impl<'a> Booster<'a> {
         // The bins to split, as groups in split order: every interval for a
         // continuous feature; for a nominal one, the categories seen often
         // enough, ordered by their mean gradient (at random with several
-        // classes), then the rare ones together.
+        // classes), then the rare ones together. Random splits take every
+        // category on its own.
         // A group is a range of `order`, which lists bins.
         let mut order: Vec<usize> = Vec::with_capacity(n_bins);
         let mut groups: Vec<(usize, usize)> = Vec::with_capacity(n_bins);
         let mut stats: Vec<Leaf> = Vec::new();
+        // The group of rare categories, if any: the last one.
+        let mut rare_group = None;
         if nominal {
+            let min_cat_samples = if random { 1 } else { p.min_cat_samples.max(1) };
             let mut frequent: Vec<usize> = Vec::new();
             let mut rare: Vec<usize> = Vec::new();
             for (b, &count) in hist.count.iter().enumerate().take(n_bins - 1).skip(1) {
                 let count = count as usize;
-                if count >= p.min_cat_samples.max(1) {
+                if count >= min_cat_samples {
                     frequent.push(b);
                 } else if count > 0 {
                     rare.push(b);
@@ -1046,6 +1100,7 @@ impl<'a> Booster<'a> {
                 for &b in &rare {
                     leaf.add_bin(hist, b);
                 }
+                rare_group = Some(groups.len());
                 groups.push((order.len(), order.len() + rare.len()));
                 order.extend(rare);
                 stats.push(leaf);
@@ -1067,15 +1122,15 @@ impl<'a> Booster<'a> {
         for i in 0..groups.len() {
             group_add(&mut total, i);
         }
-        let min_leaf = p.min_samples_leaf.max(1);
+        let min_leaf = p.min_leaf(random);
 
         // Candidate splits: after group `i`, for each valid `i`. Random
         // splits pick among all of them; otherwise keep the best, the first
         // one on ties.
-        let lambda = p.reg_lambda;
-        let mut best: Option<(usize, f64)> = None;
-        let mut valid: Vec<(usize, f64)> = Vec::new();
-        let mut consider = |at: usize, score: f64| {
+        let gain_of = p.gain();
+        let mut best: Option<(Cut, f64)> = None;
+        let mut valid: Vec<(Cut, f64)> = Vec::new();
+        let mut consider = |at: Cut, score: f64| {
             if random {
                 valid.push((at, score));
             } else if best.is_none_or(|(_, s)| score.total_cmp(&s) == Ordering::Greater) {
@@ -1086,13 +1141,6 @@ impl<'a> Booster<'a> {
         if k == 1 && stats.is_empty() {
             // One score, groups are the bins in order: plain running sums,
             // the same arithmetic as the general case below.
-            let leaf_score = |g: f64, h: f64| {
-                if h + lambda > 0.0 {
-                    g * g / (h + lambda)
-                } else {
-                    0.0
-                }
-            };
             let (tg, th, tc) = (total.g[0], total.h[0], total.count);
             let (mut lg, mut lh, mut lc) = (0.0, 0.0, 0);
             for (i, &b) in order
@@ -1111,24 +1159,40 @@ impl<'a> Booster<'a> {
                 }
                 let (rg, rh) = (tg - lg, th - lh);
                 if lh >= p.min_hessian && rh >= p.min_hessian {
-                    consider(i + 1, leaf_score(lg, lh) + leaf_score(rg, rh));
+                    consider((i + 1, false), gain_of.of(lg, lh) + gain_of.of(rg, rh));
                 }
             }
         } else {
-            let mut prefix = Leaf::new(k);
-            for i in 0..groups.len().saturating_sub(1) {
-                group_add(&mut prefix, i);
-                if prefix.count < min_leaf {
-                    continue;
+            // The rare categories go with the last ones, then with the first
+            // ones: never alone on a side, as in `interpret`.
+            let ends: &[bool] = if rare_group.is_some() {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            let n_single = rare_group.unwrap_or(groups.len());
+            for &rare_first in ends {
+                let mut prefix = Leaf::new(k);
+                if rare_first {
+                    group_add(&mut prefix, n_single);
                 }
-                if total.count - prefix.count < min_leaf {
-                    break;
-                }
-                total.sub_into(&prefix, &mut right);
-                if prefix.smallest_hessian() >= p.min_hessian
-                    && right.smallest_hessian() >= p.min_hessian
-                {
-                    consider(i + 1, prefix.score(lambda) + right.score(lambda));
+                for i in 0..n_single.saturating_sub(1) {
+                    group_add(&mut prefix, i);
+                    if prefix.count < min_leaf {
+                        continue;
+                    }
+                    if total.count - prefix.count < min_leaf {
+                        break;
+                    }
+                    total.sub_into(&prefix, &mut right);
+                    if prefix.smallest_hessian() >= p.min_hessian
+                        && right.smallest_hessian() >= p.min_hessian
+                    {
+                        consider(
+                            (i + 1, rare_first),
+                            prefix.score(gain_of) + right.score(gain_of),
+                        );
+                    }
                 }
             }
         }
@@ -1146,20 +1210,24 @@ impl<'a> Booster<'a> {
         };
         let mut leaves_score = 0.0;
         match split {
-            Some((at, score)) => {
+            Some(((at, rare_first), score)) => {
                 let mut left = Leaf::new(k);
-                for i in 0..at {
+                let rare = rare_group.filter(|_| rare_first);
+                for i in (0..at).chain(rare) {
                     group_add(&mut left, i);
                 }
                 total.sub_into(&left, &mut right);
                 let mid = groups[at].0;
-                set(0, mid, &left.values(p, max_update));
-                set(mid, order.len(), &right.values(p, max_update));
+                let end = rare.map_or(order.len(), |i| groups[i].0);
+                let left = left.values(p, max_update);
+                set(0, mid, &left);
+                set(mid, end, &right.values(p, max_update));
+                set(end, order.len(), &left);
                 leaves_score += score;
             }
             None if total.count > 0 && total.smallest_hessian() >= p.min_hessian => {
                 set(0, order.len(), &total.values(p, max_update));
-                leaves_score += total.score(p.reg_lambda);
+                leaves_score += total.score(gain_of);
             }
             None => {}
         }
@@ -1172,10 +1240,10 @@ impl<'a> Booster<'a> {
         let mut parent = total;
         if missing.count > 0 && missing.smallest_hessian() >= p.min_hessian {
             update[..k].copy_from_slice(&missing.values(p, max_update));
-            leaves_score += missing.score(p.reg_lambda);
+            leaves_score += missing.score(gain_of);
             parent.add(&missing);
         }
-        let gain = (leaves_score - parent.score(p.reg_lambda)).max(0.0);
+        let gain = (leaves_score - parent.score(gain_of)).max(0.0);
         (update, gain)
     }
 
@@ -1191,21 +1259,10 @@ impl<'a> Booster<'a> {
         let p = self.params;
         let max_update = self.objective.max_update();
         let (g, h, count) = (&self.hist.g[..], &self.hist.h[..], &self.hist.count[..]);
-        let (lambda, min_hessian) = (p.reg_lambda, p.min_hessian);
-        let min_leaf = p.min_samples_leaf.max(1);
-        // The same arithmetic as `Leaf::score`.
-        let score_of = |g: &[f64], h: &[f64]| -> f64 {
-            g.iter()
-                .zip(h)
-                .map(|(&g, &h)| {
-                    if h + lambda > 0.0 {
-                        g * g / (h + lambda)
-                    } else {
-                        0.0
-                    }
-                })
-                .sum()
-        };
+        let min_hessian = p.min_hessian;
+        let min_leaf = p.min_leaf(random);
+        let gain_of = p.gain();
+        let score_of = |g: &[f64], h: &[f64]| gain_of.sum(g, h);
         let n = n1 * n2;
         let (mut tg, mut th, mut tc) = (vec![0.0; k], vec![0.0; k], 0usize);
         for c in 0..n {
@@ -1503,15 +1560,10 @@ impl<'a> Booster<'a> {
         let p = self.params;
         let max_update = self.objective.max_update();
         let (g, h, count) = (&self.hist.g[..], &self.hist.h[..], &self.hist.count[..]);
-        let (lambda, min_hessian) = (p.reg_lambda, p.min_hessian);
-        let min_leaf = p.min_samples_leaf.max(1);
-        let leaf_score = |g: f64, h: f64| {
-            if h + lambda > 0.0 {
-                g * g / (h + lambda)
-            } else {
-                0.0
-            }
-        };
+        let min_hessian = p.min_hessian;
+        let min_leaf = p.min_leaf(random);
+        let gain_of = p.gain();
+        let leaf_score = |g: f64, h: f64| gain_of.of(g, h);
         let n = n1 * n2;
         let (mut tg, mut th, mut tc) = (0.0, 0.0, 0usize);
         for c in 0..n {
@@ -2016,7 +2068,8 @@ pub(crate) fn pair_strengths(
     drop(rows);
 
     let p = params;
-    let min_leaf = p.min_samples_leaf.max(1);
+    let min_leaf = p.min_leaf(false);
+    let gain_of = p.gain();
     let mut hist = Histogram::default();
     let mut prefix = Histogram::default();
     pairs
@@ -2070,7 +2123,7 @@ pub(crate) fn pair_strengths(
             };
             let mut total = Leaf::new(k);
             sums(n1 * m + n2, &mut total);
-            let parent = total.score(p.reg_lambda);
+            let parent = total.score(gain_of);
             let (mut ll, mut low, mut left) = (Leaf::new(k), Leaf::new(k), Leaf::new(k));
             let (mut lh, mut hl, mut hh, mut tmp) =
                 (Leaf::new(k), Leaf::new(k), Leaf::new(k), Leaf::new(k));
@@ -2090,10 +2143,10 @@ pub(crate) fn pair_strengths(
                     total.sub_into(&low, &mut tmp);
                     tmp.sub_into(&hl, &mut hh);
                     if ok(&ll) && ok(&lh) && ok(&hl) && ok(&hh) {
-                        let score = ll.score(p.reg_lambda)
-                            + lh.score(p.reg_lambda)
-                            + hl.score(p.reg_lambda)
-                            + hh.score(p.reg_lambda);
+                        let score = ll.score(gain_of)
+                            + lh.score(gain_of)
+                            + hl.score(gain_of)
+                            + hh.score(gain_of);
                         best = best.max(score - parent);
                     }
                 }
@@ -2218,7 +2271,7 @@ mod tests {
                         }
                     };
                     if used(0, jl) && used(1, jh) {
-                        let score: f64 = leaves.iter().map(|l| l.score(p.reg_lambda)).sum();
+                        let score: f64 = leaves.iter().map(|l| l.score(p.gain())).sum();
                         best = Some(best.map_or(score, |b: f64| b.max(score)));
                     }
                 }
@@ -2264,7 +2317,7 @@ mod tests {
                 for c in 0..n1 * n2 {
                     total.add_bin(&booster.hist, c);
                 }
-                total.score(p.reg_lambda)
+                total.score(p.gain())
             };
             let best = brute_force(&booster.hist, k, n1, n2, &p).expect("a valid tree");
             assert!(

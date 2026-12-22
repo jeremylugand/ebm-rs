@@ -295,6 +295,94 @@ def test_one_step_matches_interpret(task: str, min_hessian: float) -> None:
     assert 0 < trees < 20  # both cases: a tree, and none allowed
 
 
+ONE_STEP: dict[str, Any] = {
+    "outer_bags": 1,
+    "validation_size": 0,
+    "max_rounds": 1,
+    "greedy_ratio": 0,
+    "smoothing_rounds": 0,
+    "interaction_smoothing_rounds": 0,
+    "learning_rate": 0.5,
+    "random_state": 0,
+}
+
+
+@pytest.mark.parametrize("max_delta_step", [0.05, 0.3])
+@pytest.mark.parametrize("task", ["binary", "multiclass", "regression"])
+def test_max_delta_step_picks_interpret_cuts(task: str, max_delta_step: float) -> None:
+    """The limit counts when cuts are compared, not only in the leaves' values."""
+    glassbox = pytest.importorskip("interpret.glassbox")
+    kind = "Regressor" if task == "regression" else "Classifier"
+    ours_type = (
+        ExplainableBoostingRegressor if kind == "Regressor" else ExplainableBoostingClassifier
+    )
+    settings = {**ONE_STEP, "max_delta_step": max_delta_step}
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        X = np.column_stack([rng.integers(0, 6, 300), rng.integers(0, 5, 300)]).astype(float)
+        y: Any = (X[:, 0] - 2.5) * (X[:, 1] - 2) + rng.normal(0, 1, 300)
+        if task != "regression":
+            n_classes = 2 if task == "binary" else 3
+            y = np.digitize(y, np.quantile(y, np.arange(1, n_classes) / n_classes))
+        # Without weights, two cuts can have the same gain, and the pick among
+        # them depends on rounding.
+        weights = rng.uniform(0.5, 2, 300)
+        ours = ours_type(interactions=1, **settings).fit(X, y, sample_weight=weights)
+        reference = getattr(glassbox, f"ExplainableBoosting{kind}")(
+            interactions=[(0, 1)], n_jobs=1, **settings
+        ).fit(X, y, sample_weight=weights)
+        for t, expected in enumerate(reference.term_scores_):
+            message = f"seed {seed}, {ours.term_names_[t]}"
+            np.testing.assert_allclose(ours.term_scores(t), expected, atol=1e-5, err_msg=message)
+
+
+@pytest.mark.parametrize("min_cat_samples", [10, 30, 60])
+def test_rare_categories_are_split_as_in_interpret(min_cat_samples: int) -> None:
+    """The group of rare categories goes at whichever end of the others is best."""
+    glassbox = pytest.importorskip("interpret.glassbox")
+    settings = {**ONE_STEP, "max_rounds": 20, "min_cat_samples": min_cat_samples}
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        codes = rng.choice(12, 600, p=np.r_[np.full(4, 0.15), np.full(8, 0.05)])
+        X = np.array([f"c{c:02}" for c in codes], dtype=object).reshape(-1, 1)
+        y = rng.normal(0, 1, 12)[codes] + rng.normal(0, 0.3, 600)
+        ours = ExplainableBoostingRegressor(interactions=0, **settings).fit(X, y)
+        reference = glassbox.ExplainableBoostingRegressor(interactions=0, n_jobs=1, **settings)
+        reference.fit(X, y)
+        np.testing.assert_allclose(
+            ours.term_scores(0), reference.term_scores_[0], atol=1e-5, err_msg=f"seed {seed}"
+        )
+
+
+def test_max_bins_counts_the_missing_and_unknown_bins() -> None:
+    glassbox = pytest.importorskip("interpret.glassbox")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(500, 2))
+    y = X[:, 0] * X[:, 1]
+    for max_bins, max_interaction_bins in [(3, 3), (8, 4), (64, 16)]:
+        settings: dict[str, Any] = {
+            "max_bins": max_bins,
+            "max_interaction_bins": max_interaction_bins,
+            "outer_bags": 1,
+            "max_rounds": 2,
+        }
+        ours = ExplainableBoostingRegressor(interactions=1, **settings).fit(X, y)
+        reference = glassbox.ExplainableBoostingRegressor(
+            interactions=[(0, 1)], n_jobs=1, **settings
+        ).fit(X, y)
+        for t, expected in enumerate(reference.term_scores_):
+            assert ours.term_scores(t).shape == expected.shape, (max_bins, t)
+
+
+def test_lengths_that_differ_are_named() -> None:
+    X = np.zeros((5, 1))
+    reg = ExplainableBoostingRegressor()
+    with pytest.raises(ValueError, match="the target has 4 rows, but the columns have 5"):
+        reg.fit(X, np.zeros(4))
+    with pytest.raises(ValueError, match="there are 3 sample weights for 5 rows"):
+        reg.fit(X, np.zeros(5), sample_weight=np.ones(3))
+
+
 @pytest.mark.parametrize("task", ["binary", "multiclass", "regression"])
 def test_loads_in_interpret(task: str, tmp_path: Path) -> None:
     """interpret loads our models (through a private function), predicts and
@@ -450,6 +538,7 @@ def test_bad_classifier_input(make: Any, error: type[Exception], match: str) -> 
         ({"max_delta_step": float("nan")}, ValueError, "max_delta_step"),
         ({"early_stopping_tolerance": float("nan")}, ValueError, "early_stopping_tolerance"),
         ({"max_interaction_bins": 0}, ValueError, "max_interaction_bins"),
+        ({"max_bins": 2}, ValueError, "max_bins must be at least 3"),
     ],
 )
 def test_bad_settings(settings: dict[str, Any], error: type[Exception], match: str) -> None:

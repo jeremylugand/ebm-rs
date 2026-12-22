@@ -485,7 +485,7 @@ fn bad_input_is_an_error() {
         )));
     }
     for bad in [
-        reg.clone().max_bins(1),
+        reg.clone().max_bins(2),
         reg.clone().learning_rate(0.0),
         reg.clone().validation_size(-0.1),
     ] {
@@ -883,7 +883,7 @@ fn meaningless_settings_are_errors() {
             reg().early_stopping_tolerance(nan),
         ),
         ("max_interaction_bins", reg().max_interaction_bins(0)),
-        ("max_interaction_bins", reg().max_interaction_bins(1)),
+        ("max_interaction_bins", reg().max_interaction_bins(2)),
         (
             "interactions_per_feature",
             reg().interactions_per_feature(nan),
@@ -923,7 +923,7 @@ fn extreme_settings_train() {
         clf().early_stopping_tolerance(-0.01),
         clf().early_stopping_tolerance(1.5),
         clf().early_stopping_tolerance(inf),
-        clf().max_interaction_bins(2),
+        clf().max_interaction_bins(3),
         clf().interactions_per_feature(inf),
         clf().smoothing_rounds(usize::MAX),
         clf().min_samples_leaf(0).min_cat_samples(0),
@@ -996,4 +996,32 @@ fn text_that_spells_numbers_is_continuous() {
         categories: &categories,
     };
     assert_eq!(kind(codes), FeatureKind::Nominal);
+}
+
+/// As in `interpret`, the random cuts of the smoothing rounds take no limit on
+/// the rows of a leaf or of a category: with only such rounds, those settings
+/// change nothing.
+#[test]
+fn smoothing_rounds_ignore_the_leaf_limits() {
+    let data = Synthetic::new(500, 61);
+    let labels = binary_labels(&data, 62);
+    let base = EbmTrainer::classifier()
+        .outer_bags(1)
+        .validation_size(0.0)
+        .interactions(1)
+        .max_rounds(20)
+        .smoothing_rounds(20)
+        .interaction_smoothing_rounds(20);
+    let json = |trainer: EbmTrainer| {
+        // Pairs are ranked by cuts that follow the limits: one pair only.
+        let columns = data.columns();
+        trainer
+            .fit(&NAMES[..2], &columns[..2], Target::Classes(&labels))
+            .unwrap()
+            .to_json_string()
+            .unwrap()
+    };
+    let expected = json(base.clone());
+    assert_eq!(expected, json(base.clone().min_samples_leaf(200)));
+    assert_eq!(expected, json(base.clone().min_cat_samples(200)));
 }
