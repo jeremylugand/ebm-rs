@@ -286,6 +286,29 @@ pub(crate) type BaseTerms<'a> = (&'a [Vec<usize>], &'a [Vec<f64>]);
 /// side on the other feature, and the leaves' score.
 type PairTree = (usize, usize, Option<usize>, Option<usize>, f64);
 
+/// The better of the two trees that cut one side of a primary cut: each
+/// side's best cut with its leaves' score, if any is allowed, and each side's
+/// score as a single leaf. Returns the low side's cut, the high side's, and
+/// the tree's score.
+///
+/// As in `interpret`, a tree cuts each feature once, so it has three leaves,
+/// and there is none when neither side can be cut. The primary cut alone would
+/// do harm: once the hessian left allows nothing else, it often brings tiny
+/// gains for millions of steps, too steadily for early stopping.
+fn cut_one_side(
+    low: Option<(usize, f64)>,
+    high: Option<(usize, f64)>,
+    low_leaf: f64,
+    high_leaf: f64,
+) -> Option<(Option<usize>, Option<usize>, f64)> {
+    let low = low.map(|(j, score)| (Some(j), None, score + high_leaf));
+    let high = high.map(|(j, score)| (None, Some(j), low_leaf + score));
+    match (low, high) {
+        (Some(l), Some(h)) if h.2 > l.2 => Some(h),
+        (low, high) => low.or(high),
+    }
+}
+
 /// How a term's table is split.
 #[derive(Debug, Clone, Copy)]
 enum Shape {
@@ -1174,11 +1197,12 @@ impl<'a> Booster<'a> {
     }
 
     /// The update of a pair from `hist` (`n1 * n2` cells, first feature
-    /// major), and its gain: a tree of up to four leaves, which cuts one
-    /// feature, then each side on the other feature, every bin (missing
-    /// included) taken in index order. Sums are kept in flat arrays, `k`
-    /// values per bin; [`pair_split_1`](Self::pair_split_1) is the same for
-    /// one score.
+    /// major), and its gain: the best tree of three leaves, which cuts one
+    /// feature, then one side on the other feature (see [`cut_one_side`]),
+    /// every bin (missing included) taken in index order. When `random`, the
+    /// cuts are drawn instead, on both sides where they are allowed. Sums are
+    /// kept in flat arrays, `k` values per bin;
+    /// [`pair_split_1`](Self::pair_split_1) is the same for one score.
     fn pair_split(&self, n1: usize, n2: usize, random: bool, rng: &mut Rng) -> (Vec<f64>, f64) {
         let k = self.k;
         let p = self.params;
@@ -1240,14 +1264,13 @@ impl<'a> Booster<'a> {
         let (mut rg, mut rh) = (vec![0.0; k], vec![0.0; k]);
         let mut valid_sides: Vec<(usize, f64)> = Vec::new();
         // The best (or a random) cut of one side on the other feature, from
-        // its sums per bin: the cut and its leaves' score, or no cut and the
-        // side's own score.
+        // its sums per bin, and its leaves' score.
         let mut side_split = |lg: &[f64],
                               lh: &[f64],
                               lc: &[usize],
                               (sg, sh, sc): (&[f64], &[f64], usize),
                               rng: &mut Rng|
-         -> (Option<usize>, f64) {
+         -> Option<(usize, f64)> {
             valid_sides.clear();
             pg.fill(0.0);
             ph.fill(0.0);
@@ -1282,14 +1305,10 @@ impl<'a> Booster<'a> {
                     }
                 }
             }
-            let pick = if random && !valid_sides.is_empty() {
+            if random && !valid_sides.is_empty() {
                 Some(valid_sides[rng.below(valid_sides.len())])
             } else {
                 best
-            };
-            match pick {
-                Some((j, score)) => (Some(j), score),
-                None => (None, score_of(sg, sh)),
             }
         };
 
@@ -1369,22 +1388,24 @@ impl<'a> Booster<'a> {
                 for b in 0..ns {
                     high_c[b] = cols_c[b] - low_c[b];
                 }
-                let (jl, sl) = side_split(
+                let low = side_split(
                     &low_g[..ns * k],
                     &low_h[..ns * k],
                     &low_c[..ns],
                     (&ltg, &lth, ltc),
                     rng,
                 );
-                let (jh, sh) = side_split(
+                let high = side_split(
                     &high_g[..ns * k],
                     &high_h[..ns * k],
                     &high_c[..ns],
                     (&htg, &hth, htc),
                     rng,
                 );
-                let score = sl + sh;
-                if best.is_none_or(|(.., s)| score.total_cmp(&s) == Ordering::Greater) {
+                let tree = cut_one_side(low, high, score_of(&ltg, &lth), score_of(&htg, &hth));
+                if let Some((jl, jh, score)) = tree
+                    && best.is_none_or(|(.., s)| score.total_cmp(&s) == Ordering::Greater)
+                {
                     best = Some((d, i, jl, jh, score));
                 }
             }
@@ -1436,21 +1457,23 @@ impl<'a> Booster<'a> {
                     *tc += count[c];
                 }
             }
-            let (jl, sl) = side_split(
+            let low = side_split(
                 &low_g[..ns * k],
                 &low_h[..ns * k],
                 &low_c[..ns],
                 (&ltg, &lth, ltc),
                 rng,
             );
-            let (jh, sh) = side_split(
+            let high = side_split(
                 &high_g[..ns * k],
                 &high_h[..ns * k],
                 &high_c[..ns],
                 (&htg, &hth, htc),
                 rng,
             );
-            best = Some((d, i, jl, jh, sl + sh));
+            let score = low.map_or(score_of(&ltg, &lth), |(_, s)| s)
+                + high.map_or(score_of(&htg, &hth), |(_, s)| s);
+            best = Some((d, i, low.map(|(j, _)| j), high.map(|(j, _)| j), score));
         }
 
         let mut update = vec![0.0; n * k];
@@ -1538,7 +1561,7 @@ impl<'a> Booster<'a> {
                               lc: &[usize],
                               (sg, sh, sc): (f64, f64, usize),
                               rng: &mut Rng|
-         -> (Option<usize>, f64) {
+         -> Option<(usize, f64)> {
             valid_sides.clear();
             let (mut pg, mut ph, mut pc) = (0.0, 0.0, 0usize);
             let mut best: Option<(usize, f64)> = None;
@@ -1565,14 +1588,10 @@ impl<'a> Booster<'a> {
                     }
                 }
             }
-            let pick = if random && !valid_sides.is_empty() {
+            if random && !valid_sides.is_empty() {
                 Some(valid_sides[rng.below(valid_sides.len())])
             } else {
                 best
-            };
-            match pick {
-                Some((j, score)) => (Some(j), score),
-                None => (None, leaf_score(sg, sh)),
             }
         };
 
@@ -1632,22 +1651,24 @@ impl<'a> Booster<'a> {
                     high_h[b] = cols_h[b] - low_h[b];
                     high_c[b] = cols_c[b] - low_c[b];
                 }
-                let (jl, sl) = side_split(
+                let low = side_split(
                     &low_g[..ns],
                     &low_h[..ns],
                     &low_c[..ns],
                     (ltg, lth, ltc),
                     rng,
                 );
-                let (jh, sh) = side_split(
+                let high = side_split(
                     &high_g[..ns],
                     &high_h[..ns],
                     &high_c[..ns],
                     (htg, hth, htc),
                     rng,
                 );
-                let score = sl + sh;
-                if best.is_none_or(|(.., s)| score.total_cmp(&s) == Ordering::Greater) {
+                let tree = cut_one_side(low, high, leaf_score(ltg, lth), leaf_score(htg, hth));
+                if let Some((jl, jh, score)) = tree
+                    && best.is_none_or(|(.., s)| score.total_cmp(&s) == Ordering::Greater)
+                {
                     best = Some((d, i, jl, jh, score));
                 }
             }
@@ -1677,9 +1698,11 @@ impl<'a> Booster<'a> {
                     t.2 += count[c];
                 }
             }
-            let (jl, sl) = side_split(&low_g[..ns], &low_h[..ns], &low_c[..ns], lt, rng);
-            let (jh, sh) = side_split(&high_g[..ns], &high_h[..ns], &high_c[..ns], ht, rng);
-            best = Some((d, i, jl, jh, sl + sh));
+            let low = side_split(&low_g[..ns], &low_h[..ns], &low_c[..ns], lt, rng);
+            let high = side_split(&high_g[..ns], &high_h[..ns], &high_c[..ns], ht, rng);
+            let score = low.map_or(leaf_score(lt.0, lt.1), |(_, s)| s)
+                + high.map_or(leaf_score(ht.0, ht.1), |(_, s)| s);
+            best = Some((d, i, low.map(|(j, _)| j), high.map(|(j, _)| j), score));
         }
 
         let one = |g: f64, h: f64, count: usize| Leaf {
@@ -2181,36 +2204,35 @@ mod tests {
         (features, labels)
     }
 
-    /// The best four-leaf tree's score, by trying every one.
+    /// The best three-leaf tree's score, by trying every one: a cut of one
+    /// feature, then of one side on the other.
     fn brute_force(hist: &Histogram, k: usize, n1: usize, n2: usize, p: &Params) -> Option<f64> {
         let ok = |l: &Leaf| l.count >= p.min_samples_leaf && l.hessian() >= p.min_hessian;
         let mut best: Option<f64> = None;
         for d in 0..2 {
             let (np, ns) = if d == 0 { (n1, n2) } else { (n2, n1) };
-            let cuts = || std::iter::once(None).chain((1..ns).map(Some));
+            let one_side = (1..ns).flat_map(|j| [(Some(j), None), (None, Some(j))]);
             for i in 1..np {
-                for jl in cuts() {
-                    for jh in cuts() {
-                        let mut leaves = vec![Leaf::new(k); 4];
-                        for c in 0..n1 * n2 {
-                            let (r, q) = (c / n2, c % n2);
-                            let (a, b) = if d == 0 { (r, q) } else { (q, r) };
-                            let (side, cut) = if a < i { (0, jl) } else { (1, jh) };
-                            leaves[side * 2 + usize::from(cut.is_some_and(|j| b >= j))]
-                                .add_bin(hist, c);
+                for (jl, jh) in one_side.clone() {
+                    let mut leaves = vec![Leaf::new(k); 4];
+                    for c in 0..n1 * n2 {
+                        let (r, q) = (c / n2, c % n2);
+                        let (a, b) = if d == 0 { (r, q) } else { (q, r) };
+                        let (side, cut) = if a < i { (0, jl) } else { (1, jh) };
+                        leaves[side * 2 + usize::from(cut.is_some_and(|j| b >= j))]
+                            .add_bin(hist, c);
+                    }
+                    // A side without a cut is one leaf: the other is empty.
+                    let used = |side: usize, cut: Option<usize>| {
+                        if cut.is_some() {
+                            ok(&leaves[side * 2]) && ok(&leaves[side * 2 + 1])
+                        } else {
+                            ok(&leaves[side * 2])
                         }
-                        // A side without a cut is one leaf: the other is empty.
-                        let used = |side: usize, cut: Option<usize>| {
-                            if cut.is_some() {
-                                ok(&leaves[side * 2]) && ok(&leaves[side * 2 + 1])
-                            } else {
-                                ok(&leaves[side * 2])
-                            }
-                        };
-                        if used(0, jl) && used(1, jh) {
-                            let score: f64 = leaves.iter().map(|l| l.score(p.reg_lambda)).sum();
-                            best = Some(best.map_or(score, |b: f64| b.max(score)));
-                        }
+                    };
+                    if used(0, jl) && used(1, jh) {
+                        let score: f64 = leaves.iter().map(|l| l.score(p.reg_lambda)).sum();
+                        best = Some(best.map_or(score, |b: f64| b.max(score)));
                     }
                 }
             }
@@ -2263,20 +2285,24 @@ mod tests {
                 "{n_classes} classes: {gain} vs {}",
                 best - parent
             );
-            // No valid tree: one leaf for every cell, the same in both versions.
-            let strict = Params {
-                min_samples_leaf: 400,
+            // No valid tree: one leaf for every cell, the same in both
+            // versions. 400 rows allow no cut at all; 150 allow the first cut
+            // (150 of the 400 rows) but not a second one (300 on one side).
+            let too_strict = [150, 400].map(|min_samples_leaf| Params {
+                min_samples_leaf,
                 max_delta_step: 0.01,
-                ..p
-            };
-            booster.params = &strict;
-            let (flat, no_gain) = booster.pair_split(n1, n2, false, &mut rng);
-            assert_eq!(no_gain, 0.0);
-            assert!(flat.chunks(k).all(|c| c == &flat[..k]));
-            assert!(flat.iter().any(|&v| v != 0.0));
-            assert!(flat.iter().all(|&v| v.abs() <= 0.01 * strict.learning_rate));
-            if k == 1 {
-                assert_eq!(booster.pair_split_1(n1, n2, false, &mut rng), (flat, 0.0));
+                ..p.clone()
+            });
+            for strict in &too_strict {
+                booster.params = strict;
+                let (flat, no_gain) = booster.pair_split(n1, n2, false, &mut rng);
+                assert_eq!(no_gain, 0.0);
+                assert!(flat.chunks(k).all(|c| c == &flat[..k]));
+                assert!(flat.iter().any(|&v| v != 0.0));
+                assert!(flat.iter().all(|&v| v.abs() <= 0.01 * strict.learning_rate));
+                if k == 1 {
+                    assert_eq!(booster.pair_split_1(n1, n2, false, &mut rng), (flat, 0.0));
+                }
             }
             booster.params = &p;
             if k == 1 {
