@@ -83,17 +83,10 @@ clf.ebm_  # the trained model, as an Ebm
 - **As accurate:** close to `interpret` on five public datasets (on adult, an AUC of
   0.9289 against 0.9288). The models are not identical to `interpret`'s: the two use
   different random numbers, among other details.
-- **As fast or faster:** 1.1× to 2.3× faster on those datasets with the default settings.
+- **As fast or faster:** 1.2× to 3.2× faster on those datasets with the default settings.
 - **Not complete:** regression (squared error), binary and multiclass classification,
   with pairs of features. No monotone constraints, ordinal features or other objectives
   yet, and the API may still change.
-
-**It is not in 0.4.0,** the latest release. Until the next one, install from GitHub,
-which needs a [Rust toolchain](https://rustup.rs):
-
-```bash
-pip install "git+https://github.com/jeremylugand/ebm-rs#subdirectory=python"
-```
 
 See the [training guide](python/README.md#training-experimental) for the settings and
 limits, [Training from Rust](#training-from-rust-experimental), and
@@ -200,7 +193,7 @@ arrow-rs, Polars, DataFusion, Parquet files, ...), matched by name, then pass th
 batch method:
 
 ```toml
-ebm = { version = "0.4", features = ["arrow"] }
+ebm = { version = "0.5", features = ["arrow"] }
 ```
 
 ```rust
@@ -218,11 +211,10 @@ package applies to polars and pyarrow tables. The batch must come from the
 
 ### Training from Rust (experimental)
 
-The `train` feature trains a model from the same `Column`s. It is not in 0.4.0, so
-depend on the repository until the next release:
+The `train` feature trains a model from the same `Column`s:
 
 ```toml
-ebm = { git = "https://github.com/jeremylugand/ebm-rs", features = ["train"] }
+ebm = { version = "0.5", features = ["train"] }
 ```
 
 ```rust

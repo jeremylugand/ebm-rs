@@ -94,13 +94,7 @@ fields are included. Editing a copy leaves the original unchanged.
 
 `ExplainableBoostingClassifier` and `ExplainableBoostingRegressor` train EBMs without
 `interpret`. They follow its algorithm, parameter names and defaults, with scikit-learn's
-API. They are not in 0.4.0: until the next release,
-[build from source](#building-from-source) or install from GitHub, which needs a Rust
-toolchain:
-
-```bash
-pip install "git+https://github.com/jeremylugand/ebm-rs#subdirectory=python"
-```
+API.
 
 ```python
 from ebm_rs import Ebm, ExplainableBoostingClassifier

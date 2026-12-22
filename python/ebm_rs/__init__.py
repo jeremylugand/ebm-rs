@@ -43,7 +43,7 @@ from numpy.typing import NDArray
 from ._ebm_rs import Model as _Model
 
 __all__ = ["Ebm", "ExplainableBoostingClassifier", "ExplainableBoostingRegressor"]
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 _Op = Literal["decision_function", "predict_proba", "predict", "explain"]
 # One column of a batch, as the compiled module expects it.
