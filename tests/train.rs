@@ -1024,6 +1024,49 @@ fn smoothing_rounds_ignore_the_leaf_limits() {
     let expected = json(base.clone());
     assert_eq!(expected, json(base.clone().min_samples_leaf(200)));
     assert_eq!(expected, json(base.clone().min_cat_samples(200)));
+    assert_eq!(expected, json(base.clone().min_hessian(50.0)));
+}
+
+/// As in `interpret`, smoothing rounds cut the categories in the order of their
+/// names, which often means something (dates): one step gives two scores, each
+/// to neighbors.
+#[test]
+fn smoothing_rounds_cut_categories_in_name_order() {
+    let n = 400;
+    let texts: Vec<String> = (0..n).map(|r| format!("day {:02}", r * 7 % 20)).collect();
+    let texts: Vec<Option<&str>> = texts.iter().map(|t| Some(t.as_str())).collect();
+    let values: Vec<f64> = (0..n).map(|r| (r * 13 % 29) as f64).collect();
+    let labels: Vec<ClassLabel> = (0..n).map(|r| ClassLabel::Int(r * 13 % 29 % 3)).collect();
+    let one_step = |trainer: EbmTrainer| {
+        trainer
+            .outer_bags(1)
+            .validation_size(0.0)
+            .interactions(0)
+            .max_rounds(1)
+    };
+    for seed in 0..20 {
+        let columns = [Column::Texts(&texts)];
+        let models = [
+            one_step(EbmTrainer::regressor()).random_state(seed).fit(
+                &["day"],
+                &columns,
+                Target::Values(&values),
+            ),
+            one_step(EbmTrainer::classifier()).random_state(seed).fit(
+                &["day"],
+                &columns,
+                Target::Classes(&labels),
+            ),
+        ];
+        for model in models {
+            let model = model.unwrap();
+            let term = model.term(0).unwrap();
+            let k = term.scores().len() / 22; // 20 days, missing and unknown
+            let first: Vec<f64> = term.scores().iter().step_by(k).copied().collect();
+            let changes = first[1..21].windows(2).filter(|w| w[0] != w[1]).count();
+            assert_eq!(changes, 1, "seed {seed}: {first:?}");
+        }
+    }
 }
 
 /// As in `interpret`, a pair whose table would have over 2^20 cells ranks last,

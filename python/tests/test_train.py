@@ -354,6 +354,25 @@ def test_rare_categories_are_split_as_in_interpret(min_cat_samples: int) -> None
         )
 
 
+def test_dates_as_text_are_learned_as_well_as_in_interpret() -> None:
+    """Smoothing rounds cut categories in the order of their names: mixed, the
+    error was twice interpret's."""
+    glassbox = pytest.importorskip("interpret.glassbox")
+    rng = np.random.default_rng(0)
+    days = rng.integers(0, 300, 3000)
+    dates = (np.datetime64("2024-01-01") + days).astype(str)
+    X = dates.astype(object).reshape(-1, 1)
+    y = np.sin(days / 40) + rng.normal(0, 0.3, 3000)
+    settings: dict[str, Any] = {"outer_bags": 2, "interactions": 0}
+    ours = ExplainableBoostingRegressor(**settings).fit(X[:1500], y[:1500])
+    reference = glassbox.ExplainableBoostingRegressor(n_jobs=1, **settings)
+    reference.fit(X[:1500], y[:1500])
+    error, expected = (
+        np.sqrt(np.mean((m.predict(X[1500:]) - y[1500:]) ** 2)) for m in (ours, reference)
+    )
+    assert error < 1.05 * expected
+
+
 def test_max_bins_counts_the_missing_and_unknown_bins() -> None:
     glassbox = pytest.importorskip("interpret.glassbox")
     rng = np.random.default_rng(0)
@@ -684,6 +703,12 @@ def test_without_scikit_learn() -> None:
     reg = Regressor(value=2.0)
     assert reg.score([1, 2, 3], [1.0, 2.0, 3.0]) == pytest.approx(0.0)
     assert reg.score([1, 2], [2.0, 2.0]) == 0.0
+    # A table of one column is read as one value per row, not broadcast.
+    assert Classifier([0, 0, 1, 1]).score([1, 2, 3, 4], [[0], [0], [1], [0]]) == 0.75
+    assert Regressor([1.0, 2.0, 3.0]).score([1, 2, 3], [[1.0], [2.0], [3.0]]) == 1.0
+    for model in (clf, reg):
+        with pytest.raises(ValueError, match="y has 1 rows, but X has 3"):
+            model.score([1, 2, 3], [2.0])
     assert reg._estimator_type == "regressor"
 
 

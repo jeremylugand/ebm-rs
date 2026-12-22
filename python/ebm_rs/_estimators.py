@@ -61,7 +61,8 @@ class _FallbackClassifierMixin:
 
     def score(self, X: Any, y: Any, sample_weight: Any = None) -> float:
         """Mean accuracy."""
-        correct = np.asarray(self.predict(X)) == np.asarray(y)  # type: ignore[attr-defined]
+        pred = np.asarray(self.predict(X))  # type: ignore[attr-defined]
+        correct = pred == _like_predictions(np.asarray(y), pred)
         return float(np.average(correct, weights=sample_weight))
 
 
@@ -70,8 +71,8 @@ class _FallbackRegressorMixin:
 
     def score(self, X: Any, y: Any, sample_weight: Any = None) -> float:
         """Coefficient of determination (R²)."""
-        y = np.asarray(y, dtype=np.float64)
         pred = np.asarray(self.predict(X), dtype=np.float64)  # type: ignore[attr-defined]
+        y = _like_predictions(np.asarray(y, dtype=np.float64), pred)
         residual = np.average((y - pred) ** 2, weights=sample_weight)
         mean = np.average(y, weights=sample_weight)
         total = np.average((y - mean) ** 2, weights=sample_weight)
@@ -478,6 +479,15 @@ def _one_dimension(array: np.ndarray, name: str) -> np.ndarray:
     if array.ndim != 1:
         raise ValueError(f"{name} must be 1-D, got shape {array.shape}")
     return array
+
+
+def _like_predictions(y: np.ndarray, pred: np.ndarray) -> np.ndarray:
+    """``y`` with one value per prediction, so that comparing the two doesn't
+    broadcast one over the other."""
+    y = _one_dimension(y, "y")
+    if len(y) != len(pred):
+        raise ValueError(f"y has {len(y)} rows, but X has {len(pred)}")
+    return y
 
 
 def _is_continuous(labels: np.ndarray) -> bool:

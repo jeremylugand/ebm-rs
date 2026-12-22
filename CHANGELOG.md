@@ -6,6 +6,20 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Training learns categories whose names sort in a meaningful order, such as
+  dates written as text, as well as `interpret`: the smoothing rounds cut them
+  in the order of their names instead of a random one. With 400 days of 5 rows
+  each, the error was twice `interpret`'s. Models with nominal features change;
+  with hundreds of rare categories in no order, their error can be about 3%
+  higher, as `interpret`'s is.
+- Training with a high `min_hessian` is as accurate as with `interpret`: the
+  smoothing rounds no longer follow it above 1e-4.
+- Python, without scikit-learn installed: the estimators' `score` was wrong,
+  without an error, when `y` was a table of one column. A `y` of one value is
+  now refused, as any other wrong length.
+
 ## [0.5.0] - 2026-12-22
 
 ebm-rs can now train EBMs, without `interpret`, from Python and from Rust. This is

@@ -22,7 +22,7 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 | Nominal binning | one bin per category | one bin per category, spelled as interpret spells them |
 | Bags | 14 outer bags, 15% validation, stratified | same |
 | Initial score | mean, or log of class frequencies | same |
-| Schedule | cyclic smoothing rounds with random splits (75, or 500 for regression), then greedy steps (`greedy_ratio=10`) on the term of largest gain. Random splits ignore `min_samples_leaf`, `min_hessian` and `min_cat_samples` | same state machine, same heap ordering; random splits keep `min_hessian`, and try the categories in random order |
+| Schedule | cyclic smoothing rounds with random splits (75, or 500 for regression), then greedy steps (`greedy_ratio=10`) on the term of largest gain. Random splits ignore `min_samples_leaf`, `min_hessian` and `min_cat_samples` | same state machine, same heap ordering; random splits still need a hessian of 1e-4 on each side, or `min_hessian` if it is lower |
 | Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` (for each class), steps times (K − 1) / K with K classes (3 or more); `max_delta_step`, when set, counts in the gains too | same, but one step moves log odds by at most 10: interpret's scores can overflow with a learning rate near 1 and three classes or more |
 | Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), or at random at each step with 3 classes or more; rare ones grouped (`min_cat_samples=10`) at whichever end of the order is best, gain scaled by 5 | same, except that missing values are a leaf of their own instead of a category |
 | Early stopping | window of `100 × n_terms` steps, relative tolerance 1e-5, best model kept | same |
