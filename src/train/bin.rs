@@ -75,23 +75,26 @@ impl BinnedFeature {
     }
 }
 
-/// The kind `interpret` would pick for a column of this type, when the
-/// caller didn't choose: numbers are continuous, text is nominal, and a
-/// column of mixed values is continuous only when every value is a number.
-pub(crate) fn default_kind(column: &Column<'_>) -> FeatureKind {
-    match column {
-        Column::Numbers(_) | Column::Integers { .. } => FeatureKind::Continuous,
-        Column::Texts(_) | Column::Codes { .. } => FeatureKind::Nominal,
-        Column::Values(values) => {
-            if values
-                .iter()
-                .all(|v| matches!(v, Value::Missing | Value::Number(_) | Value::Integer(_)))
-            {
-                FeatureKind::Continuous
-            } else {
-                FeatureKind::Nominal
-            }
-        }
+/// The kind of feature [`EbmTrainer::fit`](super::EbmTrainer::fit) makes of
+/// a column when [`feature_kinds`](super::EbmTrainer::feature_kinds) doesn't
+/// say, as `interpret` picks it: continuous when every value is a number or
+/// text that spells one (`"12.50"`, as decimals are often stored), else
+/// nominal. [`Column::Codes`] are categories, so nominal whatever they spell.
+pub fn default_kind(column: &Column<'_>) -> FeatureKind {
+    let spells_number = |s: &str| parse_float(s).is_some();
+    let continuous = match column {
+        Column::Numbers(_) | Column::Integers { .. } => true,
+        Column::Codes { .. } => false,
+        Column::Texts(texts) => texts.iter().flatten().all(|s| spells_number(s)),
+        Column::Values(values) => values.iter().all(|v| match v {
+            Value::Text(s) => spells_number(s),
+            Value::Missing | Value::Number(_) | Value::Integer(_) => true,
+        }),
+    };
+    if continuous {
+        FeatureKind::Continuous
+    } else {
+        FeatureKind::Nominal
     }
 }
 

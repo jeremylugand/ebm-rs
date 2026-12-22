@@ -17,3 +17,4 @@ ebm = { path = "..", features = ["arrow", "parallel", "train"] }
 numpy = "0.30.0"
 pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
 pyo3-arrow = { version = "0.21.0", default-features = false }
+rayon = "1.12.0"

@@ -6,12 +6,14 @@
 //! written in their shortest exact form, so loading the written file gives
 //! bit-identical scores.
 
-use std::io::Write;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Map, Value as Json, json};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::json::ClassLabel;
 use crate::model::{Binning, Ebm, FeatureKind, Task, flatten_scores};
 
@@ -167,6 +169,20 @@ fn object(pairs: impl IntoIterator<Item = (&'static str, Json)>) -> Map<String, 
     pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
 
+/// Create a new file next to `path`. Its name is short, whatever `path`'s.
+fn temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_file_name(format!(".ebm-{}-{n}.tmp", std::process::id()));
+        match File::create_new(&temporary) {
+            // Left by a process that was killed while writing.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            created => return created.map(|file| (temporary, file)),
+        }
+    }
+}
+
 impl Ebm {
     fn to_json_value(&self) -> Json {
         let extra = self.extra.as_deref();
@@ -289,14 +305,71 @@ impl Ebm {
     /// Like [`to_json_string`](Self::to_json_string), into a writer.
     pub fn to_writer(&self, writer: impl Write) -> Result<()> {
         let mut writer = std::io::BufWriter::new(writer);
-        serde_json::to_writer(&mut writer, &self.to_json_value())?;
+        serde_json::to_writer(&mut writer, &self.to_json_value()).map_err(|e| {
+            if e.is_io() {
+                Error::Io(e.into())
+            } else {
+                Error::Json(e)
+            }
+        })?;
         writer.flush()?;
         Ok(())
     }
 
     /// Like [`to_json_string`](Self::to_json_string), into a file.
+    ///
+    /// An existing file is replaced only once the new one is complete: if
+    /// writing fails (a full disk, for example), it is left as it was. The
+    /// new file is first written next to it, under a temporary name; where
+    /// that isn't allowed, the existing file is written over directly.
     pub fn to_path(&self, path: impl AsRef<Path>) -> Result<()> {
-        self.to_writer(std::fs::File::create(path)?)
+        // Through symbolic links, so that they aren't what is replaced.
+        let path = match fs::canonicalize(&path) {
+            Ok(target) => target,
+            Err(_) => path.as_ref().to_path_buf(),
+        };
+        let existing = fs::metadata(&path).ok();
+        if let Some(existing) = &existing {
+            if !existing.is_file() {
+                // A device or a pipe (a directory fails).
+                return self.to_writer(File::create(&path)?);
+            }
+            // A file that can't be written to can't be replaced either, though
+            // moving another onto it would work.
+            File::options().write(true).open(&path)?;
+        }
+        let (temporary, file) = match temporary_file(&path) {
+            Ok(created) => created,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && existing.is_some() => {
+                return self.to_writer(File::create(&path)?);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let written = self.replace_with(file, &temporary, &path, existing);
+        if written.is_err() {
+            // The error to report is why writing failed, not this one's.
+            let _ = fs::remove_file(&temporary);
+        }
+        written
+    }
+
+    /// Write the model into `file`, at `temporary`, then move it to `path`.
+    fn replace_with(
+        &self,
+        file: File,
+        temporary: &Path,
+        path: &Path,
+        existing: Option<fs::Metadata>,
+    ) -> Result<()> {
+        if let Some(existing) = existing {
+            file.set_permissions(existing.permissions())?;
+        }
+        self.to_writer(&file)?;
+        // On disk before it takes the old file's place, even if the power fails.
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temporary, path)?;
+        Ok(())
     }
 }
 

@@ -48,6 +48,8 @@ mod write;
 pub use access::{BinIndex, BinLayout, BinningRef, FeatureRef, TermRef};
 #[cfg(feature = "arrow")]
 pub use arrow::arrow_columns;
+#[cfg(all(feature = "arrow", feature = "parallel"))]
+pub use arrow::arrow_columns_par;
 pub use batch::Column;
 pub use binned::{BinColumn, Binned};
 pub use error::{Error, Result};

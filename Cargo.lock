@@ -310,6 +310,7 @@ dependencies = [
  "numpy",
  "pyo3",
  "pyo3-arrow",
+ "rayon",
 ]
 
 [[package]]

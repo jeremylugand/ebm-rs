@@ -127,7 +127,7 @@ The settings you are most likely to change:
 |---|---|---|
 | `interactions` | `"3x"` (classifier), `"5x"` (regressor) | Pairs of features to add: a count, or a multiple of the number of features. `0` trains main effects only, much faster |
 | `outer_bags` | `14` | Models averaged into the final one. Fewer is faster, and a little less accurate |
-| `feature_types` | from the data | Per feature, `"continuous"` or `"nominal"`, or `None` to decide from the column: numbers are continuous, text and pandas categoricals nominal |
+| `feature_types` | from the data | Per feature, `"continuous"` or `"nominal"`, or `None` to decide from the column: numbers are continuous, as is text when all of it spells numbers (`"12.50"`); other text and categoricals are nominal |
 | `learning_rate`, `max_rounds`, `early_stopping_rounds` | as `interpret` | How long and how finely to boost. `early_stopping_rounds=0`, or any number from `max_rounds` up, turns early stopping off |
 | `random_state` | `42` | The same seed gives the same model; `None` picks one at random |
 
@@ -171,6 +171,10 @@ those saved with `detail="all"`.
 | numpy 2-D array or list of rows | by position, in `model.feature_names` order | typed arrays are fastest; lists and object arrays are read value by value, like single rows |
 | `dict` of 1-D arrays | by name | |
 
+Column names that aren't text go by their text: the columns of `pd.DataFrame(array)` are
+`"0"`, `"1"`, ... A model trained without names (on a numpy array) reads the columns of a
+table in order, if it has as many columns as the model has features.
+
 Extra columns are ignored. Missing values can be `None`, `NaN`, `pd.NA` or nulls.
 For a model without features, the first column in a mapping provides the row count.
 
@@ -195,6 +199,8 @@ features and scores them as unknown on continuous ones.
 
 Batch methods release the GIL. With `parallel=True` (the default) they use every core
 for batches large enough to gain; pass `parallel=False` to stay on one thread.
+Processes forked from one that already scored or trained (`multiprocessing`, gunicorn
+workers) start threads of their own.
 Keep input buffers and their views read-only for the duration of a scoring call
 when sharing the input across threads.
 
