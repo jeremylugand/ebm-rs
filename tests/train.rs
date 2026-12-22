@@ -1025,3 +1025,50 @@ fn smoothing_rounds_ignore_the_leaf_limits() {
     assert_eq!(expected, json(base.clone().min_samples_leaf(200)));
     assert_eq!(expected, json(base.clone().min_cat_samples(200)));
 }
+
+/// As in `interpret`, a pair whose table would have over 2^20 cells ranks last,
+/// however strong it is. The missing bin counts only when a row is in it.
+#[test]
+fn pairs_with_huge_tables_rank_last() {
+    let names = ["a", "b", "x"];
+    let picked = |n_a: usize, n_b: usize, missing: bool, n_features: usize| {
+        let n = 4 * n_a.max(n_b);
+        // Every category of both columns, matched differently each time.
+        let (i, j): (Vec<usize>, Vec<usize>) = (0..n).map(|r| (r % n_a, r * 7 % n % n_b)).unzip();
+        let y: Vec<f64> = (0..n)
+            .map(|r| {
+                if (i[r] < n_a / 2) == (j[r] < n_b / 2) {
+                    1.0
+                } else {
+                    -1.0
+                }
+            })
+            .collect();
+        let texts = |v: &[usize]| -> Vec<String> { v.iter().map(|v| format!("c{v:05}")).collect() };
+        let (a, b) = (texts(&i), texts(&j));
+        let mut a: Vec<Option<&str>> = a.iter().map(|s| Some(s.as_str())).collect();
+        let b: Vec<Option<&str>> = b.iter().map(|s| Some(s.as_str())).collect();
+        if missing {
+            a[0] = None;
+        }
+        let x: Vec<f64> = (0..n).map(|r| (r * 31 % 97) as f64).collect();
+        let columns = [Column::Texts(&a), Column::Texts(&b), Column::Numbers(&x)];
+        let model = EbmTrainer::regressor()
+            .outer_bags(1)
+            .validation_size(0.0)
+            .max_rounds(1)
+            .interactions(1)
+            .fit(
+                &names[..n_features],
+                &columns[..n_features],
+                Target::Values(&y),
+            )
+            .unwrap();
+        model.term_names().last().unwrap().to_string()
+    };
+    assert_eq!(picked(1024, 1024, false, 3), "a & b");
+    assert_ne!(picked(1024, 1025, false, 3), "a & b");
+    assert_ne!(picked(1024, 1024, true, 3), "a & b");
+    // Last, but still picked when no other pair is left.
+    assert_eq!(picked(1024, 1025, false, 2), "a & b");
+}

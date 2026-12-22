@@ -2023,11 +2023,15 @@ pub(crate) fn boost_bag(
     Ok((if has_validation { best_model } else { model }, step_idx))
 }
 
+/// A pair whose table has more cells than this is not measured, and ranks after
+/// every other: `interpret`'s limit.
+const MAX_PAIR_CELLS: usize = 1 << 20;
+
 /// FAST, `interpret`'s interaction detection: how strongly each pair
 /// interacts on one bag, from the gradients of its training rows at
 /// `init`'s scores (the main effects). A pair's strength is the gain of its
 /// best cross split: one cut per feature, four leaves that each hold enough
-/// rows and hessian.
+/// rows and hessian. Pairs over [`MAX_PAIR_CELLS`] get minus infinity.
 pub(crate) fn pair_strengths(
     data: &Data<'_>,
     params: &Params,
@@ -2078,6 +2082,12 @@ pub(crate) fn pair_strengths(
             data.check_cancelled()?;
             let n1 = data.features[a].level(true).1;
             let n2 = data.features[b].level(true).1;
+            if n1.saturating_mul(n2) > MAX_PAIR_CELLS {
+                let used = [a, b].map(|f| data.features[f].n_pair_bins_used());
+                if used[0].saturating_mul(used[1]) > MAX_PAIR_CELLS {
+                    return Ok(f64::NEG_INFINITY);
+                }
+            }
             let bins_a = gathered[a].as_ref().expect("gathered above");
             let bins_b = gathered[b].as_ref().expect("gathered above");
             hist.reset(n1 * n2, k);

@@ -789,3 +789,29 @@ def test_columns_without_names() -> None:
     pl = pytest.importorskip("polars")
     np.testing.assert_array_equal(reg.predict(pl.from_pandas(named)), want)
     np.testing.assert_array_equal(reg.predict(pl.from_pandas(named).to_arrow()), want)
+
+
+@pytest.mark.parametrize(
+    ("n_categories", "missing", "huge"),
+    [(1024, False, False), (1024, True, True), (1025, False, True)],
+)
+def test_pairs_with_huge_tables_rank_last_as_in_interpret(
+    n_categories: int, missing: bool, huge: bool
+) -> None:
+    glassbox = pytest.importorskip("interpret.glassbox")
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(0)
+    n = 4 * n_categories
+    i = np.arange(n) % n_categories
+    j = rng.permutation(i)
+    half = n_categories // 2
+    y = np.where((i < half) == (j < half), 1.0, -1.0)
+    a = np.array([f"a{v:05}" for v in i], dtype=object)
+    if missing:
+        a[0] = None
+    X = pd.DataFrame({"a": a, "b": [f"b{v:05}" for v in j], "x": rng.normal(size=n)})
+    settings: dict[str, Any] = {"outer_bags": 1, "max_rounds": 1, "interactions": 1}
+    ours = ExplainableBoostingRegressor(**settings).fit(X, y).term_names_[-1]
+    reference = glassbox.ExplainableBoostingRegressor(n_jobs=1, **settings).fit(X, y)
+    assert (ours != "a & b") == huge
+    assert (reference.term_names_[-1] != "a & b") == huge
