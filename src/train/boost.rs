@@ -1046,7 +1046,8 @@ impl<'a> Booster<'a> {
 
         // The bins to split, as groups in split order: every interval for a
         // continuous feature; for a nominal one, the categories seen often
-        // enough, ordered by their mean gradient, then the rare ones together.
+        // enough, ordered by their mean gradient (at random with several
+        // classes), then the rare ones together.
         // A group is a range of `order`, which lists bins.
         let mut order: Vec<usize> = Vec::with_capacity(n_bins);
         let mut groups: Vec<(usize, usize)> = Vec::with_capacity(n_bins);
@@ -1061,14 +1062,13 @@ impl<'a> Booster<'a> {
                     rare.push(b);
                 }
             }
-            if random {
+            if random || k > 1 {
+                // With several classes, no order suits them all (a category's
+                // gradients sum to zero over the classes): each step tries a
+                // random one, as in `interpret`.
                 rng.shuffle(&mut frequent);
             } else {
-                let ratio = |b: usize| {
-                    let g: f64 = hist.g[b * k..(b + 1) * k].iter().sum();
-                    let h: f64 = hist.h[b * k..(b + 1) * k].iter().sum();
-                    g / (h + p.cat_smooth)
-                };
+                let ratio = |b: usize| hist.g[b] / (hist.h[b] + p.cat_smooth);
                 frequent.sort_by(|&a, &b| ratio(a).total_cmp(&ratio(b)));
             }
             for &b in &frequent {
