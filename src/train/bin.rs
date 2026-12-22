@@ -126,6 +126,16 @@ impl BinnedFeature {
         }
     }
 
+    /// The number of bins in interactions, leaving out the missing and unknown
+    /// bins (the first and the last) when no row is in them.
+    pub fn n_pair_bins_used(&self) -> usize {
+        let (bins, n_bins) = self.level(true);
+        let unused = [0, n_bins - 1]
+            .into_iter()
+            .filter(|&edge| with_bins!(bins, bins => bins.iter().all(|b| b.index() != edge)));
+        n_bins - unused.count()
+    }
+
     pub fn is_nominal(&self) -> bool {
         matches!(self.binning, Binning::Nominal(_))
     }
