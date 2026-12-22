@@ -649,9 +649,31 @@ struct Model {
     steps: Vec<Vec<usize>>,
 }
 
+/// Zero the missing and unknown bins of a term that hold no training weight,
+/// on each axis of its table (`axes`, in bins, without the class axis), as
+/// `interpret` does: whatever boosting and centering left there was not
+/// learned from any row, and would shift the score of rows with a missing
+/// value or a new category.
+fn zero_unseen_edges(scores: &mut [f64], weights: &[f64], axes: &[usize], k: usize) {
+    let mut stride = weights.len();
+    for &n in axes {
+        // Cell `c` is in bin `c / stride % n` of this axis.
+        stride /= n;
+        for edge in [0, n - 1] {
+            let cells = || (0..weights.len()).filter(|c| c / stride % n == edge);
+            if cells().all(|c| weights[c] == 0.0) {
+                for c in cells() {
+                    scores[c * k..(c + 1) * k].fill(0.0);
+                }
+            }
+        }
+    }
+}
+
 /// Center every bag's terms (their weighted mean goes to the intercept),
-/// average the bags, and fit the intercept to the whole training set, as
-/// `interpret` does after boosting.
+/// zero the missing and unknown bins without training weight, average the
+/// bags, and fit the intercept to the whole training set, as `interpret`
+/// does after boosting.
 fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
     let k = data.objective.n_scores();
     let n_terms = terms.len();
@@ -667,7 +689,7 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
         .collect();
 
     for bag in &mut bags {
-        for (scores, weights) in bag.tables.iter_mut().zip(&bin_weights) {
+        for ((scores, weights), term) in bag.tables.iter_mut().zip(&bin_weights).zip(terms) {
             for c in 0..k {
                 let (mut sum, mut total) = (0.0, 0.0);
                 for (b, &w) in weights.iter().enumerate() {
@@ -685,6 +707,7 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
                     }
                 }
             }
+            zero_unseen_edges(scores, weights, &data.term_axes(term), k);
         }
     }
 
@@ -896,8 +919,7 @@ fn to_ebm(
         .iter()
         .enumerate()
         .map(|(t, feats)| {
-            let pair = feats.len() > 1;
-            let mut shape: Vec<usize> = feats.iter().map(|&f| features[f].level(pair).1).collect();
+            let mut shape = data.term_axes(feats);
             let weights_shape = shape.clone();
             if k > 1 {
                 shape.push(k);

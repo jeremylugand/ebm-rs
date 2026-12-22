@@ -153,7 +153,8 @@ def column(kind: str, n: int, rng: np.random.Generator) -> list[Any]:
 
 def labels(spec: Spec, signal: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     if spec.task == "regression":
-        return signal * 3 + rng.normal(0, 0.5, len(signal))
+        values: np.ndarray = signal * 3 + rng.normal(0, 0.5, len(signal))
+        return values
     if spec.task == "poisson":
         counts: np.ndarray = rng.poisson(np.exp(np.clip(signal, -3, 3)))
         return counts.astype(float)
@@ -167,7 +168,8 @@ def labels(spec: Spec, signal: np.ndarray, rng: np.random.Generator) -> np.ndarr
         "float": [0.5 + i for i in range(spec.n_classes)],
         "bool": [False, True],
     }[spec.label_type]
-    return np.asarray(names, dtype=object)[k]
+    chosen: np.ndarray = np.asarray(names, dtype=object)[k]
+    return chosen
 
 
 def train(spec: Spec) -> tuple[Any, pd.DataFrame]:

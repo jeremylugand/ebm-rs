@@ -530,3 +530,60 @@ fn pairs_capture_an_interaction() {
         clf.predict_proba_batch(&test).unwrap()
     );
 }
+
+/// Missing values and unknown categories that training never saw add
+/// nothing, in main effects and pairs, as in `interpret`.
+#[test]
+fn values_never_seen_in_training_add_nothing() {
+    let train = Synthetic::new(1500, 31); // only `x` has missing values
+    let values = train.score.clone();
+    let binary = binary_labels(&train, 32);
+    let three: Vec<ClassLabel> = train
+        .score
+        .iter()
+        .map(|&s| ClassLabel::Int(i64::from(s > -1.0) + i64::from(s > 1.0)))
+        .collect();
+    let cases = [
+        (EbmTrainer::regressor(), Target::Values(&values)),
+        (EbmTrainer::classifier(), Target::Classes(&binary)),
+        (EbmTrainer::classifier(), Target::Classes(&three)),
+    ];
+    for (trainer, target) in cases {
+        let model = trainer
+            .outer_bags(2)
+            .max_rounds(200)
+            .interactions(3)
+            .fit(&NAMES, &train.columns(), target)
+            .unwrap();
+        let k = model.n_scores();
+        assert_eq!(model.n_terms(), 6);
+        for term in model.terms() {
+            let axes = &term.shape()[..term.features().len()];
+            let deviations = term.standard_deviations().unwrap();
+            let mut seen = 0;
+            for (cell, scores) in term.scores().chunks(k).enumerate() {
+                // The bin on each axis, from the last (fastest) to the first.
+                let mut rest = cell;
+                let unseen = axes.iter().zip(term.features()).rev().any(|(&n, &f)| {
+                    let bin = rest % n;
+                    rest /= n;
+                    bin == n - 1 || (bin == 0 && NAMES[f] != "x")
+                });
+                if unseen {
+                    let deviations = &deviations[cell * k..(cell + 1) * k];
+                    assert!(
+                        scores.iter().chain(deviations).all(|&s| s == 0.0),
+                        "{}, cell {cell}: {scores:?} ± {deviations:?}",
+                        term.name()
+                    );
+                } else {
+                    seen += usize::from(scores.iter().any(|&s| s != 0.0));
+                }
+            }
+            assert!(seen > 0, "{} has scores", term.name());
+        }
+        // Missing values that training did see keep what it learned.
+        let x_missing = &model.term(0).unwrap().scores()[..k];
+        assert!(x_missing.iter().any(|&s| s != 0.0));
+    }
+}

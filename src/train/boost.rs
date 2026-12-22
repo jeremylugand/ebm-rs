@@ -71,15 +71,18 @@ impl Data<'_> {
         self.weights.len()
     }
 
-    /// The number of cells of a term's table (without the class axis): a
-    /// feature's bins, or for a pair the product of both features' bins in
-    /// interactions.
+    /// The number of bins on each axis of a term's table (without the class
+    /// axis): a pair uses its features' bins in interactions.
+    pub fn term_axes(&self, term: &[usize]) -> Vec<usize> {
+        let pair = term.len() > 1;
+        term.iter()
+            .map(|&f| self.features[f].level(pair).1)
+            .collect()
+    }
+
+    /// The number of cells of a term's table (without the class axis).
     pub fn term_n_bins(&self, term: &[usize]) -> usize {
-        match *term {
-            [f] => self.features[f].n_bins,
-            [a, b] => self.features[a].level(true).1 * self.features[b].level(true).1,
-            _ => unreachable!("terms have one or two features"),
-        }
+        self.term_axes(term).iter().product()
     }
 
     /// The cell of a term's table that row `r` falls in (first feature major).

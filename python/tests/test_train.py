@@ -200,6 +200,34 @@ def test_as_accurate_as_interpret() -> None:
     assert auc > reference_auc - 0.01, (auc, reference_auc)
 
 
+def test_unseen_values_add_nothing_as_in_interpret() -> None:
+    """The missing and unknown bins that no training row fell in score zero
+    in the same places as interpret's, in main effects and pairs."""
+    glassbox = pytest.importorskip("interpret.glassbox")
+    pd = pytest.importorskip("pandas")
+    d = data()
+    df = pd.DataFrame(d["columns"])
+    settings = {**FAST, "interactions": 3, "random_state": 1}
+    ours = ExplainableBoostingClassifier(**settings).fit(df, d["binary"])
+    reference = glassbox.ExplainableBoostingClassifier(n_jobs=1, **settings).fit(df, d["binary"])
+    assert ours.term_features_ == [tuple(t) for t in reference.term_features_]
+
+    def zero_edges(scores: Any) -> list[tuple[bool, bool]]:
+        return [
+            (not scores.take(0, axis).any(), not scores.take(-1, axis).any())
+            for axis in range(scores.ndim)
+        ]
+
+    for t, expected in enumerate(reference.term_scores_):
+        assert zero_edges(ours.term_scores(t)) == zero_edges(expected), ours.term_names_[t]
+
+    # Only x had missing values: a missing count or a new color adds nothing.
+    row = {"x": [5.0], "color": ["purple"], "count": [None]}
+    contributions = ours.eval_terms(row)[0]
+    assert contributions[0] != 0.0
+    assert not contributions[1:].any()
+
+
 @pytest.mark.parametrize("task", ["binary", "multiclass", "regression"])
 def test_loads_in_interpret(task: str, tmp_path: Path) -> None:
     """interpret loads our models (through a private function), predicts and
