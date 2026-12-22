@@ -512,6 +512,16 @@ impl EbmTrainer {
         if sample_weight.iter().sum::<f64>() <= 0.0 {
             return err("sample weights sum to zero".into());
         }
+        // Boosting squares weighted sums of the gradients, which are at most
+        // twice the largest target for squared error, and 1 for log loss.
+        let largest_gradient = match target {
+            Target::Values(y) => 2.0 * y.iter().fold(0.0, |max: f64, y| max.max(y.abs())),
+            Target::Classes(_) => 1.0,
+        };
+        let largest_sum = largest_gradient.max(1.0) * sample_weight.iter().sum::<f64>().max(1.0);
+        if !(largest_sum * largest_sum).is_finite() {
+            return err("the target or the sample weights are too large to train on".into());
+        }
         if self.outer_bags == 0 {
             return err("outer_bags must be at least 1".into());
         }
@@ -873,6 +883,13 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Result<M
     })
 }
 
+/// The most one step of [`fit_intercept`] may move a class's intercept. The
+/// intercept starts close to the best one, unless some bags had no training
+/// weight for a class: it then starts so low that the hessian is almost zero,
+/// and a full Newton step would send it past any useful value. The steps still
+/// add up to more than the lowest start (`ln(1e-15)`).
+const MAX_INTERCEPT_STEP: f64 = 1.0;
+
 /// How much to add to `intercept` to best fit every row, given the terms'
 /// scores of each row: the mean residual for RMSE; for log loss, 100 Newton
 /// steps of size 0.25, as `interpret`'s final intercept rounds.
@@ -914,8 +931,11 @@ fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Resu
                     }
                 }
                 for c in 0..k {
-                    if h[c] > 0.0 {
-                        change[c] -= 0.25 * g[c] / h[c];
+                    // The hessian can be zero with rows left to fit, when
+                    // all scores are far off: step by the most then.
+                    if g[c] != 0.0 {
+                        let step = 0.25 * g[c] / h[c];
+                        change[c] -= step.clamp(-MAX_INTERCEPT_STEP, MAX_INTERCEPT_STEP);
                     }
                 }
             }
@@ -932,6 +952,17 @@ fn to_ebm(
     classes: Option<&[ClassLabel]>,
     model: &Model,
 ) -> Result<Ebm> {
+    let mut scores = model
+        .term_scores
+        .iter()
+        .chain(&model.standard_deviations)
+        .chain([&model.intercept])
+        .flatten();
+    if !scores.all(|s| s.is_finite()) {
+        return Err(Error::Training(
+            "the scores became infinite; a lower learning_rate may help".into(),
+        ));
+    }
     let features = data.features;
     let objective = data.objective;
     let k = objective.n_scores();

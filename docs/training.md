@@ -22,14 +22,14 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 | Bags | 14 outer bags, 15% validation, stratified | same |
 | Initial score | mean, or log of class frequencies | same |
 | Schedule | cyclic smoothing rounds with random splits (75, or 500 for regression), then greedy steps (`greedy_ratio=10`) on the term of largest gain | same state machine, same heap ordering |
-| Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` | same |
+| Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` | same, but one step moves log odds by at most 10: interpret's scores can overflow with a learning rate near 1 and three classes or more. `min_hessian` applies to the sum over the classes, not to each |
 | Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), rare ones grouped (`min_cat_samples=10`), gain scaled by 5 | same idea; grouping of rare categories differs in detail |
 | Early stopping | window of `100 × n_terms` steps, relative tolerance 1e-5, best model kept | same |
 | Pair ranking | FAST on each bag's training rows at its main effects' scores: best cross split (one cut per feature) of every pair; pairs ranked per bag, ranks averaged | same |
 | Pairs kept | `interactions="3x"` (classifiers) or `"5x"` (regressors) times the number of features | same |
 | Pair binning | second level, `max_interaction_bins=64`; nominal features keep their categories | same; the second level is kept only for features in a pair |
 | Pair boosting | from each bag's main effects, `interaction_smoothing_rounds` (75, or 100 for regression), same schedule and early stopping, trees of up to 4 leaves (a cut on one feature, then a cut of each side on the other) | same; the missing bin is an ordinary bin at the low end |
-| After boosting | center terms on bin weights, zero the missing and unknown bins without training weight, average bags, refit the intercept | same (pairs are centered, not purified, as with interpret's default `purify_result=False`) |
+| After boosting | center terms on bin weights, zero the missing and unknown bins without training weight, average bags, refit the intercept | same, with bounded steps for the intercept, which interpret's can send to 1e76 when a class has almost no weight (pairs are centered, not purified, as with interpret's default `purify_result=False`) |
 | Term order | mains, then pairs sorted by feature index | same |
 
 ## Accuracy and speed against interpret

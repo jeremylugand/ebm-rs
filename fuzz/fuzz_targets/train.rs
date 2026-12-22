@@ -1,5 +1,6 @@
 //! Training on arbitrary small data gives an error or a model with finite
-//! scores: it never panics, and never leaves a NaN or an infinity behind.
+//! scores: it never panics, and never leaves a NaN, an infinity or absurdly
+//! large log odds behind.
 //!
 //! Every `Column` type, NaN, infinite and huge values, missing flags, codes
 //! out of range, sample weights (zero, huge, negative, NaN), every kind of target
@@ -239,6 +240,7 @@ fn trainer(s: &Settings, regressor: bool, kinds: &[Option<FeatureKind>]) -> EbmT
         .min_samples_leaf(s.min_samples_leaf as usize % 8)
         .min_cat_samples(s.min_cat_samples as usize % 8)
         .validation_size(f64::from(s.validation_size) / 16.0)
+        .learning_rate(f64::from(s.learning_rate) / 128.0)
         .greedy_ratio(f64::from(s.greedy_ratio) / 16.0)
         .reg_lambda(f64::from(s.reg_lambda) / 16.0)
         .max_delta_step(f64::from(s.max_delta_step) / 16.0)
@@ -246,28 +248,9 @@ fn trainer(s: &Settings, regressor: bool, kinds: &[Option<FeatureKind>]) -> EbmT
         .feature_kinds(kinds)
 }
 
-/// Inputs known to give scores that are infinite, NaN or absurdly large, with
-/// no error. Only the check that scores are finite is skipped for them, or
-/// every run would stop there; remove each case once training handles it.
-fn known_to_diverge(y: &Target<'_>, weights: &[f64], learning_rate: f64) -> bool {
-    // Sums and squares overflow near the largest `f64`.
-    if weights.iter().any(|&w| w > 1e50) {
-        return true;
-    }
-    match y {
-        Target::Values(y) => y.iter().any(|y| y.abs() > 1e100),
-        Target::Classes(_) => {
-            // Newton steps divide by a hessian that may be almost zero, with
-            // no bound on the step: in the leaves, for a learning rate near 1
-            // and three classes or more; and in the final fit of the
-            // intercept, when a bag's training rows give a class no weight
-            // but its validation rows do.
-            let heaviest = weights.iter().copied().fold(0.0, f64::max);
-            learning_rate > 0.5 || weights.iter().any(|&w| w < heaviest * 1e-6)
-        }
-        _ => false,
-    }
-}
+/// Far more than the scores of a classifier can reach: at most 10 per boosting
+/// step here, and a few dozen in the intercept. Regressors' depend on the target.
+const MAX_LOG_ODDS: f64 = 1e5;
 
 fuzz_target!(|input: Input| {
     let n = input.n_rows as usize % (MAX_ROWS + 1);
@@ -289,8 +272,7 @@ fuzz_target!(|input: Input| {
         OwnedTarget::Values(y) => Target::Values(y),
         OwnedTarget::Classes(y) => Target::Classes(y),
     };
-    let learning_rate = f64::from(input.settings.learning_rate) / 128.0;
-    let trainer = trainer(&input.settings, input.regressor, &kinds).learning_rate(learning_rate);
+    let trainer = trainer(&input.settings, input.regressor, &kinds);
     let weights = input.weights.as_ref().map(|w| {
         fill(w, n, 1.0, |w| match w {
             Weight::One => 1.0,
@@ -310,10 +292,9 @@ fuzz_target!(|input: Input| {
         Err(e) => panic!("training failed with {e:?}"),
     };
 
-    let ones = vec![1.0; n];
-    let check_finite = !known_to_diverge(&y, weights.as_ref().unwrap_or(&ones), learning_rate);
+    let max = if input.regressor { f64::MAX } else { MAX_LOG_ODDS };
     let finite = |xs: &[f64], what: &str| {
-        assert!(!check_finite || xs.iter().all(|x| x.is_finite()), "{what}: {xs:?}");
+        assert!(xs.iter().all(|x| x.abs() <= max), "{what}: {xs:?}");
     };
     finite(model.intercept(), "intercept");
     for term in model.terms() {

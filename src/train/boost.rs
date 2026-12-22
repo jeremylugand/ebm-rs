@@ -41,7 +41,23 @@ impl Objective {
             _ => mean,
         }
     }
+
+    /// The most one update may add to a score. A Newton step divides by the
+    /// hessian, which is almost zero once a score is far off: for log loss, a
+    /// step too far is followed by a larger one back, until the scores
+    /// overflow. `min_hessian` doesn't prevent it, as it applies to the sum
+    /// over the classes. For squared error, the hessian is constant.
+    fn max_update(self) -> f64 {
+        match self {
+            Objective::Rmse => f64::INFINITY,
+            Objective::Binary | Objective::Multiclass(_) => MAX_LOG_ODDS_UPDATE,
+        }
+    }
 }
+
+/// Multiplies or divides the odds by 22,000: more than the steps of ordinary
+/// training, even for a leaf that holds only a rare class.
+const MAX_LOG_ODDS_UPDATE: f64 = 10.0;
 
 /// What each row should predict.
 #[derive(Debug, Clone)]
@@ -737,8 +753,9 @@ impl Leaf {
             .sum()
     }
 
-    /// The leaf's update: a Newton step, times the learning rate.
-    fn values(&self, p: &Params) -> Vec<f64> {
+    /// The leaf's update: a Newton step, times the learning rate, no larger
+    /// than `max_update` (see [`Objective::max_update`]).
+    fn values(&self, p: &Params, max_update: f64) -> Vec<f64> {
         self.g
             .iter()
             .zip(&self.h)
@@ -748,7 +765,7 @@ impl Leaf {
                 if p.max_delta_step > 0.0 {
                     v = v.clamp(-p.max_delta_step, p.max_delta_step);
                 }
-                v * p.learning_rate
+                (v * p.learning_rate).clamp(-max_update, max_update)
             })
             .collect()
     }
@@ -982,6 +999,7 @@ impl<'a> Booster<'a> {
         rng: &mut Rng,
     ) -> (Vec<f64>, f64) {
         let p = self.params;
+        let max_update = self.objective.max_update();
         let k = self.k;
         let hist = &self.hist;
 
@@ -1129,12 +1147,12 @@ impl<'a> Booster<'a> {
                 }
                 total.sub_into(&left, &mut right);
                 let mid = groups[at].0;
-                set(0, mid, &left.values(p));
-                set(mid, order.len(), &right.values(p));
+                set(0, mid, &left.values(p, max_update));
+                set(mid, order.len(), &right.values(p, max_update));
                 leaves_score += score;
             }
             None if total.count > 0 && total.hessian() >= p.min_hessian => {
-                set(0, order.len(), &total.values(p));
+                set(0, order.len(), &total.values(p, max_update));
                 leaves_score += total.score(p.reg_lambda);
             }
             None => {}
@@ -1147,7 +1165,7 @@ impl<'a> Booster<'a> {
         missing.add_bin(hist, 0);
         let mut parent = total;
         if missing.count > 0 && missing.hessian() >= p.min_hessian {
-            update[..k].copy_from_slice(&missing.values(p));
+            update[..k].copy_from_slice(&missing.values(p, max_update));
             leaves_score += missing.score(p.reg_lambda);
             parent.add(&missing);
         }
@@ -1164,6 +1182,7 @@ impl<'a> Booster<'a> {
     fn pair_split(&self, n1: usize, n2: usize, random: bool, rng: &mut Rng) -> (Vec<f64>, f64) {
         let k = self.k;
         let p = self.params;
+        let max_update = self.objective.max_update();
         let (g, h, count) = (&self.hist.g[..], &self.hist.h[..], &self.hist.count[..]);
         let (lambda, min_hessian) = (p.reg_lambda, p.min_hessian);
         let min_leaf = p.min_samples_leaf.max(1);
@@ -1442,7 +1461,7 @@ impl<'a> Booster<'a> {
                     h: th,
                     count: tc,
                 }
-                .values(p);
+                .values(p, max_update);
                 for c in 0..n {
                     update[c * k..(c + 1) * k].copy_from_slice(&values);
                 }
@@ -1461,7 +1480,7 @@ impl<'a> Booster<'a> {
                 leaves[leaf_of(r, q)].add_bin(&self.hist, r * n2 + q);
             }
         }
-        let values: Vec<Vec<f64>> = leaves.iter().map(|l| l.values(p)).collect();
+        let values: Vec<Vec<f64>> = leaves.iter().map(|l| l.values(p, max_update)).collect();
         for r in 0..n1 {
             for q in 0..n2 {
                 let c = r * n2 + q;
@@ -1477,6 +1496,7 @@ impl<'a> Booster<'a> {
     /// same order, without the per-class loops (twice as fast).
     fn pair_split_1(&self, n1: usize, n2: usize, random: bool, rng: &mut Rng) -> (Vec<f64>, f64) {
         let p = self.params;
+        let max_update = self.objective.max_update();
         let (g, h, count) = (&self.hist.g[..], &self.hist.h[..], &self.hist.count[..]);
         let (lambda, min_hessian) = (p.reg_lambda, p.min_hessian);
         let min_leaf = p.min_samples_leaf.max(1);
@@ -1670,7 +1690,7 @@ impl<'a> Booster<'a> {
         let mut update = vec![0.0; n];
         let Some((d, i, jl, jh, score)) = best else {
             if tc > 0 && th >= min_hessian {
-                update.fill(one(tg, th, tc).values(p)[0]);
+                update.fill(one(tg, th, tc).values(p, max_update)[0]);
             }
             return (update, 0.0);
         };
@@ -1690,7 +1710,7 @@ impl<'a> Booster<'a> {
                 leaf.2 += count[c];
             }
         }
-        let values = leaves.map(|(g, h, c)| one(g, h, c).values(p)[0]);
+        let values = leaves.map(|(g, h, c)| one(g, h, c).values(p, max_update)[0]);
         for r in 0..n1 {
             for q in 0..n2 {
                 update[r * n2 + q] = values[leaf_of(r, q)];
