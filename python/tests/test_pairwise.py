@@ -28,6 +28,7 @@ import math
 import os
 from decimal import Decimal
 from functools import cache
+from itertools import permutations
 from typing import Any
 
 import numpy as np
@@ -41,7 +42,7 @@ pytest.importorskip("hypothesis")
 import pandas as pd
 import polars as pl
 import pyarrow as pa
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from interpret.glassbox import ExplainableBoostingClassifier, ExplainableBoostingRegressor
 from pairwise import add_uncovered_pairs, assert_pair_coverage, covering_cases
@@ -294,21 +295,64 @@ def known_difference(feature: str, column: list[Any]) -> bool:
 
     - continuous: in an object column that also holds text, every value is read
       as text, so bools and float32/float16 values read differently there;
-    - categorical: a bool is "1"/"0", except when every other value is text,
-      bytes or an int, where it is "True"/"False".
+    - categorical: a Python bool is "1"/"0", except when every other value is
+      text, bytes or an int, where it is "True"/"False" (np.bool_ never is, and a
+      column holding one reads the Python bools next to it as "1"/"0" too).
+
+    interpret drops missing values (None, NaN, NaT, NA) before either reading, so
+    they don't count as other values: a NaN is not a float here.
     """
-    present = [v for v in column if v is not None and v is not pd.NA]
-    is_bool = [isinstance(v, (bool, np.bool_)) for v in present]
+    present = [v for v in column if pd.notna(v)]
     if feature == "x":
         has_text = any(isinstance(v, (str, bytes)) for v in present)
         odd = any(isinstance(v, (bool, np.bool_, np.float32, np.float16)) for v in present)
         return has_text and odd
-    others = [v for v, b in zip(present, is_bool, strict=True) if not b]
+    is_bool = [isinstance(v, bool) for v in present]
     return (
         any(is_bool)
-        and bool(others)
-        and all(isinstance(v, (str, bytes, int, np.integer)) for v in others)
+        and not all(is_bool)
+        and all(isinstance(v, (str, bytes, int, np.integer)) for v in present)
     )
+
+
+@pytest.mark.parametrize("missing", [None, math.nan, np.float32("nan"), pd.NA, pd.NaT], ids=repr)
+@pytest.mark.parametrize("other", ["inf", "b", b"b", 7], ids=repr)
+@pytest.mark.parametrize("value", [False, True])
+def test_bool_category_does_not_depend_on_other_rows(value: bool, other: Any, missing: Any) -> None:
+    """The categorical known difference, pinned on both sides: next to text, bytes
+    or ints only, interpret reads a Python bool as "True"/"False", whatever is
+    missing in the column and in any row order; ebm-rs reads "1"/"0", as interpret does for
+    the bool alone, next to missing values only or a float, or for a np.bool_."""
+    ref, m = model("regression")
+
+    def frame(column: Any) -> pd.DataFrame:
+        rows = [[DEFAULTS["x"], v, DEFAULTS["o"]] for v in column]
+        X: pd.DataFrame = pd.DataFrame(rows, columns=FEATURES, dtype=object)
+        return X
+
+    digit, word = interpret_scores(ref, frame([str(int(value)), str(value)]))
+    assert abs(digit - word) > 1e-3  # the two readings can be told apart
+
+    for column in permutations([other, missing, value]):
+        i = next(i for i, v in enumerate(column) if v is value)
+        assert known_difference("c", list(column))
+        want = interpret_scores(ref, frame(column))
+        np.testing.assert_allclose(want[i], word, rtol=TOL, atol=TOL, err_msg=str(column))
+        want[i] = digit
+        got = m.decision_function(frame(column))
+        np.testing.assert_allclose(got, want, rtol=TOL, atol=TOL, err_msg=str(column))
+
+    for same in (
+        [value],
+        [missing, value],
+        [other, missing, 2.5, value],
+        [other, missing, np.bool_(value)],
+        [other, missing, np.bool_(value), value],
+    ):
+        assert not known_difference("c", same)
+        both = compare(m, ref, frame(same), frame(same), str(same))
+        assert both is not None
+        np.testing.assert_allclose(both[-1], digit, rtol=TOL, atol=TOL, err_msg=str(same))
 
 
 def build_a(rows: list[list[Any]], container: str, position: int, column: int) -> Any:
@@ -739,6 +783,7 @@ generated_values = st.one_of(
     feature=st.sampled_from(["x", "c"]),
     values=st.lists(generated_values, min_size=1, max_size=8),
 )
+@example(feature="c", values=["inf", math.nan, False])
 @GENERATED
 def test_generated_values_match_interpret(feature: str, values: list[Any]) -> None:
     ref, m = model("regression")
@@ -750,9 +795,12 @@ def test_generated_values_match_interpret(feature: str, values: list[Any]) -> No
         rows.append(row)
     X = pd.DataFrame(rows, columns=FEATURES, dtype=object)
     what = f"{feature}: {values!r}"
-    if known_difference(feature, values):
-        return
-    got = compare(m, ref, X, X, what)
+    got: np.ndarray | None = None
+    if known_difference(feature, values):  # compare the rows alone only
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
+            got = m.decision_function(X)
+    else:
+        got = compare(m, ref, X, X, what)
     if got is None:
         return
     for i, row in enumerate(rows):  # each row scores the same alone

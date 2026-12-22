@@ -45,6 +45,13 @@ All notable changes to this project are listed here. The format follows
   `BinIndexTooSmall`; `Binned::column` returns a `BinColumn` (`U8`, `U16` or
   `U32` slice) instead of `&[B]`.
 
+### Documentation
+
+- The known difference with `interpret` on bools in a categorical column is
+  stated exactly: missing values, NaN included, don't count among the other
+  values (next to text and a NaN, `interpret` still reads `False` as `"False"`,
+  and ebm-rs as `"0"`), and it only concerns Python bools, not `np.bool_`.
+
 ## [0.4.0] - 2026-12-08
 
 Models can now be inspected, edited and saved back in `interpret`'s format,
