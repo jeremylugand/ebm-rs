@@ -12,15 +12,16 @@ you can share it.
 
 ## Setup
 
-You need a Rust toolchain (1.88 or newer) and, for the Python bindings, Python 3.10+
-and [uv](https://docs.astral.sh/uv/) or pip.
+You need a Rust toolchain (1.88 or newer) and, for the Python bindings, Python 3.12+
+(the pinned lint tools need it; the package itself supports 3.10+) and
+[uv](https://docs.astral.sh/uv/) or pip.
 
 ```bash
 git clone https://github.com/jeremylugand/ebm-rs && cd ebm-rs
 ```
 
 ```bash
-uv venv && uv pip install --group python/pyproject.toml:dev
+uv venv --python 3.12 && uv pip install --group python/pyproject.toml:dev
 ```
 
 ```bash
@@ -33,6 +34,10 @@ CI runs all of these on every pull request:
 
 ```bash
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
+```
+
+```bash
+cargo clippy -p ebm --all-targets --all-features -- -D warnings
 ```
 
 ```bash
@@ -93,12 +98,14 @@ Robustness checks:
 - The release workflow runs all of these, including the comparisons with
   `interpret`, on every built wheel, and fails if any test is skipped.
 - `fuzz/` holds [cargo-fuzz](https://rust-fuzz.github.io/book/) targets for the
-  loader (raw bytes, and model files broken field by field), binning and scoring
-  consistency. CI fuzzes each for 60 seconds; the weekly
+  loader (raw bytes, and model files broken field by field), binning, scoring
+  consistency and training. CI fuzzes each for 60 seconds; the weekly
   workflow for 20 minutes. See [fuzz/README.md](fuzz/README.md).
 - Mutation testing with [cargo-mutants](https://mutants.rs) runs weekly and must
   catch every mutant (`cargo mutants -p ebm`; skipped functions are listed with
-  reasons in `.cargo/mutants.toml`).
+  reasons in `.cargo/mutants.toml`). Training is tested by a job of its own,
+  configured in `.cargo/mutants-train.toml`, which reports the mutants it misses
+  without failing.
 
 CI also measures line coverage and fails if it drops below the floors set in the
 `coverage` job of [`.github/workflows/ci.yml`](.github/workflows/ci.yml). To see it

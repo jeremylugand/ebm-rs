@@ -36,7 +36,19 @@ Changelog = "https://github.com/jeremylugand/ebm-rs/blob/main/CHANGELOG.md"
 # or `uv pip install --group python/pyproject.toml:dev`.
 test = ["pytest", "hypothesis", "pandas", "polars", "pyarrow", "scipy"]
 interpret = ["interpret-core"] # for the tests against interpret; skipped without it
-lint = ["ruff", "mypy", "pandas-stubs", "numpy", "pytest", "hypothesis", "polars", "coverage"]
+# Pinned: a new release of a linter, or of a library whose types mypy reads,
+# can fail the lint job without any change here. Dependabot proposes updates
+# (the `pip` entry of .github/dependabot.yml). Needs Python 3.12.
+lint = [
+    "ruff==0.17.8",
+    "mypy==2.5.0",
+    "pandas-stubs==3.1.2.261202",
+    "numpy==2.5.5",
+    "pytest==9.2.0",
+    "hypothesis==6.177.2",
+    "polars==2.2.0",
+    "coverage==7.18.0",
+]
 coverage = [
     "maturin",
     "pytest-cov",
