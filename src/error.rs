@@ -116,6 +116,11 @@ pub enum Error {
         reason: String,
     },
 
+    /// Training was stopped by its cancel flag (see
+    /// `EbmTrainer::cancel_flag`, feature `train`).
+    #[error("training was cancelled")]
+    Cancelled,
+
     /// The batch output is too large to allocate.
     #[error("prediction output is too large to allocate")]
     OutputTooLarge,

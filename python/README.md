@@ -85,6 +85,10 @@ deviations, bin weights, histograms), so that a saved model keeps them too. The
 edited terms are then saved with every bag set to the new scores and standard
 deviations of zero. Without it, `standard_deviations` and `bin_weights` return `None`.
 
+Models, and the estimators below, can be pickled (so `joblib` and `multiprocessing` work)
+and copied with `copy.deepcopy`: scores stay identical to the bit, and edits and kept
+fields are included. Editing a copy leaves the original unchanged.
+
 ## Training (experimental)
 
 `ExplainableBoostingClassifier` and `ExplainableBoostingRegressor` train EBMs without
@@ -114,7 +118,7 @@ model = Ebm.load("model.json")  # wherever you predict, or from Rust
 ```
 
 `X` can be anything [prediction takes](#inputs), and training uses every core (set
-`RAYON_NUM_THREADS` to use fewer). With scikit-learn installed, the estimators work with
+`RAYON_NUM_THREADS` to use fewer). Ctrl-C stops it within about a second. With scikit-learn installed, the estimators work with
 `clone`, pipelines and `cross_val_score`; it isn't required.
 
 The settings you are most likely to change:
@@ -124,7 +128,7 @@ The settings you are most likely to change:
 | `interactions` | `"3x"` (classifier), `"5x"` (regressor) | Pairs of features to add: a count, or a multiple of the number of features. `0` trains main effects only, much faster |
 | `outer_bags` | `14` | Models averaged into the final one. Fewer is faster, and a little less accurate |
 | `feature_types` | from the data | Per feature, `"continuous"` or `"nominal"`, or `None` to decide from the column: numbers are continuous, text and pandas categoricals nominal |
-| `learning_rate`, `max_rounds`, `early_stopping_rounds` | as `interpret` | How long and how finely to boost |
+| `learning_rate`, `max_rounds`, `early_stopping_rounds` | as `interpret` | How long and how finely to boost. `early_stopping_rounds=0`, or any number from `max_rounds` up, turns early stopping off |
 | `random_state` | `42` | The same seed gives the same model; `None` picks one at random |
 
 Rows can be weighted with `fit(X, y, sample_weight=w)`.
