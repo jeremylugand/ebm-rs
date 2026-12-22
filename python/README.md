@@ -126,7 +126,7 @@ The settings you are most likely to change:
 |---|---|---|
 | `interactions` | `"3x"` (classifier), `"5x"` (regressor) | Pairs of features to add: a count, or a multiple of the number of features. `0` trains main effects only, much faster |
 | `outer_bags` | `14` | Models averaged into the final one. Fewer is faster, and a little less accurate |
-| `feature_types` | from the data | Per feature, `"continuous"` or `"nominal"`, or `None` to decide from the column: numbers are continuous, as is text when all of it spells numbers (`"12.50"`); other text and categoricals are nominal |
+| `feature_types` | from the data | Per feature, `"continuous"` or `"nominal"`, or `None` to decide from the column: numbers are continuous, as is text when all of it spells numbers (`"12.50"`); other text and categoricals are nominal. The categories of a pandas categorical keep their order, which helps when it means something (days, sizes); those without rows score like their neighbors |
 | `learning_rate`, `max_rounds`, `early_stopping_rounds` | as `interpret` | How long and how finely to boost. `early_stopping_rounds=0`, or any number from `max_rounds` up, turns early stopping off |
 | `random_state` | `42` | The same seed gives the same model; `None` picks one at random |
 
@@ -190,7 +190,8 @@ bin, instead of 1) and `np.float32(0.1)` becomes `"0.1"` (instead of its exact
 value). ebm-rs reads them as 1 and as the exact value. Likewise on a categorical
 feature, `interpret` reads a Python bool as the category `"1"`/`"0"`, except when every
 other value in the column is text, bytes or an int (missing values, NaN included,
-don't count), where it reads `"True"`/`"False"`; ebm-rs always reads `"1"`/`"0"`.
+don't count), where it reads `"True"`/`"False"`; ebm-rs always reads `"1"`/`"0"`, except in a pandas
+categorical, read as `interpret` does.
 Lists, tuples, dicts and sets are refused as values for any feature; `interpret` refuses them on categorical
 features and scores them as unknown on continuous ones.
 

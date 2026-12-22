@@ -61,7 +61,8 @@ class _FallbackClassifierMixin:
 
     def score(self, X: Any, y: Any, sample_weight: Any = None) -> float:
         """Mean accuracy."""
-        correct = np.asarray(self.predict(X)) == np.asarray(y)  # type: ignore[attr-defined]
+        pred = np.asarray(self.predict(X))  # type: ignore[attr-defined]
+        correct = pred == _like_predictions(np.asarray(y), pred)
         return float(np.average(correct, weights=sample_weight))
 
 
@@ -70,8 +71,8 @@ class _FallbackRegressorMixin:
 
     def score(self, X: Any, y: Any, sample_weight: Any = None) -> float:
         """Coefficient of determination (R²)."""
-        y = np.asarray(y, dtype=np.float64)
         pred = np.asarray(self.predict(X), dtype=np.float64)  # type: ignore[attr-defined]
+        y = _like_predictions(np.asarray(y, dtype=np.float64), pred)
         residual = np.average((y - pred) ** 2, weights=sample_weight)
         mean = np.average(y, weights=sample_weight)
         total = np.average((y - mean) ** 2, weights=sample_weight)
@@ -114,9 +115,10 @@ class _ExplainableBoosting(_Base):
         or a list of rows) and ``y``, with optional per-row weights.
 
         Columns are binned as interpret bins them: numbers are continuous,
-        pandas categoricals nominal, and text nominal unless all of it spells
-        numbers, unless ``feature_types`` says otherwise. The GIL is released
-        while training, on every core.
+        pandas categoricals nominal (their categories keep their order), and
+        text nominal unless all of it spells numbers, unless
+        ``feature_types`` says otherwise. The GIL is released while training,
+        on every core.
         """
         names, data, kinds = self._columns(X)
         n_features = len(names) if names is not None else len(_arrow_names(data))
@@ -126,6 +128,7 @@ class _ExplainableBoosting(_Base):
             weights = _one_dimension(np.asarray(sample_weight, dtype=np.float64), "sample_weight")
             weights = _aligned(np.ascontiguousarray(weights))
         params = self._settings(n_features)
+        params["keep_category_order"] = _have_ordered_categories(X)
         model = _train(self._task, names, data, kinds, target, weights, params)
         self.ebm_ = Ebm(model)
         self.feature_names_in_ = np.asarray(self.ebm_.feature_names, dtype=object)
@@ -478,6 +481,24 @@ def _one_dimension(array: np.ndarray, name: str) -> np.ndarray:
     if array.ndim != 1:
         raise ValueError(f"{name} must be 1-D, got shape {array.shape}")
     return array
+
+
+def _have_ordered_categories(X: Any) -> list[bool]:
+    """Whether each column says in which order its categories go, as pandas
+    categoricals do (``ordered`` or not), and as interpret reads them."""
+    pd = sys.modules.get("pandas")
+    if pd is None or not isinstance(X, pd.DataFrame):
+        return []
+    return [isinstance(dtype, pd.CategoricalDtype) for dtype in X.dtypes]
+
+
+def _like_predictions(y: np.ndarray, pred: np.ndarray) -> np.ndarray:
+    """``y`` with one value per prediction, so that comparing the two doesn't
+    broadcast one over the other."""
+    y = _one_dimension(y, "y")
+    if len(y) != len(pred):
+        raise ValueError(f"y has {len(y)} rows, but X has {len(pred)}")
+    return y
 
 
 def _is_continuous(labels: np.ndarray) -> bool:

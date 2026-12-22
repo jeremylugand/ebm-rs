@@ -58,7 +58,7 @@ use crate::kept::{Fields, Kept};
 use crate::model::{Ebm, FeatureKind};
 
 pub use bin::default_kind;
-use bin::{BinnedFeature, Binning};
+use bin::{BinnedFeature, Binning, PairBinning};
 use boost::{Data, Init, Labels, Objective, Params, Role};
 use rng::Rng;
 
@@ -91,6 +91,7 @@ pub struct EbmTrainer {
     outer_bags: usize,
     random_state: u64,
     feature_kinds: Vec<Option<FeatureKind>>,
+    keep_category_order: Vec<bool>,
     params: Params,
     interactions: Interactions,
     max_interaction_bins: usize,
@@ -126,6 +127,7 @@ impl EbmTrainer {
             outer_bags: 14,
             random_state: 42,
             feature_kinds: Vec::new(),
+            keep_category_order: Vec::new(),
             interactions: Interactions::PerFeature(3.0),
             max_interaction_bins: 64,
             interaction_smoothing_rounds: 75,
@@ -256,6 +258,21 @@ impl EbmTrainer {
         self
     }
 
+    /// Whether each feature, in feature order, keeps the order of its
+    /// categories when it is nominal and given as [`Column::Codes`]. Then the
+    /// categories no row has are kept too, and score like their neighbors
+    /// (in a pair, like the closest category that has rows).
+    /// By default, they are dropped, and the others are sorted by name (by
+    /// value when they are all numbers).
+    ///
+    /// The first rounds of boosting learn neighboring categories together,
+    /// so an order that means something (days, sizes) helps when many
+    /// categories have few rows.
+    pub fn keep_category_order(mut self, keep: &[bool]) -> Self {
+        self.keep_category_order = keep.to_vec();
+        self
+    }
+
     /// A flag that stops training: once another thread sets it,
     /// [`fit`](Self::fit) returns [`Error::Cancelled`], usually within
     /// milliseconds (longer on millions of rows, while they are being
@@ -354,6 +371,7 @@ impl EbmTrainer {
                     kind,
                     self.max_bins,
                     pair_bins,
+                    self.keep_category_order.get(i) == Some(&true),
                 )
             })
             .collect::<Result<_>>()?;
@@ -441,6 +459,7 @@ impl EbmTrainer {
                 bag.tables.extend(tables);
                 bag.steps.push(steps);
             }
+            ungroup_categories(&mut features, &pairs, &mut bags);
         }
         let terms: Vec<Vec<usize>> = mains
             .into_iter()
@@ -736,6 +755,52 @@ fn pick_pairs(candidates: &[[usize; 2]], bags: &[Bag], n: usize) -> Vec<[usize; 
     pairs
 }
 
+/// The most categories a feature can have for [`ungroup_categories`] to give
+/// each its own bin: as many bins as a continuous feature has by default.
+const MAX_UNGROUPED: usize = 1024;
+
+/// Give the categories without rows, which shared the bin of another one while
+/// pairs were boosted, a bin of their own with the same scores: `interpret`
+/// can't merge models whose categories share bins. A feature with too many
+/// keeps them grouped, or its tables would be huge.
+fn ungroup_categories(features: &mut [BinnedFeature], pairs: &[[usize; 2]], bags: &mut [Bag]) {
+    let n_mains = features.len();
+    let old_sizes: Vec<usize> = features.iter().map(|f| f.level(true).1).collect();
+    // The old bin of each new bin, for the features that change.
+    let mut old_bins: Vec<Option<Vec<usize>>> = vec![None; n_mains];
+    for (f, old) in features.iter_mut().zip(&mut old_bins) {
+        if let Some(pair) = &f.pair
+            && let PairBinning::Groups(groups) = &pair.binning
+            && groups.len() <= MAX_UNGROUPED
+        {
+            let mut bins = vec![0];
+            bins.extend(groups);
+            bins.push(pair.n_bins - 1);
+            *old = Some(bins);
+            f.pair = None;
+        }
+    }
+    for (i, &[a, b]) in pairs.iter().enumerate() {
+        if old_bins[a].is_none() && old_bins[b].is_none() {
+            continue;
+        }
+        let of = |f: usize| old_bins[f].clone().unwrap_or((0..old_sizes[f]).collect());
+        let (rows, columns) = (of(a), of(b));
+        for bag in bags.iter_mut() {
+            let table = &mut bag.tables[n_mains + i];
+            let k = table.len() / (old_sizes[a] * old_sizes[b]);
+            let mut new = Vec::with_capacity(rows.len() * columns.len() * k);
+            for &r in &rows {
+                for &c in &columns {
+                    let cell = (r * old_sizes[b] + c) * k;
+                    new.extend_from_slice(&table[cell..cell + k]);
+                }
+            }
+            *table = new;
+        }
+    }
+}
+
 /// The averaged model, and what `interpret` keeps of the bags.
 struct Model {
     intercept: Vec<f64>,
@@ -1026,7 +1091,9 @@ fn to_ebm(
         let (kind, cuts, categories) = match &f.binning {
             Binning::Continuous(cuts) => {
                 let mut levels = vec![wrap(cuts)];
-                levels.extend(f.pair.iter().map(|pair| wrap(&pair.cuts)));
+                if let Some(PairBinning::Cuts(cuts)) = f.pair.as_ref().map(|pair| &pair.binning) {
+                    levels.push(wrap(cuts));
+                }
                 if let Some((low, high, histogram)) = &f.summary.range {
                     let shape = vec![histogram.len()];
                     others.extend([
@@ -1039,8 +1106,20 @@ fn to_ebm(
             }
             Binning::Nominal(categories) => {
                 let one = |c: &String| CategoryEntry::One(c.clone());
-                let level = categories.iter().map(one).collect();
-                ("nominal", None, Some(vec![level]))
+                let mut levels: Vec<Vec<CategoryEntry>> =
+                    vec![categories.iter().map(one).collect()];
+                if let Some(PairBinning::Groups(groups)) = f.pair.as_ref().map(|pair| &pair.binning)
+                {
+                    // Runs of categories: `groups` is increasing.
+                    let members = categories.iter().zip(groups).collect::<Vec<_>>();
+                    let runs = members.chunk_by(|a, b| a.1 == b.1);
+                    let entry = |run: &[(&String, &usize)]| match run {
+                        [(c, _)] => one(c),
+                        run => CategoryEntry::Many(run.iter().map(|(c, _)| (*c).clone()).collect()),
+                    };
+                    levels.push(runs.map(entry).collect());
+                }
+                ("nominal", None, Some(levels))
             }
         };
         RawFeature {

@@ -11,6 +11,7 @@ The model mirrors the one in tests/models.rs. A row's score is
 from __future__ import annotations
 
 import copy
+import io
 import json
 import math
 import sys
@@ -622,3 +623,39 @@ def test_nan_and_inf_scores_survive_the_round_trip() -> None:
     assert out[0] == math.inf
     assert out[1] == -math.inf
     assert math.isnan(out[2])
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["cut", "timestamp", "timestamp ns", "zoned", "timedelta", "date", "floats and text", "bools"],
+)
+def test_pandas_categories_are_named_as_in_interpret(kind: str) -> None:
+    """Else a model trained on such a column would find every row unknown."""
+    glassbox = pytest.importorskip("interpret.glassbox")
+    pd = pytest.importorskip("pandas")
+    codes = np.arange(200) * 7 % 4
+    days = pd.date_range("2024-01-01 10:30", periods=4)
+    categories = {
+        "cut": pd.cut(np.linspace(0.0, 1.7, 9), 4).categories,
+        "timestamp": days,
+        "timestamp ns": pd.DatetimeIndex(days.to_numpy().astype("datetime64[ns]")),
+        "zoned": days.tz_localize("Europe/Paris"),
+        "timedelta": pd.timedelta_range("1h", periods=4),
+        "date": pd.Index(days.date, dtype=object),
+        "floats and text": pd.Index([2.0, "a", np.float32(0.1), -0.0], dtype=object),
+        "bools": pd.Index([True, "a", 7, np.False_], dtype=object),
+    }[kind]
+    X = pd.DataFrame({"x": pd.Categorical.from_codes(codes, categories)})
+    y = codes.astype(float)
+    settings: dict[str, Any] = {"outer_bags": 1, "interactions": 0, "max_rounds": 300}
+    reference = glassbox.ExplainableBoostingRegressor(n_jobs=1, **settings).fit(X, y)
+    text = io.StringIO()
+    reference.to_json(text)
+    expected = reference.predict(X)
+    assert np.ptp(expected) > 1
+    np.testing.assert_allclose(
+        ebm_rs.Ebm.from_json(text.getvalue()).predict(X), expected, rtol=1e-9
+    )
+    ours = ebm_rs.ExplainableBoostingRegressor(**settings).fit(X, y)
+    assert ours.ebm_.bins[0][0] == reference.bins_[0][0]
+    np.testing.assert_allclose(ours.predict(X), expected, atol=0.2)

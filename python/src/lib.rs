@@ -1311,6 +1311,7 @@ fn trainer(task: &str, params: &Bound<'_, PyDict>) -> PyResult<EbmTrainer> {
             "gain_scale" => t.gain_scale(value.extract()?),
             "min_cat_samples" => t.min_cat_samples(value.extract()?),
             "cat_smooth" => t.cat_smooth(value.extract()?),
+            "keep_category_order" => t.keep_category_order(&value.extract::<Vec<bool>>()?),
             other => {
                 return Err(PyValueError::new_err(format!("unknown setting '{other}'")));
             }

@@ -1024,6 +1024,127 @@ fn smoothing_rounds_ignore_the_leaf_limits() {
     let expected = json(base.clone());
     assert_eq!(expected, json(base.clone().min_samples_leaf(200)));
     assert_eq!(expected, json(base.clone().min_cat_samples(200)));
+    assert_eq!(expected, json(base.clone().min_hessian(50.0)));
+}
+
+/// As in `interpret`, smoothing rounds cut the categories in the order of their
+/// names, which often means something (dates): one step gives two scores, each
+/// to neighbors.
+#[test]
+fn smoothing_rounds_cut_categories_in_name_order() {
+    let n = 400;
+    let texts: Vec<String> = (0..n).map(|r| format!("day {:02}", r * 7 % 20)).collect();
+    let texts: Vec<Option<&str>> = texts.iter().map(|t| Some(t.as_str())).collect();
+    let values: Vec<f64> = (0..n).map(|r| (r * 13 % 29) as f64).collect();
+    let labels: Vec<ClassLabel> = (0..n).map(|r| ClassLabel::Int(r * 13 % 29 % 3)).collect();
+    let one_step = |trainer: EbmTrainer| {
+        trainer
+            .outer_bags(1)
+            .validation_size(0.0)
+            .interactions(0)
+            .max_rounds(1)
+    };
+    for seed in 0..20 {
+        let columns = [Column::Texts(&texts)];
+        let models = [
+            one_step(EbmTrainer::regressor()).random_state(seed).fit(
+                &["day"],
+                &columns,
+                Target::Values(&values),
+            ),
+            one_step(EbmTrainer::classifier()).random_state(seed).fit(
+                &["day"],
+                &columns,
+                Target::Classes(&labels),
+            ),
+        ];
+        for model in models {
+            let model = model.unwrap();
+            let term = model.term(0).unwrap();
+            let k = term.scores().len() / 22; // 20 days, missing and unknown
+            let first: Vec<f64> = term.scores().iter().step_by(k).copied().collect();
+            let changes = first[1..21].windows(2).filter(|w| w[0] != w[1]).count();
+            assert_eq!(changes, 1, "seed {seed}: {first:?}");
+        }
+    }
+}
+
+/// Categories given as codes are sorted by name, or keep their order when asked:
+/// then those no row has are kept too.
+#[test]
+fn categories_keep_their_order_when_asked() {
+    let categories = ["low", "never seen", "mid", "high"].map(ebm::Value::Text);
+    let codes: Vec<i32> = (0..90).map(|r| [3, 0, 2][r % 3]).collect();
+    let y: Vec<f64> = codes.iter().map(|&c| f64::from(c)).collect();
+    let column = Column::Codes {
+        codes: &codes,
+        categories: &categories,
+    };
+    let order = |keep: &[bool]| {
+        let model = EbmTrainer::regressor()
+            .outer_bags(1)
+            .keep_category_order(keep)
+            .fit(&["size"], &[column], Target::Values(&y))
+            .unwrap();
+        // Through a file: the order is kept there too, and so are the scores.
+        let loaded = Ebm::from_json_str(&model.to_json_string().unwrap()).unwrap();
+        assert_eq!(
+            model.predict_batch(&[column]).unwrap(),
+            loaded.predict_batch(&[column]).unwrap()
+        );
+        let feature = loaded.feature(0).unwrap();
+        let bins = feature.binning(0).unwrap();
+        let mut names: Vec<(usize, String)> = ["low", "never seen", "mid", "high"]
+            .iter()
+            .filter(|c| bins.bin(ebm::Value::Text(c)) != bins.unknown_bin())
+            .map(|c| (bins.bin(ebm::Value::Text(c)), (*c).to_string()))
+            .collect();
+        names.sort();
+        names.into_iter().map(|(_, c)| c).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&[true]), ["low", "never seen", "mid", "high"]);
+    assert_eq!(order(&[false]), ["high", "low", "mid"]);
+    assert_eq!(order(&[]), ["high", "low", "mid"]);
+}
+
+/// As in `interpret`, a category without rows (in the whole table, or only in a
+/// bag's training rows) takes the score of the side of the cut it is on: when
+/// smoothing, its neighbors'; then, the rare categories'.
+#[test]
+fn categories_without_rows_take_a_score() {
+    let categories = ["a", "b", "never seen", "c", "d"].map(ebm::Value::Text);
+    let codes: Vec<i32> = (0..400).map(|r| [0, 1, 3, 4][r % 4]).collect();
+    let column = Column::Codes {
+        codes: &codes,
+        categories: &categories,
+    };
+    let values: Vec<f64> = codes.iter().map(|&c| f64::from(c)).collect();
+    let labels: Vec<ClassLabel> = (0..400).map(|r| ClassLabel::Int(r % 4 % 3)).collect();
+    let fit = |trainer: EbmTrainer, target: Target<'_>, smoothing: usize| {
+        let model = trainer
+            .outer_bags(1)
+            .validation_size(0.0)
+            .interactions(0)
+            .smoothing_rounds(smoothing)
+            .max_rounds(300)
+            .keep_category_order(&[true])
+            .fit(&["x"], &[column], target)
+            .unwrap();
+        let scores = model.term(0).unwrap().scores().to_vec();
+        let k = scores.len() / 7; // 5 categories, missing and unknown
+        (0..7)
+            .map(|b| scores[b * k..(b + 1) * k].to_vec())
+            .collect::<Vec<_>>()
+    };
+    let smooth = fit(EbmTrainer::regressor(), Target::Values(&values), 300);
+    let of = |b: usize| smooth[b][0];
+    assert!(of(2) + 0.1 < of(3) && of(3) + 0.1 < of(4), "{smooth:?}");
+    assert_eq!(smooth[6], [0.0], "unknown values still add nothing");
+    // Greedy steps, with one score or several.
+    let greedy = fit(EbmTrainer::regressor(), Target::Values(&values), 0);
+    assert_ne!(greedy[3], [0.0], "{greedy:?}");
+    let classes = fit(EbmTrainer::classifier(), Target::Classes(&labels), 0);
+    assert!(classes[3].iter().any(|&s| s != 0.0), "{classes:?}");
 }
 
 /// As in `interpret`, a pair whose table would have over 2^20 cells ranks last,

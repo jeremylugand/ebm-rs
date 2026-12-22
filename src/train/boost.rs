@@ -321,6 +321,17 @@ impl Params {
             self.min_samples_leaf.max(1)
         }
     }
+
+    /// Least hessian on each side of a split. Random splits don't follow a
+    /// high limit either, only one that keeps out leaves whose every row is
+    /// settled: the classifiers' default.
+    fn min_leaf_hessian(&self, random: bool) -> f64 {
+        if random {
+            self.min_hessian.min(1e-4)
+        } else {
+            self.min_hessian
+        }
+    }
 }
 
 /// The smallest hessian of a leaf over the scores. `min_hessian` applies to
@@ -1059,27 +1070,31 @@ impl<'a> Booster<'a> {
         // The bins to split, as groups in split order: every interval for a
         // continuous feature; for a nominal one, the categories seen often
         // enough, ordered by their mean gradient (at random with several
-        // classes), then the rare ones together. Random splits take every
-        // category on its own.
+        // classes), then the rare ones together, those without rows here
+        // included: they take the score of the side they are on, as in
+        // `interpret`. Random splits take a nominal feature as a continuous
+        // one, its categories in the order of their bins (their names, or
+        // the one given): when it means something (dates), neighbors learn
+        // from each other.
         // A group is a range of `order`, which lists bins.
         let mut order: Vec<usize> = Vec::with_capacity(n_bins);
         let mut groups: Vec<(usize, usize)> = Vec::with_capacity(n_bins);
         let mut stats: Vec<Leaf> = Vec::new();
         // The group of rare categories, if any: the last one.
         let mut rare_group = None;
-        if nominal {
-            let min_cat_samples = if random { 1 } else { p.min_cat_samples.max(1) };
+        if nominal && !random {
+            let min_cat_samples = p.min_cat_samples.max(1);
             let mut frequent: Vec<usize> = Vec::new();
             let mut rare: Vec<usize> = Vec::new();
             for (b, &count) in hist.count.iter().enumerate().take(n_bins - 1).skip(1) {
                 let count = count as usize;
                 if count >= min_cat_samples {
                     frequent.push(b);
-                } else if count > 0 {
+                } else {
                     rare.push(b);
                 }
             }
-            if random || k > 1 {
+            if k > 1 {
                 // With several classes, no order suits them all (a category's
                 // gradients sum to zero over the classes): each step tries a
                 // random one, as in `interpret`.
@@ -1097,7 +1112,7 @@ impl<'a> Booster<'a> {
             }
             if !rare.is_empty() {
                 let mut leaf = Leaf::new(k);
-                for &b in &rare {
+                for &b in rare.iter().filter(|&&b| hist.count[b] > 0) {
                     leaf.add_bin(hist, b);
                 }
                 rare_group = Some(groups.len());
@@ -1123,6 +1138,7 @@ impl<'a> Booster<'a> {
             group_add(&mut total, i);
         }
         let min_leaf = p.min_leaf(random);
+        let min_hessian = p.min_leaf_hessian(random);
 
         // Candidate splits: after group `i`, for each valid `i`. Random
         // splits pick among all of them; otherwise keep the best, the first
@@ -1158,7 +1174,7 @@ impl<'a> Booster<'a> {
                     break;
                 }
                 let (rg, rh) = (tg - lg, th - lh);
-                if lh >= p.min_hessian && rh >= p.min_hessian {
+                if lh >= min_hessian && rh >= min_hessian {
                     consider((i + 1, false), gain_of.of(lg, lh) + gain_of.of(rg, rh));
                 }
             }
@@ -1185,8 +1201,8 @@ impl<'a> Booster<'a> {
                         break;
                     }
                     total.sub_into(&prefix, &mut right);
-                    if prefix.smallest_hessian() >= p.min_hessian
-                        && right.smallest_hessian() >= p.min_hessian
+                    if prefix.smallest_hessian() >= min_hessian
+                        && right.smallest_hessian() >= min_hessian
                     {
                         consider(
                             (i + 1, rare_first),
@@ -1225,20 +1241,19 @@ impl<'a> Booster<'a> {
                 set(end, order.len(), &left);
                 leaves_score += score;
             }
-            None if total.count > 0 && total.smallest_hessian() >= p.min_hessian => {
+            None if total.count > 0 && total.smallest_hessian() >= min_hessian => {
                 set(0, order.len(), &total.values(p, max_update));
                 leaves_score += total.score(gain_of);
             }
             None => {}
         }
-        // Empty continuous bins took their interval's value above; empty
-        // nominal categories were left out of the groups and stay at zero.
+        // Bins without rows took their side's value above.
 
         // The missing bin is its own leaf.
         let mut missing = Leaf::new(k);
         missing.add_bin(hist, 0);
         let mut parent = total;
-        if missing.count > 0 && missing.smallest_hessian() >= p.min_hessian {
+        if missing.count > 0 && missing.smallest_hessian() >= min_hessian {
             update[..k].copy_from_slice(&missing.values(p, max_update));
             leaves_score += missing.score(gain_of);
             parent.add(&missing);
@@ -1259,7 +1274,7 @@ impl<'a> Booster<'a> {
         let p = self.params;
         let max_update = self.objective.max_update();
         let (g, h, count) = (&self.hist.g[..], &self.hist.h[..], &self.hist.count[..]);
-        let min_hessian = p.min_hessian;
+        let min_hessian = p.min_leaf_hessian(random);
         let min_leaf = p.min_leaf(random);
         let gain_of = p.gain();
         let score_of = |g: &[f64], h: &[f64]| gain_of.sum(g, h);
@@ -1560,7 +1575,7 @@ impl<'a> Booster<'a> {
         let p = self.params;
         let max_update = self.objective.max_update();
         let (g, h, count) = (&self.hist.g[..], &self.hist.h[..], &self.hist.count[..]);
-        let min_hessian = p.min_hessian;
+        let min_hessian = p.min_leaf_hessian(random);
         let min_leaf = p.min_leaf(random);
         let gain_of = p.gain();
         let leaf_score = |g: f64, h: f64| gain_of.of(g, h);
@@ -2237,6 +2252,7 @@ mod tests {
                     FeatureKind::Continuous,
                     32,
                     Some(8),
+                    false,
                 )
                 .unwrap()
             })
