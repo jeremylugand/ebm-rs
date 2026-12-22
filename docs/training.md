@@ -23,7 +23,7 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 | Initial score | mean, or log of class frequencies | same |
 | Schedule | cyclic smoothing rounds with random splits (75, or 500 for regression), then greedy steps (`greedy_ratio=10`) on the term of largest gain | same state machine, same heap ordering |
 | Tree per step | 2 leaves, missing bin separate, `min_samples_leaf=4`, `min_hessian` (for each class), steps times (K − 1) / K with K classes (3 or more) | same, but one step moves log odds by at most 10: interpret's scores can overflow with a learning rate near 1 and three classes or more |
-| Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), rare ones grouped (`min_cat_samples=10`), gain scaled by 5 | same idea; grouping of rare categories differs in detail |
+| Nominal splits | categories ordered by gradient ratio (`cat_smooth=10`), or at random at each step with 3 classes or more; rare ones grouped (`min_cat_samples=10`), gain scaled by 5 | same order; the group of rare categories is always at the end of it, and missing values are a leaf of their own instead of a category |
 | Early stopping | window of `100 × n_terms` steps, relative tolerance 1e-5, best model kept | same |
 | Pair ranking | FAST on each bag's training rows at its main effects' scores: best cross split (one cut per feature) of every pair; pairs ranked per bag, ranks averaged | same |
 | Pairs kept | `interactions="3x"` (classifiers) or `"5x"` (regressors) times the number of features | same |

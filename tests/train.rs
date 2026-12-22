@@ -246,6 +246,51 @@ fn multiclass_steps_follow_interpret() {
     assert!(scores.iter().all(|s| s.abs() < 1e-12), "{scores:?}");
 }
 
+/// Without bagging, the order of the rows changes nothing: with several
+/// classes, categories must not be ordered by rounding errors.
+#[test]
+fn row_order_does_not_matter_for_nominal_features() {
+    let n = 600;
+    let category = |r: usize| r * 7 % 10;
+    // A number too, so that the rows of a category have different gradients.
+    let number = |r: usize| (r as f64 * 0.37).sin();
+    let class = |r: usize| {
+        let noise = r * r % 5;
+        (category(r) + noise + usize::from(number(r) > 0.2)) % 3
+    };
+    let fit = |rows: &[usize]| {
+        let c: Vec<String> = rows.iter().map(|&r| format!("c{}", category(r))).collect();
+        let c: Vec<Option<&str>> = c.iter().map(|c| Some(c.as_str())).collect();
+        let x: Vec<f64> = rows.iter().map(|&r| number(r)).collect();
+        let labels: Vec<ClassLabel> = rows
+            .iter()
+            .map(|&r| ClassLabel::Int(class(r) as i64))
+            .collect();
+        EbmTrainer::classifier()
+            .interactions(0)
+            .outer_bags(1)
+            .validation_size(0.0)
+            .max_rounds(100)
+            .smoothing_rounds(0)
+            .fit(
+                &["c", "x"],
+                &[Column::Texts(&c), Column::Numbers(&x)],
+                Target::Classes(&labels),
+            )
+            .unwrap()
+    };
+    let rows: Vec<usize> = (0..n).collect();
+    // 271 and 600 have no common factor: every row, in another order.
+    let mixed: Vec<usize> = (0..n).map(|r| r * 271 % n).collect();
+    let (a, b) = (fit(&rows), fit(&mixed));
+    for t in 0..2 {
+        let (a, b) = (a.term(t).unwrap(), b.term(t).unwrap());
+        for (x, y) in a.scores().iter().zip(b.scores()) {
+            assert!((x - y).abs() < 1e-9, "term {t}: {x} and {y}");
+        }
+    }
+}
+
 #[test]
 fn same_seed_same_model() {
     let data = Synthetic::new(1000, 10);
