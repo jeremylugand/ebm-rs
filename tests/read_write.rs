@@ -591,3 +591,75 @@ fn multiclass_bin_weights_have_no_class_axis() {
     let written: Json = serde_json::from_str(&m.to_json_string().unwrap()).unwrap();
     assert_eq!(written["ebm"]["terms"][0]["bin_weights"], json!(weights));
 }
+
+/// A new, empty directory for one test.
+fn test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ebm-rs-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn writing_replaces_a_file_and_leaves_nothing_else() {
+    let dir = test_dir("replace");
+    let path = dir.join("model.json");
+    std::fs::write(&path, "x".repeat(10_000_000)).unwrap();
+    let m = Ebm::from_json_str(&fixture_text("binary")).unwrap();
+    m.to_path(&path).unwrap();
+    assert_same_model(&m, &Ebm::from_path(&path).unwrap());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    // A path that can't be written is an I/O error.
+    let missing = dir.join("missing").join("model.json");
+    assert!(matches!(m.to_path(missing), Err(Error::Io(_))));
+    assert!(matches!(m.to_path(&dir), Err(Error::Io(_))));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn writing_keeps_links_and_permissions() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = test_dir("links");
+    let (path, link) = (dir.join("model.json"), dir.join("link.json"));
+    std::fs::write(&path, "old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    symlink("model.json", &link).unwrap();
+    let m = Ebm::from_json_str(&fixture_text("binary")).unwrap();
+    m.to_path(&link).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_same_model(&m, &Ebm::from_path(&path).unwrap());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+    // A read-only file stays as it is.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o440)).unwrap();
+    let writable = std::fs::File::options().write(true).open(&path).is_ok(); // as root
+    assert_eq!(m.to_path(&path).is_ok(), writable);
+    // A folder where files can't be created: written over directly.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o550)).unwrap();
+    let written = m.to_path(&path);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    written.unwrap();
+    assert_same_model(&m, &Ebm::from_path(&path).unwrap());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    // Not a regular file: written to directly.
+    m.to_path("/dev/null").unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_failing_writer_is_an_io_error() {
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let m = Ebm::from_json_str(&fixture_text("multiclass")).unwrap();
+    let err = m.to_writer(Full).unwrap_err();
+    assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull));
+}
