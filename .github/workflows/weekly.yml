@@ -11,6 +11,9 @@ name: Weekly checks
 #   corpus. A crashing input is uploaded as an artifact.
 # - mutants: cargo-mutants on the core crate, with the arrow feature; every
 #   mutant must be caught.
+# - mutants-train: the same for training (src/train/), over several machines.
+#   Reports the mutants no test catches without failing on them: many are
+#   missed so far. mutants-train-report adds up the shards, on the run's page.
 # - oracle-coverage: which of interpret's prediction-time input code our
 #   comparisons reach (scripts/oracle_coverage.py), with the newest interpret.
 #   A drop below the floor means new interpret rules, or tests that stopped
@@ -88,7 +91,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [load_json, model_json, binning, consistency]
+        target: [load_json, model_json, binning, consistency, train]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -129,3 +132,61 @@ jobs:
         with:
           name: mutants.out
           path: mutants.out/
+
+  mutants-train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      - name: Test this shard's mutants
+        env:
+          # The tests train models: ten times faster optimized.
+          CARGO_PROFILE_DEV_OPT_LEVEL: 1
+        run: |
+          status=0
+          cargo mutants -p ebm --config .cargo/mutants-train.toml --jobs 2 \
+            --sharding round-robin --shard ${{ matrix.shard }}/8 || status=$?
+          # 2: some mutants were missed, 3: some timed out. Both are only
+          # reported; anything else means the run itself failed.
+          case $status in 0|2|3) ;; *) exit $status ;; esac
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-train-${{ matrix.shard }}
+          path: mutants.out/
+
+  mutants-train-report:
+    runs-on: ubuntu-latest
+    needs: mutants-train
+    if: always()
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mutants-train-*
+      - name: Add up the shards
+        run: |
+          {
+            echo "## Mutants in src/train/"
+            echo
+            for outcome in caught missed timeout unviable; do
+              echo "- $outcome: $(cat mutants-train-*/$outcome.txt | wc -l)"
+            done
+            echo
+            echo "Shards reported: $(ls -d mutants-train-*/ | wc -l) of 8"
+            echo
+            echo "<details><summary>Missed</summary>"
+            echo
+            echo '```'
+            cat mutants-train-*/missed.txt | sort -V
+            echo '```'
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"

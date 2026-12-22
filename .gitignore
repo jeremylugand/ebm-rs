@@ -1,4 +1,5 @@
 /target
+/target-*/
 /.venv
 __pycache__/
 /python/ebm_rs/*.so
