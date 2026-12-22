@@ -18,6 +18,9 @@ jobs:
       - run: cargo test
       - run: cargo test --no-default-features
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      # The arrow and train features, whose tests the two runs above skip.
+      # Their tests run in the coverage job.
+      - run: cargo clippy -p ebm --all-targets --all-features -- -D warnings
 
   msrv:
     name: minimum Rust version (1.88)
@@ -35,7 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo doc -p ebm --no-deps
+      # All features, like docs.rs (package.metadata.docs.rs in Cargo.toml).
+      - run: cargo doc -p ebm --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -102,7 +106,7 @@ jobs:
       - name: Fuzz each target
         working-directory: fuzz
         run: |
-          for target in load_json model_json binning consistency; do
+          for target in load_json model_json binning consistency train; do
             cargo fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -max_len=65536
           done
       - uses: actions/upload-artifact@v7
