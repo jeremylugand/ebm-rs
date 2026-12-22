@@ -6,6 +6,15 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+ebm-rs can now train EBMs, without `interpret`, from Python and from Rust. This is
+experimental: the API, and the models a given seed gives, may change between
+releases. Models can also be pickled, take much less memory to load and save, and
+can be saved without what scoring doesn't need. Breaking changes affect only Rust
+code using `Binned` (see Changed). Python code keeps working, except that a failed
+`save` raises `OSError` instead of `ValueError`.
+
 ### Added
 
 - Rust (experimental, feature `train`): train models without `interpret`,
@@ -373,7 +382,8 @@ First release.
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
 
-[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.2.4...v0.3.0
