@@ -114,17 +114,17 @@ class _ExplainableBoosting(_Base):
         or a list of rows) and ``y``, with optional per-row weights.
 
         Columns are binned as interpret bins them: numbers are continuous,
-        text and pandas categoricals nominal, unless ``feature_types`` says
-        otherwise. The GIL is released while training, on every core.
+        pandas categoricals nominal, and text nominal unless all of it spells
+        numbers, unless ``feature_types`` says otherwise. The GIL is released
+        while training, on every core.
         """
         names, data, kinds = self._columns(X)
         n_features = len(names) if names is not None else len(_arrow_names(data))
         target = self._target(y)
         weights = None
         if sample_weight is not None:
-            weights = _aligned(np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float64)))
-            if weights.ndim != 1:
-                raise ValueError("sample_weight must be 1-D")
+            weights = _one_dimension(np.asarray(sample_weight, dtype=np.float64), "sample_weight")
+            weights = _aligned(np.ascontiguousarray(weights))
         params = self._settings(n_features)
         model = _train(self._task, names, data, kinds, target, weights, params)
         self.ebm_ = Ebm(model)
@@ -253,15 +253,16 @@ class _ExplainableBoosting(_Base):
 
     def _target(self, y: Any) -> Any:
         if self._task == "regression":
-            target = np.asarray(y, dtype=np.float64)
-            if target.ndim != 1:
-                raise ValueError("y must be 1-D")
+            target = _one_dimension(np.asarray(y, dtype=np.float64), "y")
             return _aligned(np.ascontiguousarray(target))
-        labels = np.asarray(y)
-        if labels.ndim != 1:
-            raise ValueError("y must be 1-D")
+        labels = _one_dimension(np.asarray(y), "y")
         if labels.dtype.kind == "S":
             labels = labels.astype(np.str_)
+        if labels.dtype.kind == "f" and _is_continuous(labels):
+            raise ValueError(
+                "y has continuous values, not class labels: use "
+                "ExplainableBoostingRegressor, or group the values into classes"
+            )
         return labels.tolist()
 
     # ---- scoring ----------------------------------------------------------
@@ -465,6 +466,26 @@ def _interactions(value: Any, n_features: int) -> dict[str, Any]:
         raise ValueError("interactions above 1 must be an int, not a float")
     raise NotImplementedError(
         "interactions as a list of feature pairs is not supported yet; pass a count or 'Nx'"
+    )
+
+
+def _one_dimension(array: np.ndarray, name: str) -> np.ndarray:
+    """One value per row; a table of one column is accepted."""
+    if array.ndim == 2 and array.shape[1] == 1:
+        return array[:, 0]
+    if array.ndim != 1:
+        raise ValueError(f"{name} must be 1-D, got shape {array.shape}")
+    return array
+
+
+def _is_continuous(labels: np.ndarray) -> bool:
+    """Whether float labels are measurements rather than classes: not whole
+    numbers, and mostly different from row to row."""
+    n_distinct = len(np.unique(labels))
+    return (
+        n_distinct > max(20, len(labels) // 2)
+        and bool(np.isfinite(labels).all())
+        and bool((labels != np.floor(labels)).any())
     )
 
 

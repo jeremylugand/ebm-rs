@@ -962,3 +962,38 @@ fn huge_early_stopping_rounds_turn_it_off() {
         assert_eq!(fit(rounds), off, "{rounds}");
     }
 }
+
+#[test]
+fn text_that_spells_numbers_is_continuous() {
+    let y: Vec<f64> = (0..300).map(|i| f64::from(i) / 50.0).collect();
+    let digits: Vec<String> = (0..300).map(|i| format!("{i}.50")).collect();
+    let mut texts: Vec<Option<&str>> = digits.iter().map(|s| Some(s.as_str())).collect();
+    texts[7] = None;
+    let kind = |column: Column<'_>| {
+        fast(EbmTrainer::regressor())
+            .fit(&["x"], &[column], Target::Values(&y))
+            .unwrap()
+            .feature_kind(0)
+            .unwrap()
+    };
+    assert_eq!(kind(Column::Texts(&texts)), FeatureKind::Continuous);
+    let mut values: Vec<ebm::Value<'_>> = texts
+        .iter()
+        .map(|t| t.map_or(ebm::Value::Missing, ebm::Value::Text))
+        .collect();
+    values[0] = ebm::Value::Integer(0);
+    assert_eq!(kind(Column::Values(&values)), FeatureKind::Continuous);
+    // One value that isn't a number makes the column nominal.
+    texts[9] = Some("n/a");
+    values[9] = ebm::Value::Text("n/a");
+    assert_eq!(kind(Column::Texts(&texts)), FeatureKind::Nominal);
+    assert_eq!(kind(Column::Values(&values)), FeatureKind::Nominal);
+    // Codes are categories, whatever they spell.
+    let codes: Vec<i32> = (0..300).map(|i| i % 3).collect();
+    let categories = ["1", "2", "3"].map(ebm::Value::Text);
+    let codes = Column::Codes {
+        codes: &codes,
+        categories: &categories,
+    };
+    assert_eq!(kind(codes), FeatureKind::Nominal);
+}

@@ -57,6 +57,7 @@ use crate::json::ClassLabel;
 use crate::model::{Ebm, FeatureKind, LoadOptions};
 use crate::write::{class_label, float, floats, nest};
 
+pub use bin::default_kind;
 use bin::{BinnedFeature, Binning};
 use boost::{Data, Init, Labels, Objective, Params, Role};
 use rng::Rng;
@@ -243,9 +244,9 @@ impl EbmTrainer {
     }
 
     /// How each feature is binned, in feature order; `None` picks the kind
-    /// from the column: numbers are continuous, text is nominal, and mixed
-    /// values are continuous when they are all numbers. By default, every
-    /// feature is picked from its column.
+    /// from the column, with [`default_kind`]: numbers, and text when all of
+    /// it spells numbers, are continuous; other text and codes are nominal.
+    /// By default, every feature is picked from its column.
     pub fn feature_kinds(mut self, kinds: &[Option<FeatureKind>]) -> Self {
         self.feature_kinds = kinds.to_vec();
         self
@@ -341,7 +342,7 @@ impl EbmTrainer {
                     .get(i)
                     .copied()
                     .flatten()
-                    .unwrap_or_else(|| bin::default_kind(column));
+                    .unwrap_or_else(|| default_kind(column));
                 bin::bin_feature(
                     feature_names[i],
                     column,

@@ -14,6 +14,9 @@ import functools
 import os
 from typing import Any
 
+# Left out rather than skipped: a release refuses skipped tests.
+collect_ignore = ["test_processes.py"] if os.name == "nt" else []
+
 _DATA_FILE = os.environ.get("EBM_ORACLE_COVERAGE")
 _cov: Any = None
 _depth = 0

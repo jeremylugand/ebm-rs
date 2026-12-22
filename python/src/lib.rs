@@ -13,13 +13,12 @@
 //!
 //! Batch scoring releases the GIL.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use ebm::train::{EbmTrainer, Target};
+use ebm::train::{EbmTrainer, Target, default_kind};
 use ebm::{
     BinLayout, ClassLabel, Column, Ebm, FeatureKind, Link, LoadOptions, Prediction, Task, TermRef,
     Value,
@@ -37,6 +36,41 @@ use pyo3_arrow::{PyRecordBatch, PyTable};
 
 fn value_error(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
+}
+
+/// Run `f`, which may use rayon, on a thread pool of this very process.
+///
+/// Threads don't survive a fork: in a process forked after rayon started its
+/// global pool (a `multiprocessing` or gunicorn worker), work given to that
+/// pool would wait forever. So the first process to call this uses the
+/// global pool, and one forked from it a pool of its own.
+fn with_threads<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    // No locks here: another thread could hold one at the time of the fork.
+    static GLOBAL_POOL_OWNER: AtomicU32 = AtomicU32::new(0);
+    static FORKED_POOL: AtomicPtr<(u32, rayon::ThreadPool)> = AtomicPtr::new(std::ptr::null_mut());
+    let pid = std::process::id();
+    match GLOBAL_POOL_OWNER.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => return f(),
+        Err(owner) if owner == pid => return f(),
+        Err(_) => {}
+    }
+    let current = FORKED_POOL.load(Ordering::Acquire);
+    // SAFETY: the pointer is null or comes from `Box::into_raw` below, and pools
+    // are never freed: a forked process can't stop its parent's anyway.
+    let mut pool = unsafe { current.as_ref() }.filter(|(owner, _)| *owner == pid);
+    if pool.is_none() {
+        let Ok(new) = rayon::ThreadPoolBuilder::new().build() else {
+            // As when rayon can't start its global pool.
+            panic!("cannot start threads in this forked process");
+        };
+        let new = Box::into_raw(Box::new((pid, new)));
+        // Two threads may both get here; each then keeps to its own pool,
+        // and later calls use the last one stored.
+        FORKED_POOL.store(new, Ordering::Release);
+        // SAFETY: just allocated, and never freed.
+        pool = unsafe { new.as_ref() };
+    }
+    pool.expect("just set").1.install(f)
 }
 
 /// What a batch call computes.
@@ -321,7 +355,7 @@ impl Model {
         let n = columns.first().map_or(n_rows, Column::len);
         let m = self.ebm();
         let out = py
-            .detach(|| Self::run(&m, op, &columns, parallel, n))
+            .detach(|| with_threads(|| Self::run(&m, op, &columns, parallel, n)))
             .map_err(value_error)?;
         self.to_numpy(py, op, out, n)
     }
@@ -728,6 +762,29 @@ fn parse_spec<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Spec<'py>> {
     Err(PyTypeError::new_err("column spec must be a tuple"))
 }
 
+/// Whether a table's columns are the model's features in order, whatever
+/// their names: when the model was trained without names (its own,
+/// `feature_0000` and so on, are made up) and none of them is a column.
+/// Mirrored for pandas by `_by_position` in `ebm_rs/__init__.py`.
+fn by_position(m: &Ebm, batch: &RecordBatch) -> bool {
+    let schema = batch.schema_ref();
+    m.n_features() > 0
+        && schema.fields().len() == m.n_features()
+        && m.feature_names()
+            .enumerate()
+            .all(|(j, name)| name == format!("feature_{j:04}") && schema.index_of(name).is_err())
+}
+
+/// `batch` with its columns named after the model's features.
+fn with_names(m: &Ebm, batch: RecordBatch) -> Result<RecordBatch, String> {
+    let mut schema = batch.schema_ref().as_ref().clone();
+    let fields = schema.fields.iter().zip(m.feature_names());
+    schema.fields = fields
+        .map(|(field, name)| Arc::new(field.as_ref().clone().with_name(name)))
+        .collect();
+    RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).map_err(|e| e.to_string())
+}
+
 /// Score one record batch, with feature columns matched by name.
 fn score_record_batch(
     m: &Ebm,
@@ -1111,10 +1168,16 @@ impl Model {
         let (mut batches, schema) = table.into_inner();
         let n: usize = batches.iter().map(RecordBatch::num_rows).sum();
         let m = self.ebm();
-        let out = py
-            .detach(|| {
+        let score = || {
+            with_threads(|| {
                 if batches.is_empty() {
                     batches.push(RecordBatch::new_empty(schema));
+                }
+                if by_position(&m, &batches[0]) {
+                    batches = batches
+                        .into_iter()
+                        .map(|batch| with_names(&m, batch))
+                        .collect::<Result<_, _>>()?;
                 }
                 let mut floats = Vec::new();
                 let mut classes = Vec::new();
@@ -1132,7 +1195,8 @@ impl Model {
                     Output::Floats(floats)
                 })
             })
-            .map_err(PyValueError::new_err)?;
+        };
+        let out = py.detach(score).map_err(PyValueError::new_err)?;
         self.to_numpy(py, op, out, n)
     }
 
@@ -1197,11 +1261,7 @@ fn feature_kind(kind: Option<&str>) -> PyResult<Option<FeatureKind>> {
 
 /// The trainer for `task`, with the settings in `params` (names as in
 /// `EbmTrainer`'s builder methods).
-fn trainer(
-    task: &str,
-    params: &Bound<'_, PyDict>,
-    kinds: &[Option<FeatureKind>],
-) -> PyResult<EbmTrainer> {
+fn trainer(task: &str, params: &Bound<'_, PyDict>) -> PyResult<EbmTrainer> {
     let mut t = match task {
         "classification" => EbmTrainer::classifier(),
         "regression" => EbmTrainer::regressor(),
@@ -1236,7 +1296,7 @@ fn trainer(
             }
         };
     }
-    Ok(t.feature_kinds(kinds))
+    Ok(t)
 }
 
 /// Run `f` without the GIL, so that Ctrl-C (or any signal whose Python
@@ -1251,19 +1311,35 @@ fn interruptible<T: Send>(
     f: impl FnOnce() -> T + Send,
 ) -> PyResult<T> {
     const CHECK_EVERY: Duration = Duration::from_millis(100);
+    /// Says that `f` is over when dropped, even by a panic.
+    struct Finish<'a>(&'a Mutex<bool>, &'a Condvar);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            self.1.notify_all();
+        }
+    }
+    // Not a channel: on macOS, waiting on one uses a semaphore the thread
+    // keeps, which crashes in a forked process if its parent used it.
+    let (finished, changed) = (Mutex::new(false), Condvar::new());
     py.detach(|| {
         std::thread::scope(|scope| {
-            let (running, finished) = channel::<()>();
+            let finish = Finish(&finished, &changed);
             let worker = std::thread::Builder::new()
                 .name("ebm-rs-fit".into())
                 .spawn_scoped(scope, move || {
-                    let _running = running; // dropped at the end, even by a panic
-                    f()
+                    let _finish = finish;
+                    with_threads(f)
                 })?;
+            let running = || {
+                let guard = finished.lock().unwrap_or_else(PoisonError::into_inner);
+                let (guard, _) = changed
+                    .wait_timeout_while(guard, CHECK_EVERY, |finished| !*finished)
+                    .unwrap_or_else(PoisonError::into_inner);
+                !*guard
+            };
             let mut signal = Ok(());
-            while signal.is_ok()
-                && finished.recv_timeout(CHECK_EVERY) == Err(RecvTimeoutError::Timeout)
-            {
+            while signal.is_ok() && running() {
                 // None when Python is shutting down: nothing left to check.
                 signal = Python::try_attach(|py| py.check_signals()).unwrap_or(Ok(()));
             }
@@ -1296,12 +1372,12 @@ fn train(
     sample_weight: Option<PyReadonlyArray1<'_, f64>>,
     params: &Bound<'_, PyDict>,
 ) -> PyResult<Model> {
-    let kinds: Vec<Option<FeatureKind>> = kinds
+    let mut kinds: Vec<Option<FeatureKind>> = kinds
         .iter()
         .map(|k| feature_kind(k.as_deref()))
         .collect::<PyResult<_>>()?;
     let cancel = Arc::new(AtomicBool::new(false));
-    let trainer = trainer(task, params, &kinds)?.cancel_flag(Arc::clone(&cancel));
+    let mut trainer = trainer(task, params)?.cancel_flag(Arc::clone(&cancel));
     let values: Option<PyReadonlyArray1<'_, f64>> = (task == "regression")
         .then(|| target.extract())
         .transpose()?;
@@ -1321,7 +1397,7 @@ fn train(
         .as_ref()
         .map(|w| w.as_slice().map_err(value_error))
         .transpose()?;
-    let fit = |names: &[&str], columns: &[Column<'_>]| match weights {
+    let fit = |trainer: &EbmTrainer, names: &[&str], columns: &[Column<'_>]| match weights {
         Some(w) => trainer.fit_weighted(names, columns, target, w),
         None => trainer.fit(names, columns, target),
     };
@@ -1349,18 +1425,30 @@ fn train(
         let prepared = prepare(&specs, nominal)?;
         let values = prepared_values(&prepared);
         let columns = prepared_columns(&prepared, &values);
+        // Codes of an unspecified kind are a text column, whose distinct
+        // values were numbered to read each once: what they spell decides.
+        // The Python layer gives the kind of categorical columns.
+        for (kind, column) in kinds.iter_mut().zip(&columns) {
+            if let (None, Column::Codes { categories, .. }) = (&kind, column) {
+                *kind = Some(default_kind(&Column::Values(categories)));
+            }
+        }
+        trainer = trainer.feature_kinds(&kinds);
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        interruptible(py, &cancel, || fit(&name_refs, &columns))?
+        interruptible(py, &cancel, || fit(&trainer, &name_refs, &columns))?
     } else {
         let table: PyTable = data.extract()?;
         let (batches, schema) = table.into_inner();
         let names: Vec<String> =
             names.unwrap_or_else(|| schema.fields().iter().map(|f| f.name().clone()).collect());
+        trainer = trainer.feature_kinds(&kinds);
         interruptible(py, &cancel, || {
             let batch = arrow_select::concat::concat_batches(&schema, &batches)
                 .map_err(|e| ebm::Error::Training(e.to_string()))?;
             let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            ebm::arrow_columns(&batch, &name_refs, |columns| fit(&name_refs, columns))
+            ebm::arrow_columns(&batch, &name_refs, |columns| {
+                fit(&trainer, &name_refs, columns)
+            })
         })?
     }
     .map_err(value_error)?;

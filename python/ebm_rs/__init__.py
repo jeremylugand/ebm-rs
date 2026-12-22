@@ -386,10 +386,15 @@ class Ebm:
 
     def _mapping_specs(self, X: Mapping[str, Any]) -> list[_Spec]:
         specs: list[_Spec] = []
+        keys: dict[str, Any] | None = None
         for name in self.feature_names:
-            if name not in X:
-                raise KeyError(f"input has no column named {name!r}")
-            col = X[name]
+            if name in X:
+                col = X[name]
+            else:  # keys that aren't text go by their text, as when training
+                keys = keys if keys is not None else {str(k): k for k in X}
+                if name not in keys:
+                    raise KeyError(f"input has no column named {name!r}")
+                col = X[keys[name]]
             if isinstance(col, (str, bytes, bytearray)):
                 raise TypeError(f"column {name!r}: expected a 1-D array of values")
             # Arrays keep their typed fast paths; anything else goes value by
@@ -405,6 +410,18 @@ class Ebm:
 
         specs: list[_Spec] = []
         kinds = dict(zip(self.feature_names, self.feature_types, strict=True))
+        if not all(name in df.columns for name in self.feature_names):
+            # Names that aren't text (the numbers of pd.DataFrame(array)) go
+            # by their text, as interpret reads them.
+            names = [str(c) for c in df.columns]
+            if _by_position(self.feature_names, names):
+                if len(names) != len(self.feature_names):
+                    raise ValueError(
+                        f"X has {len(names)} columns but the model has "
+                        f"{len(self.feature_names)} features"
+                    )
+                names = self.feature_names
+            df = df.set_axis(names, axis=1)
         for name in self.feature_names:
             if name not in df.columns:
                 raise KeyError(f"input has no column named {name!r}")
@@ -418,6 +435,15 @@ class Ebm:
 def _unpickle(cls: type[Ebm], json_str: str, keep_all_fields: bool) -> Ebm:
     """What pickles of :class:`Ebm` call: renaming it would break them."""
     return cls.from_json(json_str, keep_all_fields=keep_all_fields)
+
+
+def _by_position(features: list[str], columns: list[str]) -> bool:
+    """Whether a table's columns are the model's features in order, whatever
+    their names: when the model was trained without names (its own,
+    ``feature_0000`` and so on, are made up) and none of them is a column."""
+    return all(name == f"feature_{j:04}" for j, name in enumerate(features)) and not set(
+        features
+    ).intersection(columns)
 
 
 def _pandas_column_spec(name: str, s: Any, continuous: bool) -> _Spec:

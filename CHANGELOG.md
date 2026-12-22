@@ -27,12 +27,16 @@ All notable changes to this project are listed here. The format follows
   defaults, any input prediction takes. `clf.ebm_` is the trained `Ebm`.
   Ctrl-C stops `fit` within about a second.
   Settings that make no sense (NaN, negative regularization, ...) raise a
-  `ValueError` that names them.
+  `ValueError` that names them, and so does a classifier's target of
+  continuous values. As in `interpret`, a column of text or decimals that all
+  spell numbers is continuous.
 - Python: `Ebm` and the fitted estimators can be pickled (so also saved with
   `joblib` and sent to other processes) and copied with `copy.deepcopy`.
   Scores are bit-identical, and edits and the fields kept by
   `keep_all_fields` are included. `copy.copy(ebm)` now gives an independent
   model too: before, editing the copy also edited the original.
+- Rust: `ebm::train::default_kind(column)`, the kind of feature training makes
+  of a column when it isn't given.
 - Rust: `ebm::arrow_columns(batch, names, f)` reads named columns of an
   Arrow record batch without a model (feature `arrow`).
 - Rust: fill one `Binned` batch by batch, without gathering the raw columns
@@ -54,6 +58,20 @@ All notable changes to this project are listed here. The format follows
   two. `bin_columns` takes no type parameter and no longer fails with
   `BinIndexTooSmall`; `Binned::column` returns a `BinColumn` (`U8`, `U16` or
   `U32` slice) instead of `&[B]`.
+
+### Fixed
+
+- Python: a DataFrame whose column names aren't text, such as
+  `pd.DataFrame(array)`, no longer fails with `input has no column named '0'`:
+  names go by their text, as in `interpret`. A model trained without names (on
+  a numpy array) reads the columns of a pandas, polars or Arrow table in order.
+- Python: scoring a large batch in a process forked from one that had already
+  scored a large batch (`multiprocessing`, gunicorn workers) no longer hangs.
+- Saving a model (`Ebm::to_path`, and `save` in Python) replaces an existing
+  file only once the new one is complete. Before, a save that failed, on a full
+  disk for example, destroyed the model that was there.
+- An I/O error while writing a model is `Error::Io` (`OSError` in Python)
+  instead of `Error::Json` (`ValueError`).
 
 ### Documentation
 

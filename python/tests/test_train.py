@@ -4,6 +4,7 @@ interpret."""
 
 from __future__ import annotations
 
+import decimal
 import json
 import subprocess
 import sys
@@ -401,7 +402,7 @@ def test_more_inputs() -> None:
         (lambda d: ({"x": "text"}, d["binary"]), TypeError, "1-D array"),
         (lambda d: ("text", d["binary"]), TypeError, "text"),
         (lambda d: (np.zeros((600, 2, 2)), d["binary"]), ValueError, "2-D"),
-        (lambda d: (d["columns"], d["binary"].reshape(-1, 1)), ValueError, "1-D"),
+        (lambda d: (d["columns"], d["binary"].reshape(-1, 2)), ValueError, "1-D"),
         (lambda d: (d["columns"], [None] * 600), TypeError, "class labels"),
     ],
 )
@@ -456,9 +457,9 @@ def test_bad_regressor_input() -> None:
     d = data()
     reg = ExplainableBoostingRegressor(**FAST)
     with pytest.raises(ValueError, match="1-D"):
-        reg.fit(d["columns"], d["value"].reshape(-1, 1))
+        reg.fit(d["columns"], d["value"].reshape(-1, 2))
     with pytest.raises(ValueError, match="sample_weight"):
-        reg.fit(d["columns"], d["value"], sample_weight=np.ones((600, 1)))
+        reg.fit(d["columns"], d["value"], sample_weight=np.ones((600, 2)))
     with pytest.raises(ValueError, match="unique"):
         ExplainableBoostingRegressor(feature_names=["a", "a"]).fit(np.zeros((600, 2)), d["value"])
     with pytest.raises(ValueError, match="feature_names"):
@@ -578,3 +579,107 @@ def test_without_scikit_learn() -> None:
     assert reg.score([1, 2, 3], [1.0, 2.0, 3.0]) == pytest.approx(0.0)
     assert reg.score([1, 2], [2.0, 2.0]) == 0.0
     assert reg._estimator_type == "regressor"
+
+
+def numeric_text(n: int = 500) -> tuple[list[str], np.ndarray]:
+    """Numbers written as text, and a target that follows them."""
+    rng = np.random.default_rng(0)
+    z = np.round(rng.normal(0, 50, n), 2)
+    return [f"{v:.2f}" for v in z], z / 50
+
+
+@pytest.mark.parametrize("source", ["pandas", "object", "polars", "pyarrow", "dict", "rows"])
+@pytest.mark.parametrize("decimals", [False, True])
+def test_numbers_as_text_or_decimals_are_continuous(source: str, decimals: bool) -> None:
+    """As in interpret: as categories, each would be too rare to learn from."""
+    text, y = numeric_text()
+    values: list[Any] = [decimal.Decimal(t) for t in text] if decimals else list(text)
+    values[3] = None
+    X: Any
+    if source in ("pandas", "object"):
+        pd = pytest.importorskip("pandas")
+        X = pd.DataFrame({"z": pd.Series(values, dtype=object if source == "object" else None)})
+    elif source == "polars":
+        X = pytest.importorskip("polars").DataFrame({"z": values})
+    elif source == "pyarrow":
+        X = pytest.importorskip("pyarrow").table({"z": values})
+    else:
+        X = {"z": values} if source == "dict" else [[v] for v in values]
+    reg = ExplainableBoostingRegressor(**FAST).fit(X, y)
+    assert reg.ebm_.feature_types == ["continuous"]
+    assert reg.score(X, y) > 0.95
+
+
+def test_text_kinds_match_interpret() -> None:
+    glassbox = pytest.importorskip("interpret.glassbox")
+    pd = pytest.importorskip("pandas")
+    columns: dict[str, Any] = {
+        "digits": ["1", "2", "3", "10"],
+        "spaces": [" 1", "2 ", "3", "4"],
+        "exponents": ["1e3", "-2.5E-2", "inf", "0"],
+        "missing": ["1", None, "3", "4"],
+        "one word": ["1", "2", "3", "x"],
+        "empty": ["1", "2", "3", ""],
+        "words": ["a", "b", "c", "d"],
+        "category": pd.Categorical(["1", "2", "3", "4"]),
+        "numbers and text": pd.Series([1, 2.5, "3", 4], dtype=object),
+        "numbers and words": pd.Series([1, 2.5, "x", 4], dtype=object),
+    }
+    df = pd.concat([pd.DataFrame(columns)] * 20, ignore_index=True)
+    df["category"] = df["category"].astype("category")
+    y = np.arange(len(df)) % 4 / 4.0
+    small: dict[str, Any] = {"outer_bags": 1, "max_rounds": 5, "interactions": 0}
+    theirs = glassbox.ExplainableBoostingRegressor(n_jobs=1, **small).fit(df, y)
+    ours = ExplainableBoostingRegressor(**small).fit(df, y)
+    assert dict(zip(df.columns, ours.ebm_.feature_types, strict=True)) == dict(
+        zip(df.columns, theirs.feature_types_in_, strict=True)
+    )
+
+
+def test_a_target_in_one_column() -> None:
+    d = data()
+    X, y = d["columns"], d["binary"]
+    want = ExplainableBoostingClassifier(**FAST).fit(X, y, np.ones(len(y))).decision_function(X)
+    column = ExplainableBoostingClassifier(**FAST).fit(X, y.reshape(-1, 1), np.ones((len(y), 1)))
+    np.testing.assert_array_equal(column.decision_function(X), want)
+    value = d["value"]
+    reg = ExplainableBoostingRegressor(**FAST).fit(X, value.reshape(-1, 1))
+    np.testing.assert_array_equal(
+        reg.predict(X), ExplainableBoostingRegressor(**FAST).fit(X, value).predict(X)
+    )
+    with pytest.raises(ValueError, match="y must be 1-D"):
+        ExplainableBoostingClassifier(**FAST).fit(X, np.column_stack([y, y]))
+
+
+def test_a_classifier_refuses_a_continuous_target() -> None:
+    d = data()
+    with pytest.raises(ValueError, match="continuous"):
+        ExplainableBoostingClassifier(**FAST).fit(d["columns"], d["value"])
+    # A few float labels are classes.
+    y = np.where(d["binary"] == 1, 1.5, 0.5)
+    assert list(ExplainableBoostingClassifier(**FAST).fit(d["columns"], y).classes_) == [0.5, 1.5]
+
+
+def test_columns_without_names() -> None:
+    """DataFrames whose columns are numbers, and models trained without names."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(300, 3))
+    y = X[:, 0] - X[:, 2]
+    reg = ExplainableBoostingRegressor(**FAST).fit(X, y)
+    want = reg.predict(X)
+    numbered = ExplainableBoostingRegressor(**FAST).fit(pd.DataFrame(X), y)
+    np.testing.assert_array_equal(numbered.predict(pd.DataFrame(X)), want)
+    np.testing.assert_array_equal(numbered.predict({j: X[:, j] for j in (2, 0, 1)}), want)
+    np.testing.assert_array_equal(numbered.predict(pd.DataFrame(X)[[2, 1, 0]]), want)
+    named = pd.DataFrame(X, columns=["a", "b", "c"])
+    np.testing.assert_array_equal(reg.predict(named), want)
+    np.testing.assert_array_equal(reg.predict(pd.DataFrame(X)), want)
+    with pytest.raises(ValueError, match="2 columns but the model has 3"):
+        reg.predict(named[["a", "b"]])
+    # A model with names keeps to them.
+    with pytest.raises(KeyError, match="no column named 'a'"):
+        ExplainableBoostingRegressor(**FAST).fit(named, y).predict(pd.DataFrame(X))
+    pl = pytest.importorskip("polars")
+    np.testing.assert_array_equal(reg.predict(pl.from_pandas(named)), want)
+    np.testing.assert_array_equal(reg.predict(pl.from_pandas(named).to_arrow()), want)
