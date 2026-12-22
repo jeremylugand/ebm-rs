@@ -181,10 +181,10 @@ doesn't quite: in a continuous column of a numpy object array that also contains
 text, it converts every value to text first, so `True` becomes `"True"` (unknown
 bin, instead of 1) and `np.float32(0.1)` becomes `"0.1"` (instead of its exact
 value). ebm-rs reads them as 1 and as the exact value. Likewise on a categorical
-feature, `interpret` reads a bool as the category `"1"`/`"0"`, except when every
-other value in the column is text, bytes or an int, where it reads `"True"`/`"False"`;
-ebm-rs always reads `"1"`/`"0"`. Lists, tuples, dicts and sets
-are refused as values for any feature; `interpret` refuses them on categorical
+feature, `interpret` reads a Python bool as the category `"1"`/`"0"`, except when every
+other value in the column is text, bytes or an int (missing values, NaN included,
+don't count), where it reads `"True"`/`"False"`; ebm-rs always reads `"1"`/`"0"`.
+Lists, tuples, dicts and sets are refused as values for any feature; `interpret` refuses them on categorical
 features and scores them as unknown on continuous ones.
 
 ## Speed
