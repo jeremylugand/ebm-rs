@@ -49,13 +49,13 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use serde_json::{Map, Value as Json, json};
-
 use crate::batch::Column;
 use crate::error::{Error, Result};
-use crate::json::ClassLabel;
-use crate::model::{Ebm, FeatureKind, LoadOptions};
-use crate::write::{class_label, float, floats, nest};
+use crate::json::{
+    CategoryEntry, ClassLabel, Classes, JsonF64, RawEbm, RawFeature, RawFile, RawOutput, RawTerm,
+};
+use crate::kept::{Fields, Kept};
+use crate::model::{Ebm, FeatureKind};
 
 pub use bin::default_kind;
 use bin::{BinnedFeature, Binning};
@@ -451,7 +451,7 @@ impl EbmTrainer {
             cancel,
         };
         let model = finish(&data, &terms, bags)?;
-        to_ebm(&data, &terms, classes.as_deref(), &model)
+        to_ebm(&data, &terms, classes, model)
     }
 
     fn check(
@@ -727,8 +727,8 @@ struct Model {
     bagged_intercept: Vec<Vec<f64>>,
     term_scores: Vec<Vec<f64>>,
     standard_deviations: Vec<Vec<f64>>,
-    /// Per term, per bag.
-    bagged_scores: Vec<Vec<Vec<f64>>>,
+    /// Per term: the table of each bag, one after the other.
+    bagged_scores: Vec<Vec<f64>>,
     /// Per term: the training weight in each bin.
     bin_weights: Vec<Vec<f64>>,
     /// Per bag: the weight of its training rows.
@@ -807,21 +807,27 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Result<M
         .collect();
     let mut term_scores = Vec::with_capacity(n_terms);
     let mut standard_deviations = Vec::with_capacity(n_terms);
+    let mut bagged_scores = Vec::with_capacity(n_terms);
     for t in 0..n_terms {
+        // Moved out of the bags, so that two copies of all the tables, which
+        // can be most of the memory of training, never exist at once.
         let len = bags[0].tables[t].len();
+        let mut bagged = Vec::with_capacity(len * bags.len());
+        for bag in &mut bags {
+            bagged.append(&mut std::mem::take(&mut bag.tables[t]));
+        }
+        let of_bags = |i: usize| bagged[i..].iter().step_by(len);
         let mean: Vec<f64> = (0..len)
-            .map(|i| mean_of(&mut bags.iter().map(|b| b.tables[t][i])))
+            .map(|i| mean_of(&mut of_bags(i).copied()))
             .collect();
         let std: Vec<f64> = (0..len)
-            .map(|i| mean_of(&mut bags.iter().map(|b| (b.tables[t][i] - mean[i]).powi(2))).sqrt())
+            .map(|i| mean_of(&mut of_bags(i).map(|s| (s - mean[i]).powi(2))).sqrt())
             .collect();
         term_scores.push(mean);
         standard_deviations.push(std);
+        bagged_scores.push(bagged);
     }
     let mut bagged_intercept: Vec<Vec<f64>> = bags.iter().map(|b| b.intercept.clone()).collect();
-    let bagged_scores: Vec<Vec<Vec<f64>>> = (0..n_terms)
-        .map(|t| bags.iter().map(|b| b.tables[t].clone()).collect())
-        .collect();
 
     // Fit the intercept to every row, with the terms fixed.
     let n = data.n_rows();
@@ -949,127 +955,144 @@ fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Resu
     }
 }
 
-/// Build the model as `interpret`'s JSON, with every field `interpret`
-/// needs to load it back (those of `detail="all"`), and load it.
+/// Build the model as if read from a file with every field `interpret` needs
+/// to load it back (those of `detail="all"`).
 fn to_ebm(
     data: &Data<'_>,
     terms: &[Vec<usize>],
-    classes: Option<&[ClassLabel]>,
-    model: &Model,
+    classes: Option<Vec<ClassLabel>>,
+    model: Model,
 ) -> Result<Ebm> {
-    let mut scores = model
-        .term_scores
-        .iter()
-        .chain(&model.standard_deviations)
-        .chain([&model.intercept])
-        .flatten();
-    if !scores.all(|s| s.is_finite()) {
+    let finite = |table: &Vec<f64>| table.iter().all(|s| s.is_finite());
+    if !(model.term_scores.iter().all(finite)
+        && model.standard_deviations.iter().all(finite)
+        && finite(&model.intercept))
+    {
         return Err(Error::Training(
             "the scores became infinite; a lower learning_rate may help".into(),
         ));
     }
-    let features = data.features;
-    let objective = data.objective;
-    let k = objective.n_scores();
-    let mut output = Map::new();
-    match classes {
-        Some(classes) => {
-            output.insert("task".into(), json!("classification"));
-            output.insert(
-                "classes".into(),
-                Json::Array(classes.iter().map(class_label).collect()),
-            );
-        }
-        None => {
-            output.insert("task".into(), json!("regression"));
-        }
-    }
+    let k = data.objective.n_scores();
+    let n_bags = model.bag_weights.len();
+    let named = |fields: Vec<(&str, Kept)>| -> Fields {
+        let fields = fields.into_iter();
+        fields.map(|(name, v)| (name.to_string(), v)).collect()
+    };
+    let wrap = |xs: &[f64]| xs.iter().copied().map(JsonF64).collect::<Vec<_>>();
+
+    let mut target_range = Vec::new();
     if let Labels::Values(y) = data.labels {
         let low = y.iter().copied().fold(f64::INFINITY, f64::min);
         let high = y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        output.insert("min_target".into(), float(low));
-        output.insert("max_target".into(), float(high));
+        target_range = vec![
+            ("min_target", Kept::float(low)),
+            ("max_target", Kept::float(high)),
+        ];
     }
-    let link = match objective {
+    let task = match classes {
+        Some(_) => "classification",
+        None => "regression",
+    };
+    let link = match data.objective {
         Objective::Rmse => "identity",
         Objective::Binary => "logit",
         Objective::Multiclass(_) => "mlogit",
     };
-    output.insert("link".into(), json!(link));
-    output.insert("link_param".into(), float(f64::NAN));
+    let output = RawOutput {
+        task: task.into(),
+        classes: Classes(classes),
+        link: link.into(),
+        link_param: Some(JsonF64(f64::NAN)),
+        others: named(target_range),
+    };
 
-    let features_json: Vec<Json> = features
-        .iter()
-        .map(|f| match &f.binning {
+    let features = data.features.iter().map(|f| {
+        let mut others = vec![("num_unique_vals", Kept::integer(f.summary.n_unique))];
+        let (kind, cuts, categories) = match &f.binning {
             Binning::Continuous(cuts) => {
-                let mut levels = vec![floats(cuts)];
-                if let Some(pair) = &f.pair {
-                    levels.push(floats(&pair.cuts));
-                }
-                let mut feature = json!({
-                    "name": f.name,
-                    "type": "continuous",
-                    "num_unique_vals": f.summary.n_unique,
-                    "cuts": levels,
-                });
+                let mut levels = vec![wrap(cuts)];
+                levels.extend(f.pair.iter().map(|pair| wrap(&pair.cuts)));
                 if let Some((low, high, histogram)) = &f.summary.range {
-                    feature["min"] = float(*low);
-                    feature["max"] = float(*high);
-                    feature["histogram_weights"] = floats(histogram);
+                    let shape = vec![histogram.len()];
+                    others.extend([
+                        ("min", Kept::float(*low)),
+                        ("max", Kept::float(*high)),
+                        ("histogram_weights", Kept::floats(histogram.clone(), shape)),
+                    ]);
                 }
-                feature
+                ("continuous", Some(levels), None)
             }
-            Binning::Nominal(categories) => json!({
-                "name": f.name,
-                "type": "nominal",
-                "num_unique_vals": f.summary.n_unique,
-                "categories": [categories],
-            }),
-        })
-        .collect();
-    debug_assert!(features.iter().all(|f| f.kind() != FeatureKind::Ordinal));
-
-    let terms_json: Vec<Json> = terms
-        .iter()
-        .enumerate()
-        .map(|(t, feats)| {
-            let mut shape = data.term_axes(feats);
-            let weights_shape = shape.clone();
-            if k > 1 {
-                shape.push(k);
+            Binning::Nominal(categories) => {
+                let one = |c: &String| CategoryEntry::One(c.clone());
+                let level = categories.iter().map(one).collect();
+                ("nominal", None, Some(vec![level]))
             }
-            let bagged: Vec<Json> = model.bagged_scores[t]
-                .iter()
-                .map(|s| nest(s, &shape))
-                .collect();
-            json!({
-                "term_features": feats.iter().map(|&f| features[f].name.as_str()).collect::<Vec<_>>(),
-                "scores": nest(&model.term_scores[t], &shape),
-                "standard_deviations": nest(&model.standard_deviations[t], &shape),
-                "bagged_scores": bagged,
-                "bin_weights": nest(&model.bin_weights[t], &weights_shape),
-            })
-        })
-        .collect();
-
-    let bagged_intercept: Vec<Json> = model
-        .bagged_intercept
-        .iter()
-        .map(|b| if k == 1 { float(b[0]) } else { floats(b) })
-        .collect();
-    let doc = json!({
-        "version": "1.0",
-        "ebm": {
-            "outputs": [output],
-            "intercept": floats(&model.intercept),
-            "bagged_intercept": bagged_intercept,
-            "bag_weights": floats(&model.bag_weights),
-            "best_iteration": model.steps,
-            "implementation": "ebm-rs",
-            "features": features_json,
-            "terms": terms_json,
-        },
+        };
+        RawFeature {
+            name: f.name.clone(),
+            kind: kind.into(),
+            categories,
+            cuts,
+            others: named(others),
+        }
     });
-    let text = serde_json::to_string(&doc)?;
-    Ebm::from_json_str_with(&text, &LoadOptions::new().keep_all_fields(true))
+
+    let tables = model
+        .term_scores
+        .into_iter()
+        .zip(model.standard_deviations)
+        .zip(model.bagged_scores.into_iter().zip(model.bin_weights));
+    let raw_terms =
+        terms
+            .iter()
+            .zip(tables)
+            .map(|(feats, ((scores, deviations), (bagged, weights)))| {
+                let axes = data.term_axes(feats);
+                let mut shape = axes.clone();
+                if k > 1 {
+                    shape.push(k);
+                }
+                let bagged_shape = [&[n_bags], shape.as_slice()].concat();
+                let name = |&f: &usize| data.features[f].name.clone();
+                RawTerm {
+                    term_features: feats.iter().map(name).collect(),
+                    scores: Kept::floats(scores, shape.clone()),
+                    others: named(vec![
+                        ("standard_deviations", Kept::floats(deviations, shape)),
+                        ("bagged_scores", Kept::floats(bagged, bagged_shape)),
+                        ("bin_weights", Kept::floats(weights, axes)),
+                    ]),
+                }
+            });
+
+    let intercept_shape = if k == 1 {
+        vec![n_bags]
+    } else {
+        vec![n_bags, k]
+    };
+    let bagged_intercept = model.bagged_intercept.concat();
+    let steps_shape = vec![model.steps.len(), n_bags];
+    let others = named(vec![
+        (
+            "bagged_intercept",
+            Kept::floats(bagged_intercept, intercept_shape),
+        ),
+        ("bag_weights", Kept::floats(model.bag_weights, vec![n_bags])),
+        (
+            "best_iteration",
+            Kept::integers(model.steps.concat(), steps_shape),
+        ),
+        ("implementation", Kept::Other("ebm-rs".into())),
+    ]);
+    Ebm::from_raw_keeping_all(RawFile {
+        version: "1.0".into(),
+        ebm: RawEbm {
+            outputs: vec![output],
+            intercept: wrap(&model.intercept),
+            features: features.collect(),
+            terms: raw_terms.collect(),
+            others,
+        },
+        others: Fields::new(),
+    })
 }

@@ -49,9 +49,20 @@ All notable changes to this project are listed here. The format follows
   first_row, columns)` for each batch, in any order. Rows that don't fit fail
   with the new `Error::BinnedRows`.
 - Rust: `Binned::memory_size`, the bytes its bin indexes take.
+- Save a model without the fields scoring doesn't need (bagged scores,
+  standard deviations, ...), for a file several times smaller with the same
+  scores: `WriteOptions` with `Ebm::to_path_with`, `to_writer_with` and
+  `to_json_string_with` in Rust, `keep_all_fields=False` in Python's `save`
+  and `to_json`.
 
 ### Changed
 
+- Models hold the fields kept with `keep_all_fields` as plain arrays instead of
+  parsed JSON, and are read and written as a stream. For a model of 354 MB:
+  loading it with every field takes 220 MB of memory instead of 1.6 GB, loading
+  it for scoring 60 MB instead of 510 MB, and saving it 1 MB instead of 580 MB.
+  Files over 16 MB load slower for scoring (0.6 s instead of 0.35 s for this
+  one); smaller ones are still read whole. Written files are the same.
 - **Breaking (Rust):** `Binned` is no longer generic over its index type: each
   binning is stored in the smallest of `u8`, `u16` and `u32` that holds its
   bins, so interactions take one byte per row even when a main term needs

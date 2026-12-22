@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::error::{Error, Result};
 
-use super::bin::BinnedFeature;
+use super::bin::{Bin, BinColumn, BinnedFeature, with_bins};
 use super::fastmath;
 use super::rng::Rng;
 
@@ -130,11 +130,11 @@ impl Data<'_> {
     /// The cell of a term's table that row `r` falls in (first feature major).
     pub fn term_bin(&self, term: &[usize], r: usize) -> usize {
         match *term {
-            [f] => self.features[f].bins[r] as usize,
+            [f] => self.features[f].bins.get(r),
             [a, b] => {
                 let (bins_a, _) = self.features[a].level(true);
                 let (bins_b, n_b) = self.features[b].level(true);
-                bins_a[r] as usize * n_b + bins_b[r] as usize
+                bins_a.get(r) * n_b + bins_b.get(r)
             }
             _ => unreachable!("terms have one or two features"),
         }
@@ -363,63 +363,6 @@ impl Ord for Key {
     }
 }
 
-/// A bin index type: one column's bins are stored in the narrowest that fits.
-trait Bin: Copy + Send + Sync {
-    fn index(self) -> usize;
-}
-impl Bin for u8 {
-    #[inline(always)]
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-impl Bin for u16 {
-    #[inline(always)]
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-impl Bin for u32 {
-    #[inline(always)]
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// One feature's bins for the rows of one part of a bag. Narrow bins halve
-/// to quarter the memory each step streams through.
-enum BinColumn {
-    U8(Vec<u8>),
-    U16(Vec<u16>),
-    U32(Vec<u32>),
-}
-
-impl BinColumn {
-    /// A term's bins for these rows.
-    fn gather(data: &Data<'_>, term: &[usize], rows: &[usize]) -> Self {
-        let n_bins = data.term_n_bins(term);
-        let bin = |r: usize| data.term_bin(term, r);
-        if n_bins <= 1 << 8 {
-            BinColumn::U8(rows.iter().map(|&r| bin(r) as u8).collect())
-        } else if n_bins <= 1 << 16 {
-            BinColumn::U16(rows.iter().map(|&r| bin(r) as u16).collect())
-        } else {
-            BinColumn::U32(rows.iter().map(|&r| bin(r) as u32).collect())
-        }
-    }
-}
-
-/// Run `$body` with `$bins` bound to the column's slice, whatever its type.
-macro_rules! with_bins {
-    ($column:expr, $bins:ident => $body:expr) => {
-        match $column {
-            BinColumn::U8($bins) => $body,
-            BinColumn::U16($bins) => $body,
-            BinColumn::U32($bins) => $body,
-        }
-    };
-}
-
 /// The training or the validation rows of a bag, gathered together.
 struct Part {
     /// Per term.
@@ -435,7 +378,10 @@ impl Part {
         Part {
             bins: terms
                 .iter()
-                .map(|t| BinColumn::gather(data, t, rows))
+                .map(|t| {
+                    let bins = rows.iter().map(|&r| data.term_bin(t, r));
+                    BinColumn::new(data.term_n_bins(t), bins)
+                })
                 .collect(),
             y: rows.iter().map(|&r| data.labels.get(r)).collect(),
             w: rows.iter().map(|&r| data.weights[r]).collect(),
@@ -466,7 +412,7 @@ impl Part {
 struct Histogram {
     g: Vec<f64>,
     h: Vec<f64>,
-    count: Vec<usize>,
+    count: Vec<u32>,
 }
 
 impl Histogram {
@@ -751,7 +697,7 @@ impl Leaf {
             self.g[c] += hist.g[bin * k + c];
             self.h[c] += hist.h[bin * k + c];
         }
-        self.count += hist.count[bin];
+        self.count += hist.count[bin] as usize;
     }
 
     #[inline(always)]
@@ -812,6 +758,14 @@ impl Leaf {
     }
 }
 
+/// The hessian sum of each bin when a row's hessian is its weight.
+enum FixedHessians {
+    /// Every weight is one: they are the counts.
+    Counts,
+    /// Per term.
+    Sums(Vec<Vec<f64>>),
+}
+
 /// The boosting state of one bag.
 struct Booster<'a> {
     params: &'a Params,
@@ -819,7 +773,8 @@ struct Booster<'a> {
     k: usize,
     train: Part,
     validation: Part,
-    /// Gradients and hessians of the training rows, times their weights.
+    /// Gradients and hessians of the training rows, times their weights. No
+    /// hessians when they are fixed.
     grad: Vec<f64>,
     hess: Vec<f64>,
     train_weight: f64,
@@ -838,10 +793,9 @@ struct Booster<'a> {
     by_bin: Vec<Option<(Vec<u32>, Vec<u32>)>>,
     shapes: Vec<Shape>,
     /// Per term: the training rows in each bin, which never change.
-    counts: Vec<Vec<usize>>,
-    /// Per term, for RMSE only: the hessian sum of each bin (its training
-    /// weight), which never changes either.
-    fixed_hessians: Option<Vec<Vec<f64>>>,
+    counts: Vec<Vec<u32>>,
+    /// For RMSE only: the hessian sums, which never change either.
+    fixed_hessians: Option<FixedHessians>,
 }
 
 impl<'a> Booster<'a> {
@@ -885,7 +839,7 @@ impl<'a> Booster<'a> {
                 &mut hess[s],
             );
         }
-        let counts: Vec<Vec<usize>> = terms
+        let counts: Vec<Vec<u32>> = terms
             .iter()
             .zip(&train.bins)
             .map(|(t, column)| {
@@ -897,17 +851,19 @@ impl<'a> Booster<'a> {
             })
             .collect();
         let fixed_hessians = (data.objective == Objective::Rmse).then(|| {
-            terms
-                .iter()
-                .zip(&train.bins)
-                .map(|(t, column)| {
-                    let mut sums = vec![0.0; data.term_n_bins(t)];
-                    with_bins!(column, bins => for (&b, &h) in bins.iter().zip(&hess) {
-                        sums[b.index()] += h;
-                    });
-                    sums
-                })
-                .collect()
+            // The rows' own are only needed to sum them.
+            let hess = std::mem::take(&mut hess);
+            if hess.iter().all(|&h| h == 1.0) {
+                return FixedHessians::Counts;
+            }
+            let sums = terms.iter().zip(&train.bins).map(|(t, column)| {
+                let mut sums = vec![0.0; data.term_n_bins(t)];
+                with_bins!(column, bins => for (&b, &h) in bins.iter().zip(&hess) {
+                    sums[b.index()] += h;
+                });
+                sums
+            });
+            FixedHessians::Sums(sums.collect())
         });
         let by_bin = counts
             .iter()
@@ -930,7 +886,7 @@ impl<'a> Booster<'a> {
                 let mut at = 0u32;
                 starts.push(0);
                 for &c in counts {
-                    at += c as u32;
+                    at += c;
                     starts.push(at);
                 }
                 let mut next = starts.clone();
@@ -975,8 +931,14 @@ impl<'a> Booster<'a> {
         };
         hist.reset(n_bins, self.k);
         hist.count.copy_from_slice(&self.counts[fi]);
-        if let Some(sums) = &self.fixed_hessians {
-            hist.h.copy_from_slice(&sums[fi]);
+        match &self.fixed_hessians {
+            Some(FixedHessians::Counts) => {
+                for (h, &count) in hist.h.iter_mut().zip(&self.counts[fi]) {
+                    *h = f64::from(count);
+                }
+            }
+            Some(FixedHessians::Sums(sums)) => hist.h.copy_from_slice(&sums[fi]),
+            None => {}
         }
     }
 
@@ -1056,6 +1018,7 @@ impl<'a> Booster<'a> {
             let mut frequent: Vec<usize> = Vec::new();
             let mut rare: Vec<usize> = Vec::new();
             for (b, &count) in hist.count.iter().enumerate().take(n_bins - 1).skip(1) {
+                let count = count as usize;
                 if count >= p.min_cat_samples.max(1) {
                     frequent.push(b);
                 } else if count > 0 {
@@ -1139,7 +1102,7 @@ impl<'a> Booster<'a> {
             {
                 lg += hist.g[b];
                 lh += hist.h[b];
-                lc += hist.count[b];
+                lc += hist.count[b] as usize;
                 if lc < min_leaf {
                     continue;
                 }
@@ -1250,7 +1213,7 @@ impl<'a> Booster<'a> {
                 tg[x] += g[c * k + x];
                 th[x] += h[c * k + x];
             }
-            tc += count[c];
+            tc += count[c] as usize;
         }
         let cell = |d: usize, a: usize, b: usize| if d == 0 { a * n2 + b } else { b * n2 + a };
         let dims = |d: usize| if d == 0 { (n1, n2) } else { (n2, n1) };
@@ -1267,8 +1230,8 @@ impl<'a> Booster<'a> {
                     col_g[q * k + x] += g[c * k + x];
                     col_h[q * k + x] += h[c * k + x];
                 }
-                row_c[r] += count[c];
-                col_c[q] += count[c];
+                row_c[r] += count[c] as usize;
+                col_c[q] += count[c] as usize;
             }
         }
 
@@ -1374,12 +1337,12 @@ impl<'a> Booster<'a> {
                             low_g[b * k + x] += g[c * k + x];
                             low_h[b * k + x] += h[c * k + x];
                         }
-                        low_c[b] += count[c];
+                        low_c[b] += count[c] as usize;
                         for x in 0..k {
                             ltg[x] += g[c * k + x];
                             lth[x] += h[c * k + x];
                         }
-                        ltc += count[c];
+                        ltc += count[c] as usize;
                     }
                 }
                 if ltc < min_leaf {
@@ -1468,12 +1431,12 @@ impl<'a> Booster<'a> {
                         sg[b * k + x] += g[c * k + x];
                         sh[b * k + x] += h[c * k + x];
                     }
-                    sc[b] += count[c];
+                    sc[b] += count[c] as usize;
                     for x in 0..k {
                         tg[x] += g[c * k + x];
                         th[x] += h[c * k + x];
                     }
-                    *tc += count[c];
+                    *tc += count[c] as usize;
                 }
             }
             let low = side_split(
@@ -1554,7 +1517,7 @@ impl<'a> Booster<'a> {
         for c in 0..n {
             tg += g[c];
             th += h[c];
-            tc += count[c];
+            tc += count[c] as usize;
         }
         let cell = |d: usize, a: usize, b: usize| if d == 0 { a * n2 + b } else { b * n2 + a };
         let dims = |d: usize| if d == 0 { (n1, n2) } else { (n2, n1) };
@@ -1565,10 +1528,10 @@ impl<'a> Booster<'a> {
                 let c = r * n2 + q;
                 row_g[r] += g[c];
                 row_h[r] += h[c];
-                row_c[r] += count[c];
+                row_c[r] += count[c] as usize;
                 col_g[q] += g[c];
                 col_h[q] += h[c];
-                col_c[q] += count[c];
+                col_c[q] += count[c] as usize;
             }
         }
         let m = n1.max(n2);
@@ -1645,10 +1608,10 @@ impl<'a> Booster<'a> {
                         let c = cell(d, i - 1, b);
                         low_g[b] += g[c];
                         low_h[b] += h[c];
-                        low_c[b] += count[c];
+                        low_c[b] += count[c] as usize;
                         ltg += g[c];
                         lth += h[c];
-                        ltc += count[c];
+                        ltc += count[c] as usize;
                     }
                 }
                 if ltc < min_leaf {
@@ -1711,10 +1674,10 @@ impl<'a> Booster<'a> {
                     };
                     sg[b] += g[c];
                     sh[b] += h[c];
-                    sc[b] += count[c];
+                    sc[b] += count[c] as usize;
                     t.0 += g[c];
                     t.1 += h[c];
-                    t.2 += count[c];
+                    t.2 += count[c] as usize;
                 }
             }
             let low = side_split(&low_g[..ns], &low_h[..ns], &low_c[..ns], lt, rng);
@@ -1749,7 +1712,7 @@ impl<'a> Booster<'a> {
                 let leaf = &mut leaves[leaf_of(r, q)];
                 leaf.0 += g[c];
                 leaf.1 += h[c];
-                leaf.2 += count[c];
+                leaf.2 += count[c] as usize;
             }
         }
         let values = leaves.map(|(g, h, c)| one(g, h, c).values(p, max_update)[0]);
@@ -2039,16 +2002,18 @@ pub(crate) fn pair_strengths(
             &mut hess[span],
         );
     }
+    drop(scores);
     // Each feature's interaction bins for the training rows, gathered once.
-    let mut gathered: Vec<Option<Vec<u32>>> = vec![None; data.features.len()];
+    let mut gathered: Vec<Option<BinColumn>> = data.features.iter().map(|_| None).collect();
     for pair in pairs {
         for &f in pair {
             gathered[f].get_or_insert_with(|| {
-                let (bins, _) = data.features[f].level(true);
-                rows.iter().map(|&r| bins[r]).collect()
+                let (bins, n_bins) = data.features[f].level(true);
+                BinColumn::new(n_bins, rows.iter().map(|&r| bins.get(r)))
             });
         }
     }
+    drop(rows);
 
     let p = params;
     let min_leaf = p.min_samples_leaf.max(1);
@@ -2060,17 +2025,19 @@ pub(crate) fn pair_strengths(
             data.check_cancelled()?;
             let n1 = data.features[a].level(true).1;
             let n2 = data.features[b].level(true).1;
-            let bins_a = gathered[a].as_deref().expect("gathered above");
-            let bins_b = gathered[b].as_deref().expect("gathered above");
+            let bins_a = gathered[a].as_ref().expect("gathered above");
+            let bins_b = gathered[b].as_ref().expect("gathered above");
             hist.reset(n1 * n2, k);
-            for (i, (&x, &y)) in bins_a.iter().zip(bins_b).enumerate() {
-                let c = x as usize * n2 + y as usize;
-                hist.count[c] += 1;
-                for j in 0..k {
-                    hist.g[c * k + j] += grad[i * k + j];
-                    hist.h[c * k + j] += hess[i * k + j];
+            with_bins!(bins_a, bins_a => with_bins!(bins_b, bins_b => {
+                for (i, (&x, &y)) in bins_a.iter().zip(bins_b).enumerate() {
+                    let c = x.index() * n2 + y.index();
+                    hist.count[c] += 1;
+                    for j in 0..k {
+                        hist.g[c * k + j] += grad[i * k + j];
+                        hist.h[c * k + j] += hess[i * k + j];
+                    }
                 }
-            }
+            }));
             // prefix[(i, j)]: the sums over cells (< i, < j), on an
             // (n1 + 1) x (n2 + 1) grid.
             let m = n2 + 1;
@@ -2099,7 +2066,7 @@ pub(crate) fn pair_strengths(
             let sums = |at: usize, leaf: &mut Leaf| {
                 leaf.g.copy_from_slice(&prefix.g[at * k..(at + 1) * k]);
                 leaf.h.copy_from_slice(&prefix.h[at * k..(at + 1) * k]);
-                leaf.count = prefix.count[at];
+                leaf.count = prefix.count[at] as usize;
             };
             let mut total = Leaf::new(k);
             sums(n1 * m + n2, &mut total);

@@ -121,7 +121,11 @@ vary by up to 2×.
 - Output: an `Ebm` with standard deviations, bagged scores, bagged
   intercepts and bin weights, written in `interpret`'s JSON with the fields
   of `detail="all"` (except its settings), so that `interpret` 0.7.8 can load
-  it back with its private `_from_json`, for its plots.
+  it back with its private `_from_json`, for its plots. The model is built
+  from the tables, without going through the JSON, and holds them as plain
+  arrays: 8 bytes per number. `WriteOptions::keep_all_fields(false)`
+  (`save(path, keep_all_fields=False)` in Python) writes only what scoring
+  needs, a file several times smaller.
 - Bags trained in parallel with the `parallel` feature.
 - Training can be stopped: `EbmTrainer::cancel_flag` in Rust, Ctrl-C in
   Python. The flag is read at every boosting step, for no measurable cost.

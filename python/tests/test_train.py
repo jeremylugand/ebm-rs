@@ -147,6 +147,23 @@ def test_save_and_load(tmp_path: Path) -> None:
     )
 
 
+def test_save_only_what_scoring_needs(tmp_path: Path) -> None:
+    d = data()
+    clf = ExplainableBoostingClassifier(**FAST).fit(d["columns"], d["classes"])
+    clf.save(tmp_path / "full.json")
+    clf.save(tmp_path / "small.json", keep_all_fields=False)
+    small = (tmp_path / "small.json").read_text()
+    assert small == clf.to_json(keep_all_fields=False) == clf.ebm_.to_json(keep_all_fields=False)
+    assert 2 * len(small) < (tmp_path / "full.json").stat().st_size
+    assert "bagged_scores" in clf.to_json()
+
+    loaded = Ebm.load(tmp_path / "small.json", keep_all_fields=True)
+    assert loaded.standard_deviations(0) is None
+    np.testing.assert_array_equal(
+        loaded.predict_proba(d["columns"]), clf.predict_proba(d["columns"])
+    )
+
+
 def test_errors() -> None:
     d = data()
     clf = ExplainableBoostingClassifier(**FAST)

@@ -76,6 +76,7 @@ clf = ExplainableBoostingClassifier().fit(X_train, y_train)
 proba = clf.predict_proba(X_test)
 
 clf.save("model.json")  # load it with Ebm.load, from Python or Rust
+clf.save("small.json", keep_all_fields=False)  # only what predicting needs
 clf.ebm_  # the trained model, as an Ebm
 ```
 

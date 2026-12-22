@@ -40,6 +40,7 @@ mod batch;
 mod binned;
 mod error;
 mod json;
+mod kept;
 mod model;
 #[cfg(feature = "train")]
 pub mod train;
@@ -55,3 +56,4 @@ pub use binned::{BinColumn, Binned};
 pub use error::{Error, Result};
 pub use json::ClassLabel;
 pub use model::{Ebm, Explanation, FeatureKind, Link, LoadOptions, Prediction, Task, Value};
+pub use write::WriteOptions;

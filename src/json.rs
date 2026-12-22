@@ -1,96 +1,176 @@
 //! Raw serde mirror of the JSON written by `interpret`'s `EBMModel.to_json()`.
 //!
-//! Only the fields needed for inference are read; everything else (bagged
-//! scores, standard deviations, histograms, ...) is ignored here, and read
-//! by `write::Extra` only when the caller asks to keep it.
+//! Only the fields needed for inference are named here. The others (bagged
+//! scores, standard deviations, histograms, ...) are skipped, or kept when the
+//! caller asks for it: that is the type parameter of each struct.
 
-use serde::Deserialize;
-use serde::de::{self, Deserializer, Visitor};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::ser::{Serialize, Serializer};
 use std::fmt;
+use std::marker::PhantomData;
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct RawFile {
-    pub version: String,
-    pub ebm: RawEbm,
+use crate::kept::{Fields, Kept};
+
+/// What to do with the fields of an object that scoring doesn't need.
+pub(crate) trait Others: Default {
+    fn read<'de, A: MapAccess<'de>>(&mut self, key: String, map: &mut A) -> Result<(), A::Error>;
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct RawEbm {
-    pub outputs: Vec<RawOutput>,
-    pub intercept: Vec<JsonF64>,
-    pub features: Vec<RawFeature>,
-    pub terms: Vec<RawTerm>,
+/// Skip them.
+#[derive(Debug, Default)]
+pub(crate) struct Skipped;
+
+impl Others for Skipped {
+    fn read<'de, A: MapAccess<'de>>(&mut self, _: String, map: &mut A) -> Result<(), A::Error> {
+        map.next_value::<IgnoredAny>().map(|_| ())
+    }
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct RawOutput {
-    pub task: String,
-    #[serde(default, deserialize_with = "deserialize_classes")]
-    pub classes: Option<Vec<ClassLabel>>,
-    pub link: String,
-    #[serde(default)]
-    pub link_param: Option<JsonF64>,
+impl Others for Fields {
+    fn read<'de, A: MapAccess<'de>>(&mut self, key: String, map: &mut A) -> Result<(), A::Error> {
+        let value = map.next_value()?;
+        self.insert(key, value);
+        Ok(())
+    }
 }
 
-fn deserialize_classes<'de, D>(d: D) -> Result<Option<Vec<ClassLabel>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    // Keep integer tokens distinct from float tokens even outside the i64 range.
-    // Deserializing the untagged enum directly would round those tokens to f64.
-    let labels = Option::<Vec<&serde_json::value::RawValue>>::deserialize(d)?;
-    labels
-        .map(|labels| {
-            labels
-                .into_iter()
-                .map(|label| {
-                    let text = label.get();
-                    if (text.as_bytes()[0].is_ascii_digit() || text.starts_with('-'))
-                        && !text.contains(['.', 'e', 'E'])
-                    {
-                        return text.parse().map(ClassLabel::Int).map_err(|_| {
-                            de::Error::custom("integer class label is outside the int64 range")
-                        });
+/// A struct read from a JSON object, with the fields it doesn't name in
+/// `others`. (`#[serde(flatten)]` would do the same through a copy of every
+/// field in memory.) A field is `required`, or `optional` with a default.
+macro_rules! object {
+    (@take $name:literal $value:ident required) => {
+        $value.ok_or_else(|| de::Error::missing_field($name))?
+    };
+    (@take $name:literal $value:ident optional) => {
+        $value.unwrap_or_default()
+    };
+    ($(#[$doc:meta])* $type:ident {
+        $($(#[$field_doc:meta])* $field:ident: $t:ty = $name:literal $need:ident,)*
+    }) => {
+        $(#[$doc])*
+        #[derive(Debug)]
+        pub(crate) struct $type<O> {
+            $($(#[$field_doc])* pub $field: $t,)*
+            pub others: O,
+        }
+
+        impl<'de, O: Others> Deserialize<'de> for $type<O> {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V<O>(PhantomData<O>);
+                impl<'de, O: Others> Visitor<'de> for V<O> {
+                    type Value = $type<O>;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("an object")
                     }
-                    serde_json::from_str(text).map_err(de::Error::custom)
-                })
-                .collect()
-        })
-        .transpose()
+                    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<$type<O>, A::Error> {
+                        $(let mut $field: Option<$t> = None;)*
+                        let mut others = O::default();
+                        while let Some(key) = map.next_key::<String>()? {
+                            match key.as_str() {
+                                $($name => {
+                                    if $field.is_some() {
+                                        return Err(de::Error::duplicate_field($name));
+                                    }
+                                    $field = Some(map.next_value()?);
+                                })*
+                                _ => others.read(key, &mut map)?,
+                            }
+                        }
+                        Ok($type {
+                            $($field: object!(@take $name $field $need),)*
+                            others,
+                        })
+                    }
+                }
+                d.deserialize_map(V(PhantomData))
+            }
+        }
+    };
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct RawFeature {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// One entry per binning level. Each level lists the categories in bin
-    /// order (position `i` is bin `i + 1`); an entry that is itself a list means
-    /// several categories share one bin.
-    #[serde(default)]
-    pub categories: Option<Vec<Vec<CategoryEntry>>>,
-    /// One list of cut points per binning level.
-    #[serde(default)]
-    pub cuts: Option<Vec<Vec<JsonF64>>>,
+object! {
+    RawFile {
+        version: String = "version" required,
+        ebm: RawEbm<O> = "ebm" required,
+    }
 }
 
-#[derive(Debug, Deserialize)]
+object! {
+    RawEbm {
+        outputs: Vec<RawOutput<O>> = "outputs" required,
+        intercept: Vec<JsonF64> = "intercept" required,
+        features: Vec<RawFeature<O>> = "features" required,
+        terms: Vec<RawTerm<O>> = "terms" required,
+    }
+}
+
+object! {
+    RawOutput {
+        task: String = "task" required,
+        classes: Classes = "classes" optional,
+        link: String = "link" required,
+        link_param: Option<JsonF64> = "link_param" optional,
+    }
+}
+
+object! {
+    RawFeature {
+        name: String = "name" required,
+        kind: String = "type" required,
+        /// One entry per binning level. Each level lists the categories in bin
+        /// order (position `i` is bin `i + 1`); an entry that is itself a list
+        /// means several categories share one bin.
+        categories: Option<Vec<Vec<CategoryEntry>>> = "categories" optional,
+        /// One list of cut points per binning level.
+        cuts: Option<Vec<Vec<JsonF64>>> = "cuts" optional,
+    }
+}
+
+object! {
+    RawTerm {
+        term_features: Vec<String> = "term_features" required,
+        /// Nested arrays: one axis per feature, plus a trailing class axis for
+        /// multiclass models.
+        scores: Kept = "scores" required,
+    }
+}
+
+/// The class labels of a classifier, if any.
+#[derive(Debug, Default)]
+pub(crate) struct Classes(pub Option<Vec<ClassLabel>>);
+
+impl<'de> Deserialize<'de> for Classes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Keep integer tokens distinct from float tokens even outside the i64 range.
+        // Deserializing the untagged enum directly would round those tokens to f64.
+        let labels = Option::<Vec<Box<serde_json::value::RawValue>>>::deserialize(d)?;
+        let label = |label: Box<serde_json::value::RawValue>| {
+            let text = label.get();
+            if (text.as_bytes()[0].is_ascii_digit() || text.starts_with('-'))
+                && !text.contains(['.', 'e', 'E'])
+            {
+                return text.parse().map(ClassLabel::Int).map_err(|_| {
+                    de::Error::custom("integer class label is outside the int64 range")
+                });
+            }
+            serde_json::from_str(text).map_err(de::Error::custom)
+        };
+        labels
+            .map(|labels| labels.into_iter().map(label).collect())
+            .transpose()
+            .map(Classes)
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
 pub(crate) enum CategoryEntry {
     One(String),
     Many(Vec<String>),
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct RawTerm {
-    pub term_features: Vec<String>,
-    /// Nested arrays: one axis per feature, plus a trailing class axis for
-    /// multiclass models.
-    pub scores: serde_json::Value,
-}
-
 /// A class label as stored by `interpret` (ints, strings, floats or bools).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum ClassLabel {
@@ -153,5 +233,35 @@ impl<'de> Deserialize<'de> for JsonF64 {
             }
         }
         d.deserialize_any(V)
+    }
+}
+
+impl Serialize for JsonF64 {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            x if x.is_finite() => s.serialize_f64(x),
+            x if x.is_nan() => s.serialize_str("nan"),
+            f64::INFINITY => s.serialize_str("+inf"),
+            _ => s.serialize_str("-inf"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn special_floats_round_trip() {
+        for (x, text) in [
+            (f64::NAN, "\"nan\""),
+            (f64::INFINITY, "\"+inf\""),
+            (f64::NEG_INFINITY, "\"-inf\""),
+            (-0.0, "-0.0"),
+        ] {
+            assert_eq!(serde_json::to_string(&JsonF64(x)).unwrap(), text);
+            let JsonF64(back) = serde_json::from_str(text).unwrap();
+            assert!(back.to_bits() == x.to_bits() || (x.is_nan() && back.is_nan()));
+        }
     }
 }

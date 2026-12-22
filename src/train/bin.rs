@@ -9,6 +9,69 @@ use crate::batch::Column;
 use crate::error::{Error, Result};
 use crate::model::{FeatureKind, Value, interpret_float_str, parse_float};
 
+/// A bin index type: one column's bins are stored in the narrowest that fits.
+pub(crate) trait Bin: Copy + Send + Sync {
+    fn index(self) -> usize;
+}
+impl Bin for u8 {
+    #[inline(always)]
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+impl Bin for u16 {
+    #[inline(always)]
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+impl Bin for u32 {
+    #[inline(always)]
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Run `$body` with `$bins` bound to the column's slice, whatever its type.
+macro_rules! with_bins {
+    ($column:expr, $bins:ident => $body:expr) => {
+        match $column {
+            $crate::train::bin::BinColumn::U8($bins) => $body,
+            $crate::train::bin::BinColumn::U16($bins) => $body,
+            $crate::train::bin::BinColumn::U32($bins) => $body,
+        }
+    };
+}
+pub(crate) use with_bins;
+
+/// A term's bin for each row, in the narrowest type that fits: a half to a
+/// quarter of the memory each boosting step streams through.
+#[derive(Debug, Clone)]
+pub(crate) enum BinColumn {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl BinColumn {
+    /// Bins below `n_bins`, row by row.
+    pub fn new(n_bins: usize, bins: impl Iterator<Item = usize>) -> Self {
+        if n_bins <= 1 << 8 {
+            BinColumn::U8(bins.map(|b| b as u8).collect())
+        } else if n_bins <= 1 << 16 {
+            BinColumn::U16(bins.map(|b| b as u16).collect())
+        } else {
+            BinColumn::U32(bins.map(|b| b as u32).collect())
+        }
+    }
+
+    /// Row `r`'s bin.
+    #[inline]
+    pub fn get(&self, r: usize) -> usize {
+        with_bins!(self, bins => bins[r].index())
+    }
+}
+
 /// How one feature was binned.
 #[derive(Debug, Clone)]
 pub(crate) enum Binning {
@@ -26,7 +89,7 @@ pub(crate) struct BinnedFeature {
     /// Bins including the missing and unknown bins.
     pub n_bins: usize,
     /// One bin index per row.
-    pub bins: Vec<u32>,
+    pub bins: BinColumn,
     /// The coarser binning of interaction terms (`max_interaction_bins`),
     /// for a continuous feature when interactions are trained. Nominal
     /// features keep their categories in interactions.
@@ -50,13 +113,13 @@ pub(crate) struct Summary {
 pub(crate) struct PairLevel {
     pub cuts: Vec<f64>,
     pub n_bins: usize,
-    pub bins: Vec<u32>,
+    pub bins: BinColumn,
 }
 
 impl BinnedFeature {
     /// The bins of every row and their number, in one-feature terms or
     /// (with `pair`) in interactions.
-    pub fn level(&self, pair: bool) -> (&[u32], usize) {
+    pub fn level(&self, pair: bool) -> (&BinColumn, usize) {
         match (&self.pair, pair) {
             (Some(level), true) => (&level.bins, level.n_bins),
             _ => (&self.bins, self.n_bins),
@@ -65,13 +128,6 @@ impl BinnedFeature {
 
     pub fn is_nominal(&self) -> bool {
         matches!(self.binning, Binning::Nominal(_))
-    }
-
-    pub fn kind(&self) -> FeatureKind {
-        match self.binning {
-            Binning::Continuous(_) => FeatureKind::Continuous,
-            Binning::Nominal(_) => FeatureKind::Nominal,
-        }
     }
 }
 
@@ -111,11 +167,9 @@ pub(crate) fn bin_feature(
     match kind {
         FeatureKind::Continuous => {
             let values = numbers(name, column)?;
-            let bin_all = |cuts: &[f64]| -> Vec<u32> {
-                values
-                    .iter()
-                    .map(|&x| continuous_bin(cuts, x) as u32)
-                    .collect()
+            let bin_all = |cuts: &[f64]| {
+                let bins = values.iter().map(|&x| continuous_bin(cuts, x));
+                BinColumn::new(cuts.len() + 3, bins)
             };
             let cuts = quantile_cuts(&values, max_bins);
             let bins = bin_all(&cuts);
@@ -146,14 +200,15 @@ pub(crate) fn bin_feature(
                 Some(xs) => order.sort_by(|&a, &b| xs[a].total_cmp(&xs[b])),
                 None => order.sort_by(|&a, &b| names[a].cmp(&names[b])),
             }
-            let mut bin_of = vec![0u32; names.len()];
+            let mut bin_of = vec![0; names.len()];
             for (pos, &code) in order.iter().enumerate() {
-                bin_of[code] = pos as u32 + 1;
+                bin_of[code] = pos + 1;
             }
-            let bins = codes
-                .iter()
-                .map(|&c| if c == u32::MAX { 0 } else { bin_of[c as usize] })
-                .collect();
+            let bins = codes.iter().map(|&c| match c {
+                u32::MAX => 0,
+                c => bin_of[c as usize],
+            });
+            let bins = BinColumn::new(names.len() + 2, bins);
             let categories: Vec<String> = order.into_iter().map(|i| names[i].clone()).collect();
             Ok(BinnedFeature {
                 name: name.to_owned(),
@@ -510,7 +565,8 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(&f.binning, Binning::Nominal(c) if c == &["10", "2", "a"]));
-        assert_eq!(f.bins, vec![2, 1, 0, 3]);
+        let bins: Vec<usize> = (0..4).map(|r| f.bins.get(r)).collect();
+        assert_eq!(bins, [2, 1, 0, 3]);
         assert_eq!(f.n_bins, 5);
     }
 
