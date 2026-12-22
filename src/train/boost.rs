@@ -6,9 +6,11 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use crate::error::{Error, Result};
 
 use super::bin::BinnedFeature;
-
 use super::fastmath;
 use super::rng::Rng;
 
@@ -64,9 +66,24 @@ pub(crate) struct Data<'a> {
     pub objective: Objective,
     pub labels: &'a Labels,
     pub weights: &'a [f64],
+    /// Set from another thread to stop training.
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// An error once `cancel` is set. Cheap enough for every boosting step.
+#[inline]
+pub(crate) fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    match cancel {
+        Some(flag) if flag.load(Relaxed) => Err(Error::Cancelled),
+        _ => Ok(()),
+    }
 }
 
 impl Data<'_> {
+    pub fn check_cancelled(&self) -> Result<()> {
+        check_cancelled(self.cancel)
+    }
+
     pub fn n_rows(&self) -> usize {
         self.weights.len()
     }
@@ -1727,7 +1744,8 @@ pub(crate) fn boost_bag(
     terms: &[Vec<usize>],
     init: &Init<'_>,
     rng: &mut Rng,
-) -> (Vec<Vec<f64>>, usize) {
+) -> Result<(Vec<Vec<f64>>, usize)> {
+    data.check_cancelled()?;
     let n_terms = terms.len();
     let k = data.objective.n_scores();
     let mut model: Vec<Vec<f64>> = terms
@@ -1735,7 +1753,7 @@ pub(crate) fn boost_bag(
         .map(|t| vec![0.0; data.term_n_bins(t) * k])
         .collect();
     if n_terms == 0 {
-        return (model, 0);
+        return Ok((model, 0));
     }
     let mut booster = Booster::new(data, params, roles, terms, init);
 
@@ -1777,6 +1795,7 @@ pub(crate) fn boost_bag(
     let mut step_idx = 0;
 
     while step_idx < max_steps {
+        data.check_cancelled()?;
         let term;
         let make_progress;
         if state_idx >= 0 {
@@ -1877,7 +1896,7 @@ pub(crate) fn boost_bag(
         }
     }
 
-    (if has_validation { best_model } else { model }, step_idx)
+    Ok((if has_validation { best_model } else { model }, step_idx))
 }
 
 /// FAST, `interpret`'s interaction detection: how strongly each pair
@@ -1891,7 +1910,8 @@ pub(crate) fn pair_strengths(
     roles: &[Role],
     pairs: &[[usize; 2]],
     init: &Init<'_>,
-) -> Vec<f64> {
+) -> Result<Vec<f64>> {
+    data.check_cancelled()?;
     let k = data.objective.n_scores();
     let rows: Vec<usize> = (0..roles.len())
         .filter(|&r| roles[r] == Role::Train)
@@ -1928,6 +1948,7 @@ pub(crate) fn pair_strengths(
     pairs
         .iter()
         .map(|&[a, b]| {
+            data.check_cancelled()?;
             let n1 = data.features[a].level(true).1;
             let n2 = data.features[b].level(true).1;
             let bins_a = gathered[a].as_deref().expect("gathered above");
@@ -2000,7 +2021,7 @@ pub(crate) fn pair_strengths(
                     }
                 }
             }
-            best
+            Ok(best)
         })
         .collect()
 }
@@ -2125,6 +2146,7 @@ mod tests {
                 objective,
                 labels: &labels,
                 weights: &weights,
+                cancel: None,
             };
             let k = objective.n_scores();
             let p = params();

@@ -17,12 +17,15 @@ All notable changes to this project are listed here. The format follows
   boosted with 2D trees on a second, 64-bin level), with RMSE, binary and
   multiclass log loss. The result is an ordinary `Ebm`, with standard
   deviations, bagged scores and bin weights. Ordinal features and other
-  objectives are not supported yet (see `docs/training.md`).
+  objectives are not supported yet (see `docs/training.md`). Another thread
+  can stop it with `EbmTrainer::cancel_flag`: `fit` then fails with the new
+  `Error::Cancelled`.
 - Python (experimental): train without `interpret` with
   `ebm_rs.ExplainableBoostingClassifier` / `ExplainableBoostingRegressor`:
   scikit-learn's `fit` / `predict` API (and its `clone`, pipelines and model
   selection when it is installed), `interpret`'s parameter names and
   defaults, any input prediction takes. `clf.ebm_` is the trained `Ebm`.
+  Ctrl-C stops `fit` within about a second.
 - Python: `Ebm` and the fitted estimators can be pickled (so also saved with
   `joblib` and sent to other processes) and copied with `copy.deepcopy`.
   Scores are bit-identical, and edits and the fields kept by

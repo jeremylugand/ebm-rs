@@ -232,7 +232,8 @@ let model = EbmTrainer::classifier()
 let proba = model.predict_proba_batch(&columns)?;
 ```
 
-Bags are trained in parallel with the `parallel` feature.
+Bags are trained in parallel with the `parallel` feature. To stop a training from another
+thread, give the trainer a flag with `cancel_flag`.
 
 ## How it works
 

@@ -1,6 +1,10 @@
 //! Training models in Rust (feature `train`).
 #![cfg(feature = "train")]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use ebm::train::{EbmTrainer, Target};
 use ebm::{ClassLabel, Column, Ebm, Error, FeatureKind, Link, Task};
 
@@ -586,4 +590,45 @@ fn values_never_seen_in_training_add_nothing() {
         let x_missing = &model.term(0).unwrap().scores()[..k];
         assert!(x_missing.iter().any(|&s| s != 0.0));
     }
+}
+
+/// Setting the flag stops training soon, whatever it is doing; a flag that
+/// is never set changes nothing.
+#[test]
+fn a_cancel_flag_stops_training() {
+    let data = Synthetic::new(1000, 41);
+    let labels = binary_labels(&data, 42);
+    let fit = |trainer: EbmTrainer| {
+        let target = Target::Classes(&labels);
+        trainer.fit(&NAMES, &data.columns(), target)
+    };
+    let fit = &fit;
+    let flag = Arc::new(AtomicBool::new(false));
+
+    let short = EbmTrainer::classifier().outer_bags(2).max_rounds(100);
+    let plain = fit(short.clone()).unwrap().to_json_string().unwrap();
+    let watched = fit(short.clone().cancel_flag(Arc::clone(&flag))).unwrap();
+    assert_eq!(watched.to_json_string().unwrap(), plain);
+
+    // Years of boosting.
+    let endless = EbmTrainer::classifier()
+        .early_stopping_rounds(0)
+        .max_rounds(1 << 40)
+        .cancel_flag(Arc::clone(&flag));
+    let (result, waited) = std::thread::scope(|scope| {
+        // On its own threads: other tests' bags would delay the end of this one.
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        let training = scope.spawn(move || pool.install(|| fit(endless)));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!training.is_finished());
+        flag.store(true, Ordering::Relaxed);
+        let set = Instant::now();
+        (training.join().unwrap(), set.elapsed())
+    });
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+
+    // Already set: nothing is trained.
+    let result = fit(short.cancel_flag(flag));
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
 }

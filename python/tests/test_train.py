@@ -5,6 +5,8 @@ interpret."""
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -403,6 +405,49 @@ def test_bad_regressor_input() -> None:
         )
     with pytest.raises(TypeError, match="collect"):
         reg.fit(pl.DataFrame(d["columns"]).lazy(), d["value"])
+
+
+INTERRUPTED = """
+import signal, sys, threading, time
+import numpy as np
+from ebm_rs import ExplainableBoostingClassifier
+
+def interrupt():
+    time.sleep(0.5)
+    sent.append(time.perf_counter())
+    signal.raise_signal(signal.SIGINT)
+
+# Background jobs start with SIGINT ignored.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+sent = []
+X = np.random.default_rng(0).normal(size=(2000, 3))
+if sys.argv[1] == "arrow":
+    import pyarrow as pa
+    X = pa.table({name: X[:, j] for j, name in enumerate("abc")})
+y = np.arange(2000) % 2
+# Would train for hours.
+clf = ExplainableBoostingClassifier(max_rounds=10**9, early_stopping_rounds=0)
+threading.Thread(target=interrupt).start()
+try:
+    clf.fit(X, y)
+except KeyboardInterrupt:
+    print(time.perf_counter() - sent[0])
+assert not hasattr(clf, "ebm_")
+clf.set_params(max_rounds=5).fit(X, y)  # nothing is left behind
+"""
+
+
+@pytest.mark.parametrize("data_kind", ["numpy", "arrow"])
+def test_ctrl_c_stops_training(data_kind: str) -> None:
+    child = subprocess.run(  # noqa: S603 - our own script
+        [sys.executable, "-c", INTERRUPTED, data_kind],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert child.returncode == 0, child.stderr
+    assert float(child.stdout) < 1.0
 
 
 def test_bad_binding_calls() -> None:

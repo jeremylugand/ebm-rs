@@ -118,7 +118,7 @@ model = Ebm.load("model.json")  # wherever you predict, or from Rust
 ```
 
 `X` can be anything [prediction takes](#inputs), and training uses every core (set
-`RAYON_NUM_THREADS` to use fewer). With scikit-learn installed, the estimators work with
+`RAYON_NUM_THREADS` to use fewer). Ctrl-C stops it within about a second. With scikit-learn installed, the estimators work with
 `clone`, pipelines and `cross_val_score`; it isn't required.
 
 The settings you are most likely to change:
