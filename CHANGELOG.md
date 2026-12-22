@@ -21,11 +21,13 @@ All notable changes to this project are listed here. The format follows
 - Training gives a score to the categories a pandas categorical declares but no
   row has, as `interpret` does, instead of leaving them unknown: with a quarter
   of the days absent, the error was about 45% higher than `interpret`'s. The
-  same goes for categories absent from the training rows of one bag only.
+  same goes for categories absent from the training rows of one bag only. In a
+  pair, they get the scores of the closest category that has rows.
 - Python: pandas categoricals of timestamps or timedeltas are named as in
-  `interpret` (`2024-01-01T00:00:00.000000`). Scoring one with a model trained
-  by `interpret` took every row for an unknown category, without an error. A
-  model trained on such a column by ebm-rs 0.5.0 must be trained again.
+  `interpret` (`2024-01-01T00:00:00.000000`), and so are the numbers and bools
+  of those that mix them with text (`2.0`, `True`). Scoring one with a model
+  trained by `interpret` took these rows for an unknown category, without an
+  error. A model trained on such a column by ebm-rs 0.5.0 must be trained again.
 - Python: the intervals of `pd.cut` and `pd.qcut` are accepted, for training and
   for scoring.
 - Training with a high `min_hessian` is as accurate as with `interpret`: the

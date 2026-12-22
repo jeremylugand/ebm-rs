@@ -90,9 +90,10 @@ pub(crate) struct BinnedFeature {
     pub n_bins: usize,
     /// One bin index per row.
     pub bins: BinColumn,
-    /// The coarser binning of interaction terms (`max_interaction_bins`),
-    /// for a continuous feature when interactions are trained. Nominal
-    /// features keep their categories in interactions.
+    /// The coarser binning of interaction terms, when they are trained: for a
+    /// continuous feature (`max_interaction_bins`), and for a nominal one
+    /// with categories no row has. Other nominal features keep their
+    /// categories in interactions.
     pub pair: Option<PairLevel>,
     /// What `interpret` keeps of the values, for its plots.
     pub summary: Summary,
@@ -108,12 +109,22 @@ pub(crate) struct Summary {
     pub range: Option<(f64, f64, Vec<f64>)>,
 }
 
-/// A continuous feature's binning in interaction terms.
+/// A feature's binning in interaction terms.
 #[derive(Debug, Clone)]
 pub(crate) struct PairLevel {
-    pub cuts: Vec<f64>,
+    pub binning: PairBinning,
     pub n_bins: usize,
     pub bins: BinColumn,
+}
+
+/// How [`PairLevel`] bins the values.
+#[derive(Debug, Clone)]
+pub(crate) enum PairBinning {
+    /// Cut points, as in [`Binning::Continuous`].
+    Cuts(Vec<f64>),
+    /// The bin of each category (of bin `i + 1` in one-feature terms), in
+    /// increasing order from 1. Several can share one.
+    Groups(Vec<usize>),
 }
 
 impl BinnedFeature {
@@ -195,7 +206,7 @@ pub(crate) fn bin_feature(
                 PairLevel {
                     n_bins: cuts.len() + 3,
                     bins: bin_all(&cuts),
-                    cuts,
+                    binning: PairBinning::Cuts(cuts),
                 }
             });
             Ok(BinnedFeature {
@@ -229,6 +240,7 @@ pub(crate) fn bin_feature(
                 c => bin_of[c as usize],
             });
             let bins = BinColumn::new(names.len() + 2, bins);
+            let pair = max_interaction_bins.and_then(|_| group_unused(&bins, names.len()));
             let categories: Vec<String> = order.into_iter().map(|i| names[i].clone()).collect();
             Ok(BinnedFeature {
                 name: name.to_owned(),
@@ -239,13 +251,50 @@ pub(crate) fn bin_feature(
                 },
                 binning: Binning::Nominal(categories),
                 bins,
-                pair: None,
+                pair,
             })
         }
         FeatureKind::Ordinal => Err(Error::Training(format!(
             "feature '{name}': ordinal features are not supported yet; use nominal"
         ))),
     }
+}
+
+/// The pair level of a nominal feature with categories no row has: each
+/// shares the bin of the closest one that has rows, the first on ties. A table
+/// filtered from a larger one can declare many thousands, and a bin for each
+/// would make a pair's table huge. `None` when every category has rows.
+fn group_unused(bins: &BinColumn, n_categories: usize) -> Option<PairLevel> {
+    let n_rows = with_bins!(bins, bins => bins.len());
+    let mut has_rows = vec![false; n_categories + 2];
+    for r in 0..n_rows {
+        has_rows[bins.get(r)] = true;
+    }
+    let used: Vec<usize> = (1..=n_categories).filter(|&b| has_rows[b]).collect();
+    if used.len() == n_categories {
+        return None;
+    }
+    // Without any row, all the categories share one bin.
+    let n_groups = used.len().max(1);
+    let mut group = 0;
+    let groups: Vec<usize> = (1..=n_categories)
+        .map(|b| {
+            while group + 1 < used.len() && used[group + 1].abs_diff(b) < used[group].abs_diff(b) {
+                group += 1;
+            }
+            group + 1
+        })
+        .collect();
+    let n_bins = n_groups + 2;
+    let pair_bins = (0..n_rows).map(|r| match bins.get(r) {
+        0 => 0,
+        b => groups[b - 1],
+    });
+    Some(PairLevel {
+        n_bins,
+        bins: BinColumn::new(n_bins, pair_bins),
+        binning: PairBinning::Groups(groups),
+    })
 }
 
 /// A column's values as numbers (NaN for missing). Text must parse as a number.
@@ -604,6 +653,35 @@ mod tests {
         let bins: Vec<usize> = (0..4).map(|r| f.bins.get(r)).collect();
         assert_eq!(bins, [2, 1, 0, 3]);
         assert_eq!(f.n_bins, 5);
+    }
+
+    #[test]
+    fn categories_without_rows_share_a_bin_in_pairs() {
+        let names: Vec<String> = (0..7).map(|i| format!("c{i}")).collect();
+        let names: Vec<Value<'_>> = names.iter().map(|n| Value::Text(n)).collect();
+        let pair = |codes: &[i32], keep_order: bool| {
+            let column = Column::Codes {
+                codes,
+                categories: &names,
+            };
+            let weights = vec![1.0; codes.len()];
+            let kind = FeatureKind::Nominal;
+            let f = bin_feature("x", &column, &weights, kind, 10, Some(10), keep_order).unwrap();
+            f.pair.map(|pair| {
+                let PairBinning::Groups(groups) = pair.binning else {
+                    panic!("nominal features have groups");
+                };
+                let bins: Vec<usize> = (0..codes.len()).map(|r| pair.bins.get(r)).collect();
+                (groups, bins, pair.n_bins)
+            })
+        };
+        // Each goes with the closest category that has rows, the first on ties.
+        let grouped = (vec![1, 1, 1, 2, 2, 3, 3], vec![3, 0, 1, 2], 5);
+        assert_eq!(pair(&[5, -1, 1, 3], true), Some(grouped));
+        let one_bin = (vec![1; 7], vec![0, 0], 3);
+        assert_eq!(pair(&[-1, -1], true), Some(one_bin), "no category has rows");
+        assert_eq!(pair(&[0, 1, 2, 3, 4, 5, 6], true), None);
+        assert_eq!(pair(&[5, -1, 1, 3], false), None, "not kept at all");
     }
 
     #[test]

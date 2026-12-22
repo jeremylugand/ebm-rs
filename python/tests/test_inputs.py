@@ -625,7 +625,10 @@ def test_nan_and_inf_scores_survive_the_round_trip() -> None:
     assert math.isnan(out[2])
 
 
-@pytest.mark.parametrize("kind", ["cut", "timestamp", "timestamp ns", "zoned", "timedelta", "date"])
+@pytest.mark.parametrize(
+    "kind",
+    ["cut", "timestamp", "timestamp ns", "zoned", "timedelta", "date", "floats and text", "bools"],
+)
 def test_pandas_categories_are_named_as_in_interpret(kind: str) -> None:
     """Else a model trained on such a column would find every row unknown."""
     glassbox = pytest.importorskip("interpret.glassbox")
@@ -639,6 +642,8 @@ def test_pandas_categories_are_named_as_in_interpret(kind: str) -> None:
         "zoned": days.tz_localize("Europe/Paris"),
         "timedelta": pd.timedelta_range("1h", periods=4),
         "date": pd.Index(days.date, dtype=object),
+        "floats and text": pd.Index([2.0, "a", np.float32(0.1), -0.0], dtype=object),
+        "bools": pd.Index([True, "a", 7, np.False_], dtype=object),
     }[kind]
     X = pd.DataFrame({"x": pd.Categorical.from_codes(codes, categories)})
     y = codes.astype(float)

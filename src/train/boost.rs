@@ -1072,17 +1072,18 @@ impl<'a> Booster<'a> {
         // enough, ordered by their mean gradient (at random with several
         // classes), then the rare ones together, those without rows here
         // included: they take the score of the side they are on, as in
-        // `interpret`. Random splits take every category on its own, in the
-        // order of their bins (their names, or the one given): when it means
-        // something (dates), neighbors learn from each other.
+        // `interpret`. Random splits take a nominal feature as a continuous
+        // one, its categories in the order of their bins (their names, or
+        // the one given): when it means something (dates), neighbors learn
+        // from each other.
         // A group is a range of `order`, which lists bins.
         let mut order: Vec<usize> = Vec::with_capacity(n_bins);
         let mut groups: Vec<(usize, usize)> = Vec::with_capacity(n_bins);
         let mut stats: Vec<Leaf> = Vec::new();
         // The group of rare categories, if any: the last one.
         let mut rare_group = None;
-        if nominal {
-            let min_cat_samples = if random { 0 } else { p.min_cat_samples.max(1) };
+        if nominal && !random {
+            let min_cat_samples = p.min_cat_samples.max(1);
             let mut frequent: Vec<usize> = Vec::new();
             let mut rare: Vec<usize> = Vec::new();
             for (b, &count) in hist.count.iter().enumerate().take(n_bins - 1).skip(1) {
@@ -1093,9 +1094,7 @@ impl<'a> Booster<'a> {
                     rare.push(b);
                 }
             }
-            if random {
-                // Already in the order of their bins.
-            } else if k > 1 {
+            if k > 1 {
                 // With several classes, no order suits them all (a category's
                 // gradients sum to zero over the classes): each step tries a
                 // random one, as in `interpret`.
@@ -1113,7 +1112,7 @@ impl<'a> Booster<'a> {
             }
             if !rare.is_empty() {
                 let mut leaf = Leaf::new(k);
-                for &b in &rare {
+                for &b in rare.iter().filter(|&&b| hist.count[b] > 0) {
                     leaf.add_bin(hist, b);
                 }
                 rare_group = Some(groups.len());

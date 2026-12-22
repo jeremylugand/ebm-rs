@@ -5,6 +5,7 @@ interpret."""
 from __future__ import annotations
 
 import decimal
+import io
 import json
 import subprocess
 import sys
@@ -421,6 +422,71 @@ def test_categories_without_rows_learn_from_their_neighbors() -> None:
     )
     assert expected < 0.2
     assert error < 0.2
+
+
+def test_pairs_group_the_categories_without_rows() -> None:
+    """A table filtered from a larger one keeps all its categories: in a pair,
+    those without rows share the bin of the closest one that has some, or its
+    table would take most of the training time."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(0)
+    codes = rng.integers(0, 5, 600) * 5000 + 1000  # 1,000, 6,000, ... 21,000
+    x = rng.normal(size=600)
+    names = [f"user {i}" for i in range(25_000)]
+    X = pd.DataFrame({"user": pd.Categorical.from_codes(codes, names), "x": x})
+    y = np.where(codes % 10_000 == 1000, x, -x)
+    m = ExplainableBoostingRegressor(outer_bags=2, interactions=1, max_rounds=200).fit(X, y)
+    assert m.term_names_[2] == "user & x"
+    assert m.term_scores("user").shape == (25_002,)
+    assert m.term_scores("user & x").shape[0] == 7
+    # 3,500 is as far from 1,000 as from 6,000: ties go to the first.
+    asked = [0, 1000, 3500, 3501, 6000, 24_999, 21_000]
+    rows = pd.DataFrame({"user": pd.Categorical.from_codes(asked, names), "x": 1.0})
+    pair = m.eval_terms(rows)[:, 2]
+    assert pair[0] == pair[1] == pair[2] != pair[3]
+    assert pair[3] == pair[4] != pair[5]
+    assert pair[5] == pair[6]
+    # In interpret too.
+    glassbox = pytest.importorskip("interpret.glassbox")
+    reference = glassbox.ExplainableBoostingRegressor()
+    reference._from_json(io.StringIO(m.to_json()))
+    np.testing.assert_allclose(reference.predict(rows), m.predict(rows), rtol=1e-9)
+    np.testing.assert_allclose(reference.eval_terms(rows), m.eval_terms(rows), atol=1e-12)
+
+
+@pytest.mark.parametrize("n_classes", [0, 2, 3])
+def test_interpret_merges_models_with_categories_without_rows(n_classes: int) -> None:
+    """Its merge_ebms fails when categories share a bin, in a pair too."""
+    glassbox = pytest.importorskip("interpret.glassbox")
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(0)
+    codes = rng.choice([1, 4, 5, 9], (800, 2))
+    names = list("jihgfedcba")
+    X = pd.DataFrame({c: pd.Categorical.from_codes(codes[:, i], names) for i, c in enumerate("pq")})
+    X["x"] = rng.normal(size=800)
+    y = X["x"].to_numpy() * (codes[:, 0] - 4) + (codes == 5).all(axis=1) * 5
+    theirs = glassbox.ExplainableBoostingRegressor
+    ours: Any = ExplainableBoostingRegressor
+    if n_classes:
+        theirs, ours = glassbox.ExplainableBoostingClassifier, ExplainableBoostingClassifier
+        y = np.digitize(y, [0.0, 2.0][: n_classes - 1])
+    models = []
+    for rows in (slice(0, 500), slice(300, 800)):
+        m = ours(outer_bags=2, interactions=3, max_rounds=200).fit(X[rows], y[rows])
+        table = m.term_scores("p & q")
+        assert table.shape[:2] == (12, 12)
+        # Bins are the codes plus one; 6 is closest to 5, and 3 to 4.
+        np.testing.assert_array_equal(table[7], table[6])
+        np.testing.assert_array_equal(table[:, 4], table[:, 5])
+        models.append(theirs())
+        models[-1]._from_json(io.StringIO(m.to_json()))
+    merged = glassbox.merge_ebms(models)
+    text = io.StringIO()
+    merged.to_json(text)
+    predict = "predict_proba" if n_classes else "predict"
+    np.testing.assert_allclose(
+        getattr(Ebm.from_json(text.getvalue()), predict)(X), getattr(merged, predict)(X), rtol=1e-9
+    )
 
 
 def test_max_bins_counts_the_missing_and_unknown_bins() -> None:

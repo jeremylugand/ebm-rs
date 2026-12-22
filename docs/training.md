@@ -18,7 +18,7 @@ The algorithm mirrors `interpret` 0.7 (`_ebm.py`, `_boost.py` and libebm):
 | Step | interpret | ebm-rs |
 | --- | --- | --- |
 | Continuous binning | quantile, `max_bins=1024`, the missing and unknown bins included | same count; cuts between distinct values; a value is never split |
-| Feature types | numbers, and text when all of it spells numbers, are continuous; other text and categoricals nominal (ordered categoricals ordinal) | same, except that ordered categoricals are nominal; pandas categoricals keep their categories as they are, those without rows included, in their order, as in `interpret` (from Rust, `keep_category_order`) |
+| Feature types | numbers, and text when all of it spells numbers, are continuous; other text and categoricals nominal (ordered categoricals ordinal) | same, except that ordered categoricals are nominal; pandas categoricals keep their categories as they are, those without rows included, in their order, as in `interpret` (from Rust, `keep_category_order`). In a pair, those without rows get the scores of the closest one that has some, and share its bin above 1,024 categories (a filtered table can declare thousands): `merge_ebms` then fails, unless pandas' `remove_unused_categories` drops them first |
 | Nominal binning | one bin per category | one bin per category, spelled as interpret spells them |
 | Bags | 14 outer bags, 15% validation, stratified | same |
 | Initial score | mean, or log of class frequencies | same |
