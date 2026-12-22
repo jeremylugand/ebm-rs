@@ -231,9 +231,11 @@ def test_unseen_values_add_nothing_as_in_interpret() -> None:
 
 
 @pytest.mark.parametrize("task", ["binary", "multiclass", "regression"])
-def test_one_pair_tree_matches_interpret(task: str) -> None:
-    """One boosting step of a pair gives interpret's tree and its values: one cut
-    of each feature, so three leaves, or none when a leaf would be too small."""
+@pytest.mark.parametrize("min_hessian", [1e-4, 1.5])
+def test_one_step_matches_interpret(task: str, min_hessian: float) -> None:
+    """One boosting step of each main effect, then of a pair, gives interpret's
+    trees and values. A pair's tree has one cut of each feature, so three leaves,
+    or there is none when a leaf would be too small."""
     glassbox = pytest.importorskip("interpret.glassbox")
     # One step, without random cuts, on every row.
     settings: dict[str, Any] = {
@@ -244,6 +246,7 @@ def test_one_pair_tree_matches_interpret(task: str) -> None:
         "smoothing_rounds": 0,
         "interaction_smoothing_rounds": 0,
         "min_samples_leaf": 5,
+        "min_hessian": min_hessian,
         "learning_rate": 0.5,
         "random_state": 0,
     }
@@ -251,9 +254,6 @@ def test_one_pair_tree_matches_interpret(task: str) -> None:
     ours_type = (
         ExplainableBoostingRegressor if kind == "Regressor" else ExplainableBoostingClassifier
     )
-    # With K classes, interpret multiplies the hessian by K / (K - 1), so its steps
-    # are that much shorter; ebm-rs doesn't.
-    rate = settings["learning_rate"] * (3 / 2 if task == "multiclass" else 1)
     trees = 0
     for seed in range(20):
         rng = np.random.default_rng(seed)
@@ -266,13 +266,14 @@ def test_one_pair_tree_matches_interpret(task: str) -> None:
             y = np.digitize(y, np.quantile(y, np.arange(1, n_classes) / n_classes))
         ours = ours_type(interactions=1, **settings).fit(X, y)
         reference = getattr(glassbox, f"ExplainableBoosting{kind}")(
-            interactions=[(0, 1)], n_jobs=1, **{**settings, "learning_rate": rate}
+            interactions=[(0, 1)], n_jobs=1, **settings
         ).fit(X, y)
         assert ours.term_features_[2] == (0, 1)
-        got, expected = ours.term_scores(2), reference.term_scores_[2]
         # On x86, interpret sums in single precision (AVX): it's off by about 1e-7.
-        np.testing.assert_allclose(got, expected, atol=1e-5, err_msg=f"seed {seed}")
-        trees += bool(np.abs(expected).max() > 1e-5)
+        for t, expected in enumerate(reference.term_scores_):
+            message = f"seed {seed}, {ours.term_names_[t]}"
+            np.testing.assert_allclose(ours.term_scores(t), expected, atol=1e-5, err_msg=message)
+        trees += bool(np.abs(reference.term_scores_[2]).max() > 1e-5)
     assert 0 < trees < 20  # both cases: a tree, and none allowed
 
 

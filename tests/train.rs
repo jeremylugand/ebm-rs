@@ -204,6 +204,48 @@ fn multiclass_learns_each_class() {
     assert!(accuracy > 0.85, "accuracy {accuracy}");
 }
 
+/// With K classes, a step is the Newton step times (K - 1) / K, and
+/// `min_hessian` applies to each class, as in `interpret`.
+#[test]
+fn multiclass_steps_follow_interpret() {
+    // Each class has a third of the rows. On either side of the cut, one class
+    // has 10 rows of 15, and another none: gradients of -5 and 5, hessians of
+    // 15 * 1/3 * 2/3, so Newton steps of 1.5 and -1.5.
+    let x: Vec<f64> = (0..30).map(|r| f64::from(r / 15)).collect();
+    let labels: Vec<ClassLabel> = (0..30).map(|r| ClassLabel::Int(r / 10)).collect();
+    let fit = |min_hessian: f64| {
+        EbmTrainer::classifier()
+            .interactions(0)
+            .outer_bags(1)
+            .validation_size(0.0)
+            .max_rounds(1)
+            .smoothing_rounds(0)
+            .greedy_ratio(0.0)
+            .learning_rate(1.0)
+            .min_hessian(min_hessian)
+            .fit(&["x"], &[Column::Numbers(&x)], Target::Classes(&labels))
+            .unwrap()
+    };
+    // The missing bin, both values, the unknown bin.
+    let expected = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, -1.0],
+        [-1.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let model = fit(3.0);
+    let scores = model.term(0).unwrap().scores();
+    assert_eq!(scores.len(), 12);
+    for (got, want) in scores.iter().zip(expected.as_flattened()) {
+        assert!((got - want).abs() < 1e-12, "{scores:?}");
+    }
+
+    // Each class has a hessian of 3.33 on either side, and their sum is 10.
+    let model = fit(4.0);
+    let scores = model.term(0).unwrap().scores();
+    assert!(scores.iter().all(|s| s.abs() < 1e-12), "{scores:?}");
+}
+
 #[test]
 fn same_seed_same_model() {
     let data = Synthetic::new(1000, 10);

@@ -42,11 +42,20 @@ impl Objective {
         }
     }
 
+    /// What multiplies every Newton step: (K - 1) / K with K classes, as in
+    /// `interpret`, which takes it from <https://arxiv.org/abs/1006.5051>.
+    pub fn step_scale(self) -> f64 {
+        match self {
+            Objective::Rmse | Objective::Binary => 1.0,
+            Objective::Multiclass(k) => (k as f64 - 1.0) / k as f64,
+        }
+    }
+
     /// The most one update may add to a score. A Newton step divides by the
     /// hessian, which is almost zero once a score is far off: for log loss, a
     /// step too far is followed by a larger one back, until the scores
-    /// overflow. `min_hessian` doesn't prevent it, as it applies to the sum
-    /// over the classes. For squared error, the hessian is constant.
+    /// overflow. `min_hessian` makes it rare but doesn't prevent it. For
+    /// squared error, the hessian is constant.
     fn max_update(self) -> f64 {
         match self {
             Objective::Rmse => f64::INFINITY,
@@ -285,6 +294,14 @@ pub(crate) type BaseTerms<'a> = (&'a [Vec<usize>], &'a [Vec<f64>]);
 /// A pair's tree: the feature cut first (0 or 1), where, the cut of each
 /// side on the other feature, and the leaves' score.
 type PairTree = (usize, usize, Option<usize>, Option<usize>, f64);
+
+/// The smallest hessian of a leaf over the scores. `min_hessian` applies to
+/// every class, as in `interpret`: on their sum, a leaf where one class is
+/// settled would keep pushing its score away for the sake of the others.
+#[inline(always)]
+fn smallest(h: &[f64]) -> f64 {
+    h.iter().copied().fold(f64::INFINITY, f64::min)
+}
 
 /// The better of the two trees that cut one side of a primary cut: each
 /// side's best cut with its leaves' score, if any is allowed, and each side's
@@ -755,9 +772,10 @@ impl Leaf {
         out.count = self.count - other.count;
     }
 
+    /// What `min_hessian` applies to.
     #[inline(always)]
-    fn hessian(&self) -> f64 {
-        self.h.iter().sum()
+    fn smallest_hessian(&self) -> f64 {
+        smallest(&self.h)
     }
 
     /// The loss decrease this leaf would bring on its own: `sum G² / (H + λ)`.
@@ -1144,7 +1162,9 @@ impl<'a> Booster<'a> {
                     break;
                 }
                 total.sub_into(&prefix, &mut right);
-                if prefix.hessian() >= p.min_hessian && right.hessian() >= p.min_hessian {
+                if prefix.smallest_hessian() >= p.min_hessian
+                    && right.smallest_hessian() >= p.min_hessian
+                {
                     consider(i + 1, prefix.score(lambda) + right.score(lambda));
                 }
             }
@@ -1174,7 +1194,7 @@ impl<'a> Booster<'a> {
                 set(mid, order.len(), &right.values(p, max_update));
                 leaves_score += score;
             }
-            None if total.count > 0 && total.hessian() >= p.min_hessian => {
+            None if total.count > 0 && total.smallest_hessian() >= p.min_hessian => {
                 set(0, order.len(), &total.values(p, max_update));
                 leaves_score += total.score(p.reg_lambda);
             }
@@ -1187,7 +1207,7 @@ impl<'a> Booster<'a> {
         let mut missing = Leaf::new(k);
         missing.add_bin(hist, 0);
         let mut parent = total;
-        if missing.count > 0 && missing.hessian() >= p.min_hessian {
+        if missing.count > 0 && missing.smallest_hessian() >= p.min_hessian {
             update[..k].copy_from_slice(&missing.values(p, max_update));
             leaves_score += missing.score(p.reg_lambda);
             parent.add(&missing);
@@ -1210,7 +1230,7 @@ impl<'a> Booster<'a> {
         let (g, h, count) = (&self.hist.g[..], &self.hist.h[..], &self.hist.count[..]);
         let (lambda, min_hessian) = (p.reg_lambda, p.min_hessian);
         let min_leaf = p.min_samples_leaf.max(1);
-        // The same arithmetic as `Leaf::score` and `Leaf::hessian`.
+        // The same arithmetic as `Leaf::score`.
         let score_of = |g: &[f64], h: &[f64]| -> f64 {
             g.iter()
                 .zip(h)
@@ -1223,7 +1243,6 @@ impl<'a> Booster<'a> {
                 })
                 .sum()
         };
-        let hessian_of = |h: &[f64]| -> f64 { h.iter().sum() };
         let n = n1 * n2;
         let (mut tg, mut th, mut tc) = (vec![0.0; k], vec![0.0; k], 0usize);
         for c in 0..n {
@@ -1296,7 +1315,7 @@ impl<'a> Booster<'a> {
                     rg[x] = sg[x] - pg[x];
                     rh[x] = sh[x] - ph[x];
                 }
-                if hessian_of(&ph) >= min_hessian && hessian_of(&rh) >= min_hessian {
+                if smallest(&ph) >= min_hessian && smallest(&rh) >= min_hessian {
                     let score = score_of(&pg, &ph) + score_of(&rg, &rh);
                     if random {
                         valid_sides.push((j, score));
@@ -1374,7 +1393,7 @@ impl<'a> Booster<'a> {
                     hth[x] = th[x] - lth[x];
                 }
                 let htc = tc - ltc;
-                if hessian_of(&lth) < min_hessian || hessian_of(&hth) < min_hessian {
+                if smallest(&lth) < min_hessian || smallest(&hth) < min_hessian {
                     continue;
                 }
                 if random {
@@ -1478,7 +1497,7 @@ impl<'a> Booster<'a> {
 
         let mut update = vec![0.0; n * k];
         let Some((d, i, jl, jh, score)) = best else {
-            if tc > 0 && hessian_of(&th) >= min_hessian {
+            if tc > 0 && smallest(&th) >= min_hessian {
                 let values = Leaf {
                     g: tg,
                     h: th,
@@ -2088,7 +2107,8 @@ pub(crate) fn pair_strengths(
             let (mut ll, mut low, mut left) = (Leaf::new(k), Leaf::new(k), Leaf::new(k));
             let (mut lh, mut hl, mut hh, mut tmp) =
                 (Leaf::new(k), Leaf::new(k), Leaf::new(k), Leaf::new(k));
-            let ok = |leaf: &Leaf| leaf.count >= min_leaf && leaf.hessian() >= p.min_hessian;
+            let ok =
+                |leaf: &Leaf| leaf.count >= min_leaf && leaf.smallest_hessian() >= p.min_hessian;
             let mut best = 0.0f64;
             for i in 1..n1 {
                 sums(i * m + n2, &mut low);
@@ -2207,7 +2227,7 @@ mod tests {
     /// The best three-leaf tree's score, by trying every one: a cut of one
     /// feature, then of one side on the other.
     fn brute_force(hist: &Histogram, k: usize, n1: usize, n2: usize, p: &Params) -> Option<f64> {
-        let ok = |l: &Leaf| l.count >= p.min_samples_leaf && l.hessian() >= p.min_hessian;
+        let ok = |l: &Leaf| l.count >= p.min_samples_leaf && l.smallest_hessian() >= p.min_hessian;
         let mut best: Option<f64> = None;
         for d in 0..2 {
             let (np, ns) = if d == 0 { (n1, n2) } else { (n2, n1) };
