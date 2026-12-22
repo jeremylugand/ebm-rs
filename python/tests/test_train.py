@@ -324,10 +324,13 @@ def test_max_delta_step_picks_interpret_cuts(task: str, max_delta_step: float) -
         if task != "regression":
             n_classes = 2 if task == "binary" else 3
             y = np.digitize(y, np.quantile(y, np.arange(1, n_classes) / n_classes))
-        ours = ours_type(interactions=1, **settings).fit(X, y)
+        # Without weights, two cuts can have the same gain, and the pick among
+        # them depends on rounding.
+        weights = rng.uniform(0.5, 2, 300)
+        ours = ours_type(interactions=1, **settings).fit(X, y, sample_weight=weights)
         reference = getattr(glassbox, f"ExplainableBoosting{kind}")(
             interactions=[(0, 1)], n_jobs=1, **settings
-        ).fit(X, y)
+        ).fit(X, y, sample_weight=weights)
         for t, expected in enumerate(reference.term_scores_):
             message = f"seed {seed}, {ours.term_names_[t]}"
             np.testing.assert_allclose(ours.term_scores(t), expected, atol=1e-5, err_msg=message)
