@@ -116,6 +116,8 @@ vary by up to 2×.
   of `detail="all"` (except its settings), so that `interpret` 0.7.8 can load
   it back with its private `_from_json`, for its plots.
 - Bags trained in parallel with the `parallel` feature.
+- Training can be stopped: `EbmTrainer::cancel_flag` in Rust, Ctrl-C in
+  Python. The flag is read at every boosting step, for no measurable cost.
 - Python: `ebm_rs.ExplainableBoostingClassifier` / `Regressor`, with
   scikit-learn's API and interpret's parameter names and defaults, taking
   pandas, polars, Arrow, numpy, dicts and rows as prediction does; checked to

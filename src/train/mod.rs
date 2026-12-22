@@ -46,6 +46,8 @@ mod fastmath;
 mod rng;
 
 use std::cmp::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Map, Value as Json, json};
 
@@ -92,6 +94,7 @@ pub struct EbmTrainer {
     interactions: Interactions,
     max_interaction_bins: usize,
     interaction_smoothing_rounds: usize,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 /// How many pairs to add to the main effects.
@@ -125,6 +128,7 @@ impl EbmTrainer {
             interactions: Interactions::PerFeature(3.0),
             max_interaction_bins: 64,
             interaction_smoothing_rounds: 75,
+            cancel: None,
             params: Params {
                 learning_rate: 0.015,
                 greedy_ratio: 10.0,
@@ -182,9 +186,11 @@ impl EbmTrainer {
         /// Most rounds over all terms (default 50,000).
         max_rounds: usize => params.max_rounds;
         /// Stop when this many rounds bring no improvement on the validation
-        /// rows (default 100). 0 turns early stopping off.
+        /// rows (default 100). 0 turns early stopping off, and so does any
+        /// number from `max_rounds` up.
         early_stopping_rounds: usize => params.early_stopping_rounds;
-        /// Smallest relative improvement counted by early stopping (default 1e-5).
+        /// Smallest relative improvement counted by early stopping (default
+        /// 1e-5). Negative values boost on past the best validation metric.
         early_stopping_tolerance: f64 => params.early_stopping_tolerance;
         /// Fewest training rows on each side of a split (default 4).
         min_samples_leaf: usize => params.min_samples_leaf;
@@ -193,7 +199,8 @@ impl EbmTrainer {
         min_hessian: f64 => params.min_hessian;
         /// L2 regularization of the leaf values (default 0).
         reg_lambda: f64 => params.reg_lambda;
-        /// Largest leaf value before the learning rate, 0 for no limit (default 0).
+        /// Largest leaf value before the learning rate, 0 or less for no
+        /// limit (default 0).
         max_delta_step: f64 => params.max_delta_step;
         /// How much the gain of nominal features is scaled up when picking the
         /// next term to boost (default 5).
@@ -241,6 +248,27 @@ impl EbmTrainer {
     /// feature is picked from its column.
     pub fn feature_kinds(mut self, kinds: &[Option<FeatureKind>]) -> Self {
         self.feature_kinds = kinds.to_vec();
+        self
+    }
+
+    /// A flag that stops training: once another thread sets it,
+    /// [`fit`](Self::fit) returns [`Error::Cancelled`], usually within
+    /// milliseconds (longer on millions of rows, while they are being
+    /// binned). Until then it changes nothing to the model.
+    ///
+    /// ```
+    /// use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    /// # use ebm::{Column, Error, train::{EbmTrainer, Target}};
+    ///
+    /// let stop = Arc::new(AtomicBool::new(false));
+    /// let trainer = EbmTrainer::regressor().cancel_flag(Arc::clone(&stop));
+    /// stop.store(true, Ordering::Relaxed); // from a signal handler, a UI, ...
+    /// let x = [1.0, 2.0, 3.0];
+    /// let result = trainer.fit(&["x"], &[Column::Numbers(&x)], Target::Values(&x));
+    /// assert!(matches!(result, Err(Error::Cancelled)));
+    /// ```
+    pub fn cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
         self
     }
 
@@ -297,12 +325,14 @@ impl EbmTrainer {
         };
 
         // Binning; a second, coarser level for pairs.
+        let cancel = self.cancel.as_deref();
         let n_pairs = self.n_pairs(columns.len());
         let pair_bins = (n_pairs > 0).then_some(self.max_interaction_bins);
         let mut features: Vec<BinnedFeature> = columns
             .iter()
             .enumerate()
             .map(|(i, column)| {
+                boost::check_cancelled(cancel)?;
                 let kind = self
                     .feature_kinds
                     .get(i)
@@ -336,6 +366,7 @@ impl EbmTrainer {
                 objective,
                 labels: &labels,
                 weights: sample_weight,
+                cancel,
             };
             map_bags(self.outer_bags, |bag| {
                 let mut rng = Rng::fork(self.random_state, bag as u64 + 1);
@@ -346,7 +377,7 @@ impl EbmTrainer {
                     base: None,
                 };
                 let (tables, steps) =
-                    boost::boost_bag(&data, &self.params, &roles, &mains, &init, &mut rng);
+                    boost::boost_bag(&data, &self.params, &roles, &mains, &init, &mut rng)?;
                 let strengths = if candidates.is_empty() {
                     Vec::new()
                 } else {
@@ -354,17 +385,17 @@ impl EbmTrainer {
                         intercept: &intercept,
                         base: Some((&mains, &tables)),
                     };
-                    boost::pair_strengths(&data, &self.params, &roles, &candidates, &init)
+                    boost::pair_strengths(&data, &self.params, &roles, &candidates, &init)?
                 };
-                Bag {
+                Ok(Bag {
                     roles,
                     rng,
                     intercept,
                     tables,
                     steps: vec![steps],
                     strengths,
-                }
-            })
+                })
+            })?
         };
 
         // Pairs: the best ranked on average over the bags, boosted from the
@@ -385,6 +416,7 @@ impl EbmTrainer {
                 objective,
                 labels: &labels,
                 weights: sample_weight,
+                cancel,
             };
             let mut params = self.params.clone();
             params.smoothing_rounds = self.interaction_smoothing_rounds;
@@ -397,7 +429,7 @@ impl EbmTrainer {
                 };
                 let mut rng = bag.rng.clone();
                 boost::boost_bag(&data, &params, &bag.roles, &terms, &init, &mut rng)
-            });
+            })?;
             for (bag, (tables, steps)) in bags.iter_mut().zip(pair_tables) {
                 bag.tables.extend(tables);
                 bag.steps.push(steps);
@@ -413,8 +445,9 @@ impl EbmTrainer {
             objective,
             labels: &labels,
             weights: sample_weight,
+            cancel,
         };
-        let model = finish(&data, &terms, bags);
+        let model = finish(&data, &terms, bags)?;
         to_ebm(&data, &terms, classes.as_deref(), &model)
     }
 
@@ -495,7 +528,45 @@ impl EbmTrainer {
         if self.max_bins < 2 {
             return err("max_bins must be at least 2".into());
         }
+        if self.max_interaction_bins < 2 {
+            return err("max_interaction_bins must be at least 2".into());
+        }
+        if let Interactions::PerFeature(x) = self.interactions
+            && (x.is_nan() || x < 0.0)
+        {
+            return err(format!(
+                "interactions_per_feature must be 0 or more, got {x}"
+            ));
+        }
         let p = &self.params;
+        // Infinity is fine for these: as many greedy steps as rounds, no
+        // split, no effect or no ordering of the categories.
+        for (name, value) in [
+            ("greedy_ratio", p.greedy_ratio),
+            ("min_hessian", p.min_hessian),
+            ("reg_lambda", p.reg_lambda),
+            ("cat_smooth", p.cat_smooth),
+        ] {
+            if value.is_nan() || value < 0.0 {
+                return err(format!("{name} must be 0 or more, got {value}"));
+            }
+        }
+        if !(p.gain_scale >= 0.0 && p.gain_scale.is_finite()) {
+            return err(format!(
+                "gain_scale must be finite and 0 or more, got {}",
+                p.gain_scale
+            ));
+        }
+        // Negative values have a meaning, in interpret too: no limit, and
+        // boosting on past the best validation metric.
+        for (name, value) in [
+            ("max_delta_step", p.max_delta_step),
+            ("early_stopping_tolerance", p.early_stopping_tolerance),
+        ] {
+            if value.is_nan() {
+                return err(format!("{name} must not be NaN"));
+            }
+        }
         if !(p.learning_rate > 0.0 && p.learning_rate.is_finite()) {
             return err("learning_rate must be positive".into());
         }
@@ -609,8 +680,12 @@ struct Bag {
     strengths: Vec<f64>,
 }
 
-/// `f(bag)` for every bag, in parallel with the `parallel` feature.
-fn map_bags<T: Send>(n_bags: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+/// `f(bag)` for every bag, in parallel with the `parallel` feature, or the
+/// first error met: bags not started by then are skipped.
+fn map_bags<T: Send>(
+    n_bags: usize,
+    f: impl Fn(usize) -> Result<T> + Sync + Send,
+) -> Result<Vec<T>> {
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
@@ -684,7 +759,8 @@ fn zero_unseen_edges(scores: &mut [f64], weights: &[f64], axes: &[usize], k: usi
 /// zero the missing and unknown bins without training weight, average the
 /// bags, and fit the intercept to the whole training set, as `interpret`
 /// does after boosting.
-fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
+fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Result<Model> {
+    data.check_cancelled()?;
     let k = data.objective.n_scores();
     let n_terms = terms.len();
     let bin_weights: Vec<Vec<f64>> = terms
@@ -748,6 +824,7 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
     let n = data.n_rows();
     let mut row_scores = vec![0.0; n * k];
     for (t, term) in terms.iter().enumerate() {
+        data.check_cancelled()?;
         for r in 0..n {
             let b = data.term_bin(term, r);
             for c in 0..k {
@@ -755,7 +832,7 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
             }
         }
     }
-    let change = fit_intercept(data, &row_scores, &intercept);
+    let change = fit_intercept(data, &row_scores, &intercept)?;
     for c in 0..k {
         intercept[c] += change[c];
         for b in &mut bagged_intercept {
@@ -794,7 +871,7 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
         .map(|stage| bags.iter().map(|b| b.steps[stage]).collect())
         .collect();
 
-    Model {
+    Ok(Model {
         intercept,
         bagged_intercept,
         term_scores,
@@ -803,7 +880,7 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Model {
         bin_weights,
         bag_weights,
         steps,
-    }
+    })
 }
 
 /// The most one step of [`fit_intercept`] may move a class's intercept. The
@@ -816,7 +893,7 @@ const MAX_INTERCEPT_STEP: f64 = 1.0;
 /// How much to add to `intercept` to best fit every row, given the terms'
 /// scores of each row: the mean residual for RMSE; for log loss, 100 Newton
 /// steps of size 0.25, as `interpret`'s final intercept rounds.
-fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Vec<f64> {
+fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Result<Vec<f64>> {
     let k = intercept.len();
     let n = data.n_rows();
     match data.labels {
@@ -826,13 +903,14 @@ fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Vec<
                 sum += (y[r] - intercept[0] - row_scores[r]) * data.weights[r];
                 total += data.weights[r];
             }
-            vec![sum / total]
+            Ok(vec![sum / total])
         }
         Labels::Classes(y) => {
             let mut change = vec![0.0; k];
             let mut s = vec![0.0; k];
             let mut p = vec![0.0; k];
             for _ in 0..100 {
+                data.check_cancelled()?;
                 let mut g = vec![0.0; k];
                 let mut h = vec![0.0; k];
                 for r in 0..n {
@@ -861,7 +939,7 @@ fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Vec<
                     }
                 }
             }
-            change
+            Ok(change)
         }
     }
 }

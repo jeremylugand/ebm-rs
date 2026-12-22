@@ -17,12 +17,22 @@ All notable changes to this project are listed here. The format follows
   boosted with 2D trees on a second, 64-bin level), with RMSE, binary and
   multiclass log loss. The result is an ordinary `Ebm`, with standard
   deviations, bagged scores and bin weights. Ordinal features and other
-  objectives are not supported yet (see `docs/training.md`).
+  objectives are not supported yet (see `docs/training.md`). Another thread
+  can stop it with `EbmTrainer::cancel_flag`: `fit` then fails with the new
+  `Error::Cancelled`.
 - Python (experimental): train without `interpret` with
   `ebm_rs.ExplainableBoostingClassifier` / `ExplainableBoostingRegressor`:
   scikit-learn's `fit` / `predict` API (and its `clone`, pipelines and model
   selection when it is installed), `interpret`'s parameter names and
   defaults, any input prediction takes. `clf.ebm_` is the trained `Ebm`.
+  Ctrl-C stops `fit` within about a second.
+  Settings that make no sense (NaN, negative regularization, ...) raise a
+  `ValueError` that names them.
+- Python: `Ebm` and the fitted estimators can be pickled (so also saved with
+  `joblib` and sent to other processes) and copied with `copy.deepcopy`.
+  Scores are bit-identical, and edits and the fields kept by
+  `keep_all_fields` are included. `copy.copy(ebm)` now gives an independent
+  model too: before, editing the copy also edited the original.
 - Rust: `ebm::arrow_columns(batch, names, f)` reads named columns of an
   Arrow record batch without a model (feature `arrow`).
 - Rust: fill one `Binned` batch by batch, without gathering the raw columns
@@ -44,6 +54,13 @@ All notable changes to this project are listed here. The format follows
   two. `bin_columns` takes no type parameter and no longer fails with
   `BinIndexTooSmall`; `Binned::column` returns a `BinColumn` (`U8`, `U16` or
   `U32` slice) instead of `&[B]`.
+
+### Documentation
+
+- The known difference with `interpret` on bools in a categorical column is
+  stated exactly: missing values, NaN included, don't count among the other
+  values (next to text and a NaN, `interpret` still reads `False` as `"False"`,
+  and ebm-rs as `"0"`), and it only concerns Python bools, not `np.bool_`.
 
 ## [0.4.0] - 2026-12-08
 

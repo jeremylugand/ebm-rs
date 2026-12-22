@@ -85,6 +85,10 @@ deviations, bin weights, histograms), so that a saved model keeps them too. The
 edited terms are then saved with every bag set to the new scores and standard
 deviations of zero. Without it, `standard_deviations` and `bin_weights` return `None`.
 
+Models, and the estimators below, can be pickled (so `joblib` and `multiprocessing` work)
+and copied with `copy.deepcopy`: scores stay identical to the bit, and edits and kept
+fields are included. Editing a copy leaves the original unchanged.
+
 ## Training (experimental)
 
 `ExplainableBoostingClassifier` and `ExplainableBoostingRegressor` train EBMs without
@@ -114,7 +118,7 @@ model = Ebm.load("model.json")  # wherever you predict, or from Rust
 ```
 
 `X` can be anything [prediction takes](#inputs), and training uses every core (set
-`RAYON_NUM_THREADS` to use fewer). With scikit-learn installed, the estimators work with
+`RAYON_NUM_THREADS` to use fewer). Ctrl-C stops it within about a second. With scikit-learn installed, the estimators work with
 `clone`, pipelines and `cross_val_score`; it isn't required.
 
 The settings you are most likely to change:
@@ -124,7 +128,7 @@ The settings you are most likely to change:
 | `interactions` | `"3x"` (classifier), `"5x"` (regressor) | Pairs of features to add: a count, or a multiple of the number of features. `0` trains main effects only, much faster |
 | `outer_bags` | `14` | Models averaged into the final one. Fewer is faster, and a little less accurate |
 | `feature_types` | from the data | Per feature, `"continuous"` or `"nominal"`, or `None` to decide from the column: numbers are continuous, text and pandas categoricals nominal |
-| `learning_rate`, `max_rounds`, `early_stopping_rounds` | as `interpret` | How long and how finely to boost |
+| `learning_rate`, `max_rounds`, `early_stopping_rounds` | as `interpret` | How long and how finely to boost. `early_stopping_rounds=0`, or any number from `max_rounds` up, turns early stopping off |
 | `random_state` | `42` | The same seed gives the same model; `None` picks one at random |
 
 Rows can be weighted with `fit(X, y, sample_weight=w)`.
@@ -181,10 +185,10 @@ doesn't quite: in a continuous column of a numpy object array that also contains
 text, it converts every value to text first, so `True` becomes `"True"` (unknown
 bin, instead of 1) and `np.float32(0.1)` becomes `"0.1"` (instead of its exact
 value). ebm-rs reads them as 1 and as the exact value. Likewise on a categorical
-feature, `interpret` reads a bool as the category `"1"`/`"0"`, except when every
-other value in the column is text, bytes or an int, where it reads `"True"`/`"False"`;
-ebm-rs always reads `"1"`/`"0"`. Lists, tuples, dicts and sets
-are refused as values for any feature; `interpret` refuses them on categorical
+feature, `interpret` reads a Python bool as the category `"1"`/`"0"`, except when every
+other value in the column is text, bytes or an int (missing values, NaN included,
+don't count), where it reads `"True"`/`"False"`; ebm-rs always reads `"1"`/`"0"`.
+Lists, tuples, dicts and sets are refused as values for any feature; `interpret` refuses them on categorical
 features and scores them as unknown on continuous ones.
 
 ## Speed

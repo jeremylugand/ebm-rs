@@ -13,7 +13,10 @@
 //!
 //! Batch scoring releases the GIL.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use ebm::train::{EbmTrainer, Target};
@@ -261,6 +264,8 @@ struct Model {
     feature_keys: Vec<Py<PyString>>,
     /// Class labels as Python objects (empty for regression).
     classes: Vec<Py<PyAny>>,
+    /// Whether what scoring doesn't need was kept when loading.
+    keep_all_fields: bool,
 }
 
 fn class_to_py(py: Python<'_>, c: &ClassLabel) -> PyResult<Py<PyAny>> {
@@ -321,7 +326,7 @@ impl Model {
         self.to_numpy(py, op, out, n)
     }
 
-    fn new(py: Python<'_>, ebm: Ebm) -> PyResult<Self> {
+    fn new(py: Python<'_>, ebm: Ebm, keep_all_fields: bool) -> PyResult<Self> {
         let feature_keys = ebm
             .feature_names()
             .map(|name| PyString::new(py, name).unbind())
@@ -338,6 +343,7 @@ impl Model {
             inner: RwLock::new(Arc::new(ebm)),
             feature_keys,
             classes,
+            keep_all_fields,
         })
     }
 
@@ -751,7 +757,7 @@ impl Model {
         let ebm = py
             .detach(|| Ebm::from_path_with(&path, &options))
             .map_err(file_error)?;
-        Model::new(py, ebm)
+        Model::new(py, ebm, keep_all_fields)
     }
 
     /// Load a model from a JSON string in interpret's `to_json` format.
@@ -760,7 +766,7 @@ impl Model {
     fn from_json_str(py: Python<'_>, json: &str, keep_all_fields: bool) -> PyResult<Self> {
         let options = LoadOptions::new().keep_all_fields(keep_all_fields);
         let ebm = Ebm::from_json_str_with(json, &options).map_err(value_error)?;
-        Model::new(py, ebm)
+        Model::new(py, ebm, keep_all_fields)
     }
 
     /// The model in interpret's JSON format, edits included.
@@ -773,6 +779,23 @@ impl Model {
     fn save(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
         let m = self.ebm();
         py.detach(|| m.to_path(&path)).map_err(file_error)
+    }
+
+    /// An independent copy. It costs next to nothing: the first edit of
+    /// either model is what copies the tables.
+    fn copy(&self, py: Python<'_>) -> Self {
+        Model {
+            inner: RwLock::new(self.ebm()),
+            feature_keys: self.feature_keys.iter().map(|k| k.clone_ref(py)).collect(),
+            classes: self.classes.iter().map(|c| c.clone_ref(py)).collect(),
+            keep_all_fields: self.keep_all_fields,
+        }
+    }
+
+    /// Whether the model keeps what scoring doesn't need.
+    #[getter]
+    fn keep_all_fields(&self) -> bool {
+        self.keep_all_fields
     }
 
     #[getter]
@@ -1216,11 +1239,50 @@ fn trainer(
     Ok(t.feature_kinds(kinds))
 }
 
+/// Run `f` without the GIL, so that Ctrl-C (or any signal whose Python
+/// handler raises) stops it: `cancel` is then set, which `f` must watch, and
+/// the handler's exception is returned.
+///
+/// Python runs signal handlers on its main thread only, so `f` runs on
+/// another thread while this one, the main thread or not, checks for them.
+fn interruptible<T: Send>(
+    py: Python<'_>,
+    cancel: &AtomicBool,
+    f: impl FnOnce() -> T + Send,
+) -> PyResult<T> {
+    const CHECK_EVERY: Duration = Duration::from_millis(100);
+    py.detach(|| {
+        std::thread::scope(|scope| {
+            let (running, finished) = channel::<()>();
+            let worker = std::thread::Builder::new()
+                .name("ebm-rs-fit".into())
+                .spawn_scoped(scope, move || {
+                    let _running = running; // dropped at the end, even by a panic
+                    f()
+                })?;
+            let mut signal = Ok(());
+            while signal.is_ok()
+                && finished.recv_timeout(CHECK_EVERY) == Err(RecvTimeoutError::Timeout)
+            {
+                // None when Python is shutting down: nothing left to check.
+                signal = Python::try_attach(|py| py.check_signals()).unwrap_or(Ok(()));
+            }
+            if signal.is_err() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            let result = worker.join();
+            signal?;
+            result.map_err(|panic| std::panic::resume_unwind(panic))
+        })
+    })
+}
+
 /// Train a model (feature `train` of the `ebm` crate). `data` is a list of
 /// column specs (as for scoring), in the order of `names`, or anything with
 /// `__arrow_c_stream__`, whose columns `names` are used (all of them when
 /// `names` is None). `target` is a float64 array for regression, a list of
-/// labels for classification. The GIL is released while training.
+/// labels for classification. The GIL is released while training, and Ctrl-C
+/// stops it.
 #[pyfunction]
 #[pyo3(signature = (task, names, data, kinds, target, sample_weight, params))]
 #[allow(clippy::too_many_arguments)]
@@ -1238,7 +1300,8 @@ fn train(
         .iter()
         .map(|k| feature_kind(k.as_deref()))
         .collect::<PyResult<_>>()?;
-    let trainer = trainer(task, params, &kinds)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let trainer = trainer(task, params, &kinds)?.cancel_flag(Arc::clone(&cancel));
     let values: Option<PyReadonlyArray1<'_, f64>> = (task == "regression")
         .then(|| target.extract())
         .transpose()?;
@@ -1287,21 +1350,22 @@ fn train(
         let values = prepared_values(&prepared);
         let columns = prepared_columns(&prepared, &values);
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        py.detach(|| fit(&name_refs, &columns))
+        interruptible(py, &cancel, || fit(&name_refs, &columns))?
     } else {
         let table: PyTable = data.extract()?;
         let (batches, schema) = table.into_inner();
         let names: Vec<String> =
             names.unwrap_or_else(|| schema.fields().iter().map(|f| f.name().clone()).collect());
-        py.detach(|| {
+        interruptible(py, &cancel, || {
             let batch = arrow_select::concat::concat_batches(&schema, &batches)
                 .map_err(|e| ebm::Error::Training(e.to_string()))?;
             let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
             ebm::arrow_columns(&batch, &name_refs, |columns| fit(&name_refs, columns))
-        })
+        })?
     }
     .map_err(value_error)?;
-    Model::new(py, ebm)
+    // A trained model has every field, as `interpret` would write it.
+    Model::new(py, ebm, true)
 }
 
 #[pymodule]

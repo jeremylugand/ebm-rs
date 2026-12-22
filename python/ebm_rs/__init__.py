@@ -124,6 +124,19 @@ class Ebm:
         """
         self._model.save(os.fspath(path))
 
+    # ---- copying and pickling ---------------------------------------------
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Through the JSON, so that pickles hold nothing of the compiled
+        # module. Edits and the fields kept by keep_all_fields are in it.
+        return _unpickle, (type(self), self.to_json(), self._model.keep_all_fields)
+
+    def __copy__(self) -> Ebm:
+        return type(self)(self._model.copy())
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Ebm:
+        return self.__copy__()
+
     # ---- metadata ---------------------------------------------------------
 
     @property
@@ -400,6 +413,11 @@ class Ebm:
                 raise ValueError(f"input has more than one column named {name!r}")
             specs.append(_pandas_column_spec(name, s, kinds[name] == "continuous"))
         return specs
+
+
+def _unpickle(cls: type[Ebm], json_str: str, keep_all_fields: bool) -> Ebm:
+    """What pickles of :class:`Ebm` call: renaming it would break them."""
+    return cls.from_json(json_str, keep_all_fields=keep_all_fields)
 
 
 def _pandas_column_spec(name: str, s: Any, continuous: bool) -> _Spec:
