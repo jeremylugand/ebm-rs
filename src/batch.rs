@@ -64,6 +64,9 @@ pub enum Column<'a> {
     },
     /// This many missing values: for a feature there is no data for, or that
     /// no term reads (see [`FeatureRef::is_used`](crate::FeatureRef::is_used)).
+    ///
+    /// A model without features takes one, alone, to say how many rows to
+    /// score; without it, a batch for such a model has no rows.
     Missing(usize),
 }
 
@@ -354,6 +357,9 @@ pub(crate) fn add_term(
 
 impl Ebm {
     pub(crate) fn check_columns(&self, columns: &[Column<'_>]) -> Result<usize> {
+        if let (true, &[Column::Missing(n)]) = (self.features.is_empty(), columns) {
+            return Ok(n);
+        }
         if columns.len() != self.features.len() {
             return Err(Error::RowLength {
                 expected: self.features.len(),

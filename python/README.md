@@ -266,13 +266,14 @@ those saved with `detail="all"`.
 | numpy 2-D array or list of rows | by position, in `model.feature_names` order | typed arrays are fastest; lists and object arrays are read value by value, like single rows |
 | `dict` of 1-D arrays | by name | |
 
-Column names that aren't text go by their text: the columns of `pd.DataFrame(array)` are
+Column names that aren't text go by their text, as do the keys of a row's dict: the columns of `pd.DataFrame(array)` are
 `"0"`, `"1"`, ... A model trained without names (on a numpy array) reads the columns of a
 table in order, if it has as many columns as the model has features.
 
 Extra columns are ignored. A feature that no term reads (after `remove_terms` in `interpret`,
 for example) needs no column in inputs matched by name, nor a key in a row's dict, and its
-values are never read. Without a column that a term reads, scoring raises `KeyError`.
+values are never read. Without a column that a term reads, scoring raises `KeyError`,
+and with one of a type that can't be read, such as dates, `TypeError`.
 Missing values can be `None`, `NaN`, `pd.NA` or nulls.
 For a model without terms, the first column in a mapping provides the row count.
 
