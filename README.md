@@ -169,6 +169,9 @@ model.term_scores_mut(0).unwrap()[3] = 0.25;             // edit, then rescore
 let scores = model.decision_function_binned(&binned)?;   // no binning again
 ```
 
+A model with other cuts or categories refuses the binned rows
+(`Error::BinnedMismatch`), since its bins stand for other values.
+
 Rows that arrive in batches (Arrow record batches, Parquet row groups) fill one `Binned`
 without first gathering the raw columns:
 
