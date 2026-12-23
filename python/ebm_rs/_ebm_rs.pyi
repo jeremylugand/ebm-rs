@@ -66,6 +66,7 @@ class Model:
         self, op: _Op, rows: list[Any] | tuple[Any, ...], parallel: bool = True
     ) -> np.ndarray: ...
 
+def transpose_into(x: NDArray[Any], out: NDArray[np.float64], parallel: bool = True) -> None: ...
 def train(
     task: str,
     names: list[str] | None,

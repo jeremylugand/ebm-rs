@@ -13,12 +13,21 @@ use crate::model::{Binning, Ebm, Link, Prediction, Task, Term, Value, number_key
 const CHUNK: usize = 512;
 
 /// The `_par` methods stay on the calling thread below this much work,
-/// counted as rows × (columns binned + terms), because handing work to other
+/// counted as rows × (columns binned + terms, more for multiclass models: see
+/// [`terms_work`]), because handing work to other
 /// threads would cost more than it saves. Measured on Apple M5: 1,000 rows of
 /// a 5-feature, 9-term model (14k units) ran faster single-threaded, while
 /// 1,000 rows of a 30-feature, 40-term model (70k units) gained from threads.
 #[cfg(feature = "parallel")]
 pub(crate) const PAR_MIN_WORK: usize = 50_000;
+
+/// The work of adding `terms` terms of `k` scores each to one row, in the units
+/// of [`PAR_MIN_WORK`]. Past the first, scores are added several at a time:
+/// about 8 cost as much as the lookup (measured on Apple M5, 100 classes).
+#[cfg(feature = "parallel")]
+pub(crate) fn terms_work(terms: usize, k: usize) -> usize {
+    terms.saturating_add(terms.saturating_mul(k - 1) / 8)
+}
 
 /// One feature's values for every row of a batch.
 ///
@@ -428,7 +437,12 @@ impl Ebm {
     /// Only affects speed: both paths give identical results.
     #[cfg(feature = "parallel")]
     fn use_threads(&self, parallel: bool, rows: usize) -> bool {
-        let work_per_row = self.used_slots.len().saturating_add(self.terms.len());
+        let k = self.n_scores();
+        // `k - 1`: the softmax or the search for the best class, which take
+        // about one unit per class.
+        let work_per_row = (self.used_slots.len())
+            .saturating_add(terms_work(self.terms.len(), k))
+            .saturating_add(k - 1);
         parallel && rows.saturating_mul(work_per_row) >= PAR_MIN_WORK
     }
 
@@ -653,6 +667,18 @@ struct Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Multiclass models reach the threshold with fewer rows; models with one
+    /// score per row count one unit per term.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn work_grows_with_the_number_of_classes() {
+        assert_eq!(terms_work(40, 1), 40);
+        assert_eq!(terms_work(40, 3), 50);
+        assert_eq!(terms_work(10, 1001), 1260);
+        assert_eq!(terms_work(0, 5), 0);
+        assert_eq!(terms_work(usize::MAX, 9), usize::MAX);
+    }
 
     #[test]
     fn output_size_errors_are_returned_before_allocation() {

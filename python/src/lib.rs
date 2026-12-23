@@ -23,8 +23,10 @@ use ebm::{
     BinLayout, ClassLabel, Column, Ebm, FeatureKind, Link, LoadOptions, Prediction, Task, TermRef,
     Value, WriteOptions,
 };
+use numpy::ndarray::ArrayView2;
 use numpy::{
-    IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
+    PyReadwriteArray2, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -33,6 +35,7 @@ use pyo3::types::{
     PyString, PyTuple,
 };
 use pyo3_arrow::{PyRecordBatch, PyTable};
+use rayon::prelude::*;
 
 fn value_error(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -75,6 +78,98 @@ fn with_threads<T: Send>(parallel: bool, f: impl FnOnce() -> T + Send) -> T {
         pool = unsafe { new.as_ref() };
     }
     pool.expect("just set").1.install(f)
+}
+
+/// Work given to other threads must be worth handing out: from this many
+/// values copied, or rows × (features + terms) scored. Only affects speed.
+const PAR_MIN_WORK: usize = 50_000;
+
+/// Copy the columns of `x` one after another into `out`, as f64. `None` if the
+/// values of a row aren't next to each other.
+///
+/// Rows are read in tiles, so that a column's next value is still in cache
+/// when its turn comes, and each tile can be given to another thread.
+fn copy_columns<T: Copy + Into<f64> + Sync>(
+    x: ArrayView2<'_, T>,
+    out: &mut [f64],
+    parallel: bool,
+) -> Option<()> {
+    const TILE: usize = 512;
+    const BLOCK: usize = 32;
+    let (n_rows, n_cols) = x.dim();
+    if out.is_empty() {
+        return Some(());
+    }
+    x.row(0).to_slice()?;
+    // `tiles[t][j]`: where the rows of tile `t` go in column `j`.
+    let mut tiles: Vec<Vec<&mut [f64]>> = (0..n_rows.div_ceil(TILE))
+        .map(|_| Vec::with_capacity(n_cols))
+        .collect();
+    for column in out.chunks_exact_mut(n_rows) {
+        for (tile, part) in tiles.iter_mut().zip(column.chunks_mut(TILE)) {
+            tile.push(part);
+        }
+    }
+    let fill = |(t, mut tile): (usize, Vec<&mut [f64]>)| {
+        let first = t * TILE;
+        let end = (first + TILE).min(n_rows);
+        for start in (first..end).step_by(BLOCK) {
+            let n = BLOCK.min(end - start);
+            let mut rows: [&[T]; BLOCK] = [&[]; BLOCK];
+            for (i, row) in rows[..n].iter_mut().enumerate() {
+                *row = x
+                    .row(start + i)
+                    .to_slice()
+                    .expect("every row is laid out as the first one");
+            }
+            for (j, column) in tile.iter_mut().enumerate() {
+                for (o, row) in column[start - first..][..n].iter_mut().zip(&rows) {
+                    *o = row[j].into();
+                }
+            }
+        }
+    };
+    if parallel {
+        tiles.into_par_iter().enumerate().for_each(fill);
+    } else {
+        tiles.into_iter().enumerate().for_each(fill);
+    }
+    Some(())
+}
+
+/// Write the transpose of `x`, a float64 or float32 matrix, into `out`: each
+/// row of `out` is then a column of `x`, ready to be scored. NumPy does the
+/// same on one core, and in an order that misses the cache.
+///
+/// `x` must be aligned, with the values of each row next to each other.
+#[pyfunction]
+#[pyo3(signature = (x, out, parallel = true))]
+fn transpose_into<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    mut out: PyReadwriteArray2<'py, f64>,
+    parallel: bool,
+) -> PyResult<()> {
+    fn run<T: Copy + Into<f64> + Sync>(
+        py: Python<'_>,
+        x: ArrayView2<'_, T>,
+        out: &mut [f64],
+        parallel: bool,
+    ) -> Option<()> {
+        let parallel = parallel && out.len() >= PAR_MIN_WORK;
+        py.detach(|| with_threads(parallel, || copy_columns(x, out, parallel)))
+    }
+    let shape = [out.shape()[1], out.shape()[0]];
+    let out = out.as_slice_mut().map_err(value_error)?;
+    let done = if let Ok(x) = x.extract::<PyReadonlyArray2<'py, f64>>() {
+        (x.shape() == shape).then(|| run(py, x.as_array(), out, parallel))
+    } else {
+        let x = x.extract::<PyReadonlyArray2<'py, f32>>()?;
+        (x.shape() == shape).then(|| run(py, x.as_array(), out, parallel))
+    };
+    done.flatten().ok_or_else(|| {
+        PyValueError::new_err("x must have contiguous rows, and out the shape of its transpose")
+    })
 }
 
 /// What a batch call computes.
@@ -1199,10 +1294,20 @@ impl Model {
                         .map(|batch| with_names(&m, batch))
                         .collect::<Result<_, _>>()?;
                 }
+                let score = |batch| score_record_batch(&m, op, batch, parallel);
+                // Batches too small to be split are spread over the threads;
+                // large ones are split further by the scoring itself.
+                let work = n.saturating_mul(m.n_features() + m.n_terms());
+                let outputs: Vec<_> = if parallel && batches.len() > 1 && work >= PAR_MIN_WORK {
+                    batches.par_iter().map(score).collect()
+                } else {
+                    batches.iter().map(score).collect()
+                };
                 let mut floats = Vec::new();
                 let mut classes = Vec::new();
-                for batch in &batches {
-                    match score_record_batch(&m, op, batch, parallel)? {
+                // In order, so the error is the first batch's that has one.
+                for output in outputs {
+                    match output? {
                         Output::Floats(v) => floats.extend(v),
                         Output::Classes(v) => classes.extend(v),
                     }
@@ -1545,5 +1650,6 @@ fn train(
 fn _ebm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Model>()?;
     m.add_function(wrap_pyfunction!(train, m)?)?;
+    m.add_function(wrap_pyfunction!(transpose_into, m)?)?;
     Ok(())
 }
