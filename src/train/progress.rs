@@ -6,6 +6,7 @@
 //! and pairs weighed by [`Costs`].
 
 use std::fmt;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -86,6 +87,12 @@ impl Callback {
         Callback(Arc::new(f))
     }
 }
+
+// So that a trainer can still be used around `catch_unwind`, as it could
+// before it had a callback: training keeps nothing in it that a panic could
+// leave half done.
+impl UnwindSafe for Callback {}
+impl RefUnwindSafe for Callback {}
 
 impl fmt::Debug for Callback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
