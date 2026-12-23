@@ -475,3 +475,25 @@ fn binning_reports_the_first_batch_it_cant_read() {
         assert!(matches!(&err, Error::UnsupportedColumn { name, .. } if name == "x"));
     }
 }
+
+#[test]
+fn features_no_term_reads_need_no_column() {
+    let mut j: serde_json::Value =
+        serde_json::from_str(&model().to_json_string().unwrap()).unwrap();
+    j["ebm"]["terms"].as_array_mut().unwrap().pop();
+    let m = Ebm::from_json_str(&j.to_string()).unwrap();
+    let x = || Arc::new(Float64Array::from(vec![0.5, 2.5])) as ArrayRef;
+    let dates = || Arc::new(Date32Array::from(vec![1, 2])) as ArrayRef;
+    let duplicated = RecordBatch::try_from_iter(vec![("c", dates()), ("x", x()), ("c", dates())]);
+    for b in [
+        batch(vec![("x", x())]),
+        batch(vec![("x", x()), ("c", dates())]),
+        duplicated.unwrap(),
+    ] {
+        assert_eq!(scores(&m, &b).unwrap(), [1.0, 3.0]);
+        check_binned(&m, &[b.clone(), b]);
+    }
+    // The one it reads still does.
+    let err = scores(&m, &batch(vec![("c", dates())])).unwrap_err();
+    assert!(matches!(&err, Error::MissingColumn(name) if name == "x"));
+}

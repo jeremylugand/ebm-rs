@@ -118,7 +118,7 @@ impl BinnedFeature {
 pub fn default_kind(column: &Column<'_>) -> FeatureKind {
     let spells_number = |s: &str| parse_float(s).is_some();
     let continuous = match column {
-        Column::Numbers(_) | Column::Integers { .. } => true,
+        Column::Numbers(_) | Column::Integers { .. } | Column::Missing(_) => true,
         Column::Codes { .. } => false,
         Column::Texts(texts) => texts.iter().flatten().all(|s| spells_number(s)),
         Column::Values(values) => values.iter().all(|v| match v {
@@ -272,6 +272,7 @@ fn numbers(name: &str, column: &Column<'_>) -> Result<Vec<f64>> {
     };
     Ok(match column {
         Column::Numbers(xs) => xs.to_vec(),
+        Column::Missing(n) => vec![f64::NAN; *n],
         Column::Integers { values, missing } => values
             .iter()
             .enumerate()
@@ -333,6 +334,7 @@ fn categories(column: &Column<'_>, declared: bool) -> (Vec<u32>, Vec<String>) {
         }
     };
     let codes = match column {
+        Column::Missing(n) => vec![u32::MAX; *n],
         Column::Numbers(xs) => xs
             .iter()
             .map(|&x| code(category_name(&Value::Number(x))))

@@ -45,6 +45,11 @@ initial scores. Uncertainties are available.
 
 ### Fixed
 
+- Features that no term reads (after `remove_terms` in `interpret`, for example)
+  are no longer required in inputs matched by name: pandas, Arrow and polars
+  tables, dicts, and rows as dicts. Their values are no longer read either, so
+  they can be of any type. In Rust, `with_arrow_columns` gives the new
+  `Column::Missing` in their place, and `FeatureRef::is_used` tells which they are.
 - Rust: a model refuses `Binned` rows (`Error::BinnedMismatch`) binned with other
   cuts or categories. With the same numbers of bins, it accepted them and gave
   wrong scores.

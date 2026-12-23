@@ -584,6 +584,8 @@ pub struct Ebm {
     pub(crate) slots: Vec<(usize, usize)>,
     /// The slots some term reads; only these need binning.
     pub(crate) used_slots: Vec<usize>,
+    /// Per feature: whether some term reads it.
+    pub(crate) used_features: Vec<bool>,
     /// Per slot: what [`Binned`](crate::Binned) data must agree on.
     pub(crate) binned_layout: Vec<SlotLayout>,
     pub(crate) terms: Vec<Term>,
@@ -798,9 +800,11 @@ impl Ebm {
             }
         }
         let used_slots: Vec<usize> = (0..slots.len()).filter(|&s| used[s]).collect();
+        let mut used_features = vec![false; features.len()];
         let mut binned_layout = vec![SlotLayout::default(); slots.len()];
         for &s in &used_slots {
             let (fi, level) = slots[s];
+            used_features[fi] = true;
             let binning: &Binning = &features[fi].levels[level];
             binned_layout[s] = SlotLayout {
                 n_bins: binning.n_bins(),
@@ -820,6 +824,7 @@ impl Ebm {
             features,
             slots,
             used_slots,
+            used_features,
             binned_layout,
             terms,
             term_meta,
