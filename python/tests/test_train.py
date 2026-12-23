@@ -9,13 +9,19 @@ import io
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
-from ebm_rs import Ebm, ExplainableBoostingClassifier, ExplainableBoostingRegressor
+from ebm_rs import (
+    Ebm,
+    ExplainableBoostingClassifier,
+    ExplainableBoostingRegressor,
+    Progress,
+)
 
 FAST: dict[str, Any] = {"outer_bags": 2, "max_rounds": 300}
 
@@ -757,6 +763,82 @@ def test_ctrl_c_stops_training(data_kind: str) -> None:
     )
     assert child.returncode == 0, child.stderr
     assert float(child.stdout) < 1.0
+
+
+@pytest.mark.parametrize("data_kind", ["dict", "arrow"])
+def test_callback_follows_training(data_kind: str) -> None:
+    d = data(5000)
+    X: Any = d["columns"]
+    if data_kind == "arrow":
+        X = pytest.importorskip("pyarrow").table(X)
+    settings: dict[str, Any] = {"outer_bags": 4}
+    reports: list[Progress] = []
+    threads = set()
+
+    def callback(progress: Progress) -> bool:
+        reports.append(progress)
+        threads.add(threading.get_ident())
+        return True  # ignored
+
+    clf = ExplainableBoostingClassifier(**settings)
+    assert clf.fit(X, d["binary"], callback=callback) is clf
+    assert threads == {threading.get_ident()}
+    fractions = [p.fraction for p in reports]
+    assert fractions == sorted(fractions)
+    assert reports[-1] == Progress("finishing", 1.0, None, None, None)
+    assert fractions.count(1.0) == 1
+    stages = ["binning", "main_effects", "ranking_pairs", "pairs", "finishing"]
+    order = [stages.index(p.stage) for p in reports]
+    assert order == sorted(order)
+    for p in reports:
+        if p.bag is not None:
+            assert p.bag in range(4)
+            assert p.step is not None
+            assert p.metric is not None
+            assert 0 < p.metric < 1
+    # Watching changes nothing to the model.
+    plain = ExplainableBoostingClassifier(**settings).fit(X, d["binary"])
+    np.testing.assert_array_equal(clf.predict_proba(X), plain.predict_proba(X))
+
+
+def test_callback_can_stop_training() -> None:
+    class Stop(Exception):
+        pass
+
+    def callback(progress: Progress) -> None:
+        reports.append(progress)
+        if progress.bag is not None:
+            raise Stop
+
+    reports: list[Progress] = []
+    d = data()
+    # Would train for hours.
+    clf = ExplainableBoostingClassifier(max_rounds=10**9, early_stopping_rounds=0)
+    with pytest.raises(Stop):
+        clf.fit(d["columns"], d["binary"], callback=callback)
+    assert not hasattr(clf, "ebm_")
+    assert len([p for p in reports if p.bag is not None]) == 1
+    assert reports[-1].fraction < 0.5
+    # An error in the last call, once the model is trained, comes out too.
+    clf = ExplainableBoostingClassifier(outer_bags=1, max_rounds=1, interactions=0)
+    with pytest.raises(ZeroDivisionError):
+        clf.fit(d["columns"], d["binary"], callback=lambda p: 1 / (1 - p.fraction))
+    assert not hasattr(clf, "ebm_")
+
+
+def test_bad_callbacks() -> None:
+    d = data(50)
+    clf = ExplainableBoostingClassifier(**FAST)
+    bad: Any = "print"
+    with pytest.raises(TypeError, match="callback must be callable, got str"):
+        clf.fit(d["columns"], d["binary"], callback=bad)
+    # Training that fails is not reported as done.
+    reports: list[Progress] = []
+    with pytest.raises(ValueError, match="learning_rate"):
+        ExplainableBoostingClassifier(learning_rate=-1).fit(
+            d["columns"], d["binary"], callback=reports.append
+        )
+    assert reports == []
 
 
 def test_bad_binding_calls() -> None:

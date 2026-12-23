@@ -7,8 +7,9 @@ import inspect
 import math
 import os
 import sys
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -23,6 +24,30 @@ from . import (
     _without_polars_nulls,
 )
 from ._ebm_rs import train as _train
+
+_Stage = Literal["binning", "main_effects", "ranking_pairs", "pairs", "finishing"]
+
+
+@dataclass(frozen=True, slots=True)
+class Progress:
+    """How far training is, as given to the ``callback`` of ``fit``."""
+
+    stage: _Stage
+    """What training is doing: ``"binning"``, ``"main_effects"``,
+    ``"ranking_pairs"``, ``"pairs"`` then ``"finishing"``. Without pairs, or
+    when training is quick, some are never seen."""
+    fraction: float
+    """How much of the whole training is done, from 0 to 1. It never goes
+    down, and is 1 once the model is ready only. An estimate: early stopping
+    decides when training ends."""
+    bag: int | None
+    """The outer bag this report comes from, from 0 (bags are trained at the
+    same time); ``None`` when binning and finishing."""
+    step: int | None
+    """Boosting steps that bag has done in this stage, each updating one term."""
+    metric: float | None
+    """The metric on the bag's validation rows after that step: RMSE, or mean
+    log loss. ``None`` without validation rows."""
 
 
 class _FallbackBase:
@@ -110,7 +135,14 @@ class _ExplainableBoosting(_Base):
 
     # ---- fitting ----------------------------------------------------------
 
-    def fit(self, X: Any, y: Any, sample_weight: Any = None) -> Any:
+    def fit(
+        self,
+        X: Any,
+        y: Any,
+        sample_weight: Any = None,
+        *,
+        callback: Callable[[Progress], object] | None = None,
+    ) -> Any:
         """Train on ``X`` (pandas, polars, pyarrow, numpy, a dict of columns
         or a list of rows) and ``y``, with optional per-row weights.
 
@@ -119,7 +151,14 @@ class _ExplainableBoosting(_Base):
         text nominal unless all of it spells numbers, unless
         ``feature_types`` says otherwise. The GIL is released while training,
         on every core.
+
+        ``callback`` is called with a :class:`Progress` about ten times a
+        second, then once the model is ready, from the thread that called
+        ``fit``. Training goes on meanwhile. An exception it raises stops
+        training and comes out of ``fit``; what it returns is ignored.
         """
+        if callback is not None and not callable(callback):
+            raise TypeError(f"callback must be callable, got {type(callback).__name__}")
         names, data, kinds = self._columns(X)
         n_features = len(names) if names is not None else len(_arrow_names(data))
         target = self._target(y)
@@ -129,7 +168,8 @@ class _ExplainableBoosting(_Base):
             weights = _aligned(np.ascontiguousarray(weights))
         params = self._settings(n_features)
         params["keep_category_order"] = _have_ordered_categories(X)
-        model = _train(self._task, names, data, kinds, target, weights, params)
+        tell = None if callback is None else lambda *report: callback(Progress(*report))
+        model = _train(self._task, names, data, kinds, target, weights, params, tell)
         self.ebm_ = Ebm(model)
         self.feature_names_in_ = np.asarray(self.ebm_.feature_names, dtype=object)
         self.n_features_in_ = len(self.ebm_.feature_names)

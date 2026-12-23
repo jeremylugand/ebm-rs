@@ -132,6 +132,23 @@ The settings you are most likely to change:
 
 Rows can be weighted with `fit(X, y, sample_weight=w)`.
 
+To follow a long training, give `fit` a `callback`:
+
+```python
+def show(p):  # an ebm_rs.Progress
+    print(f"\r{p.fraction:4.0%} {p.stage:<13}", end="", flush=True)
+
+
+clf.fit(X_train, y_train, callback=show)
+```
+
+It is called about ten times a second, from the thread that called `fit`, while training
+goes on, then with a `fraction` of 1 once the model is ready. The fraction is an estimate:
+early stopping decides when training ends. `p.bag`, `p.step` and `p.metric` tell how one of
+the bags is doing on its validation rows. To stop training, raise an exception: it comes out
+of `fit`. (`interpret`'s `callback` is different: a setting of the estimator, called at every
+step with other arguments, that stops training by returning `True`.)
+
 What to know before using it:
 
 - **Same accuracy, not the same model.** Scores come close to `interpret`'s but are not

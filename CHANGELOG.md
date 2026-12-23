@@ -6,6 +6,16 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Follow training while it runs, for a progress bar: in Rust,
+  `EbmTrainer::on_progress(|p| ...)` is called with a `Progress` (the stage, an
+  estimate of the fraction done, and a bag's step and validation metric) about
+  every 50 ms, from the training threads; in Python,
+  `fit(X, y, callback=...)` calls it with an `ebm_rs.Progress` about every
+  100 ms, from the thread that called `fit`, and an exception it raises stops
+  training. The models are the same with or without it.
+
 ### Fixed
 
 - Training learns categories whose names sort in a meaningful order, such as

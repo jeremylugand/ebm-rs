@@ -128,6 +128,13 @@ vary by up to 2×.
 - Bags trained in parallel with the `parallel` feature.
 - Training can be stopped: `EbmTrainer::cancel_flag` in Rust, Ctrl-C in
   Python. The flag is read at every boosting step, for no measurable cost.
+- Training can be followed: `EbmTrainer::on_progress` in Rust,
+  `fit(..., callback=...)` in Python, for no measurable cost either. Early
+  stopping decides how many steps a bag takes, so the fraction done is an
+  estimate: each bag's steps over its best step so far plus a full window
+  (`src/train/progress.rs`), main effects and pairs being weighed by rough
+  costs per row and per cell. On synthetic data of 500 to 100,000 rows, it was
+  mostly ahead of the time really spent, by up to about 30 points.
 - Python: `ebm_rs.ExplainableBoostingClassifier` / `Regressor`, with
   scikit-learn's API and interpret's parameter names and defaults, taking
   pandas, polars, Arrow, numpy, dicts and rows as prediction does; checked to

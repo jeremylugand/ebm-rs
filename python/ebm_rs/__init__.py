@@ -42,7 +42,7 @@ from numpy.typing import NDArray
 
 from ._ebm_rs import Model as _Model
 
-__all__ = ["Ebm", "ExplainableBoostingClassifier", "ExplainableBoostingRegressor"]
+__all__ = ["Ebm", "ExplainableBoostingClassifier", "ExplainableBoostingRegressor", "Progress"]
 __version__ = "0.5.0"
 
 _Op = Literal["decision_function", "predict_proba", "predict", "explain"]
@@ -592,4 +592,5 @@ def _without_polars_nulls(X: Any) -> Any:
 from ._estimators import (  # noqa: E402
     ExplainableBoostingClassifier,
     ExplainableBoostingRegressor,
+    Progress,
 )
