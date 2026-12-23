@@ -1,46 +1,13 @@
 //! Checks that this crate reproduces interpret's outputs exactly (up to
 //! floating-point rounding) on the fixtures made by scripts/make_fixtures.py.
 
-use std::path::PathBuf;
+mod common;
 
+use common::{Cases, fixture, to_value};
 use ebm::{ClassLabel, Column, Ebm, Prediction, Task, Value};
 use serde_json::Value as Json;
 
 const TOL: f64 = 1e-12;
-
-struct Cases {
-    rows: Vec<Vec<Json>>,
-    raw: Json,
-}
-
-fn fixture(name: &str) -> (Ebm, Cases) {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let model = Ebm::from_path(dir.join(format!("{name}.model.json")))
-        .unwrap_or_else(|e| panic!("loading {name}: {e}"));
-    let text = std::fs::read_to_string(dir.join(format!("{name}.cases.json"))).unwrap();
-    let raw: Json = serde_json::from_str(&text).unwrap();
-    let rows = raw["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r.as_array().unwrap().clone())
-        .collect();
-    (model, Cases { rows, raw })
-}
-
-fn to_value(v: &Json) -> Value<'_> {
-    match v {
-        Json::Null => Value::Missing,
-        Json::Number(n) => Value::Number(n.as_f64().unwrap()),
-        Json::String(s) => Value::Text(s),
-        Json::Object(o) => match o["float"].as_str().unwrap() {
-            "+inf" => Value::Number(f64::INFINITY),
-            "-inf" => Value::Number(f64::NEG_INFINITY),
-            other => panic!("unknown special float {other}"),
-        },
-        other => panic!("unexpected input value {other}"),
-    }
-}
 
 /// A fixture entry that is either a scalar or a list, as a Vec.
 fn floats(v: &Json) -> Vec<f64> {

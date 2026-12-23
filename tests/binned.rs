@@ -1,8 +1,9 @@
 //! Scoring from binned data gives exactly what the batch methods give on
 //! the original columns, and refuses data binned by a different model.
 
-use std::path::PathBuf;
+mod common;
 
+use common::{Cases, bits, fixture, to_value};
 use ebm::{BinColumn, Binned, Column, Ebm, Error, Value};
 use serde_json::{Value as Json, json};
 
@@ -14,44 +15,12 @@ const FIXTURES: &[&str] = &[
     "regression",
 ];
 
-fn fixture(name: &str) -> (Ebm, Vec<Vec<Json>>) {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let model = Ebm::from_path(dir.join(format!("{name}.model.json"))).unwrap();
-    let text = std::fs::read_to_string(dir.join(format!("{name}.cases.json"))).unwrap();
-    let raw: Json = serde_json::from_str(&text).unwrap();
-    let rows = raw["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r.as_array().unwrap().clone())
-        .collect();
-    (model, rows)
-}
-
-fn to_value(v: &Json) -> Value<'_> {
-    match v {
-        Json::Null => Value::Missing,
-        Json::Number(n) => Value::Number(n.as_f64().unwrap()),
-        Json::String(s) => Value::Text(s),
-        Json::Object(o) => match o["float"].as_str().unwrap() {
-            "+inf" => Value::Number(f64::INFINITY),
-            "-inf" => Value::Number(f64::NEG_INFINITY),
-            other => panic!("unknown special float {other}"),
-        },
-        other => panic!("unexpected input value {other}"),
-    }
-}
-
 /// The fixture's rows repeated up to `n` rows, as one `Values` column per feature.
 fn value_columns(rows: &[Vec<Json>], n: usize) -> Vec<Vec<Value<'_>>> {
     let n_features = rows[0].len();
     (0..n_features)
         .map(|j| (0..n).map(|i| to_value(&rows[i % rows.len()][j])).collect())
         .collect()
-}
-
-fn bits(xs: &[f64]) -> Vec<u64> {
-    xs.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Binned scores and contributions equal the batch methods' bit for bit.
@@ -91,7 +60,7 @@ fn check_binned(m: &Ebm, columns: &[Column<'_>], binned: &Binned) {
 #[test]
 fn binned_scores_match_the_batch_methods() {
     for name in FIXTURES {
-        let (m, rows) = fixture(name);
+        let (m, Cases { rows, .. }) = fixture(name);
         // A few rows, then enough for several chunks and the parallel path.
         for n in [rows.len(), 70_001] {
             let values = value_columns(&rows, n);
@@ -103,7 +72,7 @@ fn binned_scores_match_the_batch_methods() {
 
 #[test]
 fn binned_columns_match_bin_column() {
-    let (m, rows) = fixture("breast_cancer");
+    let (m, Cases { rows, .. }) = fixture("breast_cancer");
     let values = value_columns(&rows, rows.len());
     let columns: Vec<Column> = values.iter().map(|v| Column::Values(v)).collect();
     let binned = m.bin_columns(&columns).unwrap();
@@ -337,7 +306,7 @@ fn batches<'a>(values: &'a [Vec<Value<'a>>], sizes: &[usize]) -> Vec<(usize, Vec
 #[test]
 fn batches_binned_in_any_order_match_one_batch() {
     for name in FIXTURES {
-        let (m, rows) = fixture(name);
+        let (m, Cases { rows, .. }) = fixture(name);
         // Small batches, then batches large enough for threads.
         for sizes in [&[3, 0, 1, 7, 50][..], &[60_000, 1, 25_000]] {
             let n: usize = sizes.iter().sum();

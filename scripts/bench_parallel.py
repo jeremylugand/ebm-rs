@@ -29,25 +29,16 @@ import warnings
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from make_fixtures import OUT, train_models
+from bench_common import MODELS, N_SAMPLE_ROWS, sample_frame
 
-MODELS = ["binary", "multiclass", "breast_cancer"]
-N_SAMPLE_ROWS = 150
+from make_fixtures import train_models
+
 THREADS = [1, 2, 4, 6, 8, 10]
 SCALING_BATCH = 100_000
 REPEATS = 3
 DURATION = 1.0  # seconds of scoring per worker per repeat
-
-
-def sample_frame(name, X_train):
-    """The benchmark rows as a DataFrame with the training dtypes."""
-    cases = json.loads((OUT / f"{name}.cases.json").read_text())
-    rows = [[np.nan if v is None else v for v in r] for r in cases["rows"]]
-    X = pd.DataFrame(rows[:N_SAMPLE_ROWS], columns=cases["columns"])
-    return X.astype(X_train.dtypes.to_dict(), errors="ignore"), cases
 
 
 # ---- worker side ---------------------------------------------------------

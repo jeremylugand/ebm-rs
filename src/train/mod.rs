@@ -624,18 +624,7 @@ impl EbmTrainer {
                     column.len()
                 ));
             }
-            if let Column::Integers {
-                values,
-                missing: Some(missing),
-            } = column
-                && missing.len() != values.len()
-            {
-                return Err(Error::MaskLength {
-                    column: i,
-                    values: values.len(),
-                    mask: missing.len(),
-                });
-            }
+            column.check_mask(i)?;
         }
         if target_len(target) != n_rows {
             return err(format!(

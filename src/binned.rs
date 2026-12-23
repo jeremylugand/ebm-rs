@@ -11,9 +11,27 @@
 //! and [`Ebm::bin_columns_into`], without first joining the raw columns.
 
 use crate::access::BinIndex;
-use crate::batch::{Column, bin_column_into, output_buffer, output_len};
+use crate::batch::{Column, bin_column_into, check_output, output_buffer, output_len};
 use crate::error::{Error, Result};
 use crate::model::{Ebm, Term};
+
+/// Run `$body` with `$bins` bound to the slice inside a [`Bins`], or with
+/// `BinColumn:` first inside a [`BinColumn`], monomorphized for each index
+/// type. The enum must be in scope.
+macro_rules! with_bins {
+    ($column:expr, $bins:ident => $body:expr) => {
+        with_bins!(Bins: $column, $bins => $body)
+    };
+    ($kind:ident: $column:expr, $bins:ident => $body:expr) => {
+        match $column {
+            $kind::U8($bins) => $body,
+            $kind::U16($bins) => $body,
+            $kind::U32($bins) => $body,
+        }
+    };
+}
+#[cfg(feature = "train")]
+pub(crate) use with_bins;
 
 /// Rows per task when scoring binned data.
 const CHUNK: usize = 2048;
@@ -33,11 +51,7 @@ pub enum BinColumn<'a> {
 impl BinColumn<'_> {
     /// Number of rows.
     pub fn len(&self) -> usize {
-        match self {
-            BinColumn::U8(v) => v.len(),
-            BinColumn::U16(v) => v.len(),
-            BinColumn::U32(v) => v.len(),
-        }
+        with_bins!(BinColumn: self, v => v.len())
     }
 
     /// Whether there are no rows.
@@ -47,17 +61,14 @@ impl BinColumn<'_> {
 
     /// The bin of row `row`, or `None` past the last row.
     pub fn get(&self, row: usize) -> Option<usize> {
-        match self {
-            BinColumn::U8(v) => v.get(row).map(|&b| b.index()),
-            BinColumn::U16(v) => v.get(row).map(|&b| b.index()),
-            BinColumn::U32(v) => v.get(row).map(|&b| b.index()),
-        }
+        with_bins!(BinColumn: self, v => v.get(row).map(|&b| b.index()))
     }
 }
 
-/// One binned column, owned.
+/// One binned column, owned, in the narrowest type that fits: a half to a
+/// quarter of the memory that training and scoring stream through.
 #[derive(Debug, Clone)]
-enum Bins {
+pub(crate) enum Bins {
     U8(Vec<u8>),
     U16(Vec<u16>),
     U32(Vec<u32>),
@@ -87,11 +98,7 @@ impl Bins {
     /// Bin `column` into rows `first_row..first_row + column.len()`.
     fn fill(&mut self, binning: &crate::model::Binning, column: &Column<'_>, first_row: usize) {
         let rows = first_row..first_row + column.len();
-        match self {
-            Bins::U8(v) => bin_column_into(binning, column, &mut v[rows]),
-            Bins::U16(v) => bin_column_into(binning, column, &mut v[rows]),
-            Bins::U32(v) => bin_column_into(binning, column, &mut v[rows]),
-        }
+        with_bins!(self, v => bin_column_into(binning, column, &mut v[rows]))
     }
 }
 
@@ -137,11 +144,7 @@ impl Binned {
         self.columns
             .iter()
             .flatten()
-            .map(|c| match c {
-                Bins::U8(v) => v.len(),
-                Bins::U16(v) => v.len() * 2,
-                Bins::U32(v) => v.len() * 4,
-            })
+            .map(|c| with_bins!(c, v => size_of_val(v.as_slice())))
             .sum()
     }
 
@@ -158,18 +161,6 @@ impl Binned {
     }
 }
 
-/// Run `$body` with `$name` bound to the slice inside a [`BinColumn`],
-/// monomorphized for each index type.
-macro_rules! with_bins {
-    ($column:expr, |$name:ident| $body:expr) => {
-        match $column {
-            BinColumn::U8($name) => $body,
-            BinColumn::U16($name) => $body,
-            BinColumn::U32($name) => $body,
-        }
-    };
-}
-
 /// Add (or, without `ADD`, write) `term`'s scores for rows
 /// `start..start + rows` into `out`, which holds `k` values per row.
 fn term_scores<const ADD: bool>(
@@ -182,14 +173,14 @@ fn term_scores<const ADD: bool>(
     let rows = out.len() / k;
     let scores = term.scores.as_slice();
     match (term.dims.as_slice(), k) {
-        (&[(s0, _)], 1) => with_bins!(binned.slot(s0, start, rows), |c0| {
+        (&[(s0, _)], 1) => with_bins!(BinColumn: binned.slot(s0, start, rows), c0 => {
             main_scores::<ADD, _>(scores, c0, out)
         }),
         (&[(s0, st0), (s1, _)], 1) => {
             let (c0, c1) = (binned.slot(s0, start, rows), binned.slot(s1, start, rows));
-            with_bins!(c0, |c0| with_bins!(c1, |c1| pair_scores::<ADD, _, _>(
-                scores, c0, st0, c1, out
-            )))
+            with_bins!(BinColumn: c0, c0 => with_bins!(BinColumn: c1, c1 => {
+                pair_scores::<ADD, _, _>(scores, c0, st0, c1, out)
+            }))
         }
         (dims, _) => {
             let columns: Vec<(BinColumn<'_>, usize)> = dims
@@ -199,7 +190,9 @@ fn term_scores<const ADD: bool>(
             for (r, o) in out.chunks_exact_mut(k).enumerate() {
                 let base: usize = columns
                     .iter()
-                    .map(|&(column, stride)| with_bins!(column, |c| c[r].index()) * stride)
+                    .map(|&(column, stride)| {
+                        with_bins!(BinColumn: column, c => c[r].index()) * stride
+                    })
                     .sum();
                 for (o, &s) in o.iter_mut().zip(&scores[base..base + k]) {
                     put::<ADD>(o, s);
@@ -406,13 +399,7 @@ impl Ebm {
     pub fn decision_function_binned_into(&self, binned: &Binned, out: &mut [f64]) -> Result<()> {
         self.check_binned(binned)?;
         let k = self.n_scores();
-        let expected = output_len(binned.n_rows, k)?;
-        if out.len() != expected {
-            return Err(Error::OutputLength {
-                expected,
-                got: out.len(),
-            });
-        }
+        check_output(out, output_len(binned.n_rows, k)?)?;
         for_row_chunks(out, k, self.terms.len(), |start, chunk| {
             for row in chunk.chunks_exact_mut(k) {
                 row.copy_from_slice(&self.intercept);
@@ -453,13 +440,7 @@ impl Ebm {
         })?;
         self.check_binned(binned)?;
         let k = self.n_scores();
-        let expected = output_len(binned.n_rows, k)?;
-        if out.len() != expected {
-            return Err(Error::OutputLength {
-                expected,
-                got: out.len(),
-            });
-        }
+        check_output(out, output_len(binned.n_rows, k)?)?;
         for_row_chunks(out, k, 1, |start, chunk| {
             term_scores::<false>(t, binned, start, k, chunk);
         });

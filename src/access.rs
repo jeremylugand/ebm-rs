@@ -2,7 +2,7 @@
 //! of its scores: what `interpret` exposes as `bins_`, `term_features_`,
 //! `term_scores_`, `standard_deviations_` and `intercept_`.
 
-use crate::batch::{Column, bin_column_into};
+use crate::batch::{Column, bin_column_into, check_output};
 use crate::error::{Error, Result};
 use crate::model::{Binning, Ebm, Feature, FeatureKind, Term, TermMeta, Value};
 
@@ -99,24 +99,8 @@ impl<'m> BinningRef<'m> {
     /// [`Column::Integers`] mask has a different length than its values, or
     /// if the bins don't fit in `B` (more than 256 bins for `u8`).
     pub fn bin_column<B: BinIndex>(&self, column: Column<'_>, out: &mut [B]) -> Result<()> {
-        if out.len() != column.len() {
-            return Err(Error::OutputLength {
-                expected: column.len(),
-                got: out.len(),
-            });
-        }
-        if let Column::Integers {
-            values,
-            missing: Some(mask),
-        } = column
-            && mask.len() != values.len()
-        {
-            return Err(Error::MaskLength {
-                column: 0,
-                values: values.len(),
-                mask: mask.len(),
-            });
-        }
+        check_output(out, column.len())?;
+        column.check_mask(0)?;
         let max_bin = self.unknown_bin();
         if max_bin > B::MAX {
             return Err(Error::BinIndexTooSmall {

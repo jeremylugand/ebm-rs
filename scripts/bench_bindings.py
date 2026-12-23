@@ -18,38 +18,22 @@ Prints one JSON object per measurement.
 
 import json
 import resource
-import statistics
 import sys
 import time
 import warnings
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import polars as pl
 
 import ebm_rs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from make_fixtures import OUT, train_models
+from bench_common import MODELS, cycle, sample_frame, time_per_call
 
-MODELS = ["binary", "multiclass", "breast_cancer"]
-N_SAMPLE_ROWS = 150
+from make_fixtures import train_models
+
 SIZES = [1, 1_000, 100_000]
-REPEATS = 7
-MIN_TIME = 0.3
-
-
-def time_per_call(f):
-    samples = []
-    for _ in range(REPEATS):
-        calls = 0
-        start = time.perf_counter()
-        while (elapsed := time.perf_counter() - start) < MIN_TIME:
-            f()
-            calls += 1
-        samples.append(elapsed / calls)
-    return statistics.median(samples)
 
 
 def cpu_seconds():
@@ -80,17 +64,6 @@ def formats(df, numeric):
     return out
 
 
-def cycle(f, items, **kwargs):
-    """A no-argument callable that calls f on the next item each time."""
-    state = {"i": 0}
-
-    def call():
-        f(items[state["i"] % len(items)], **kwargs)
-        state["i"] += 1
-
-    return call
-
-
 def report(model, rows, input_type, impl, f, interpret_secs=None):
     secs = time_per_call(f)
     record = {
@@ -111,11 +84,7 @@ def main():
     warnings.filterwarnings("ignore")
     for name, ebm, X_train in train_models(only=MODELS):
         model = ebm_rs.Ebm.from_interpret(ebm)
-        cases = json.loads((OUT / f"{name}.cases.json").read_text())
-        rows = [[np.nan if v is None else v for v in r] for r in cases["rows"][:N_SAMPLE_ROWS]]
-        X = pd.DataFrame(rows, columns=cases["columns"]).astype(
-            X_train.dtypes.to_dict(), errors="ignore"
-        )
+        X, _ = sample_frame(name, X_train)
         numeric = all(dt.kind == "f" for dt in X.dtypes)
 
         for n in SIZES:

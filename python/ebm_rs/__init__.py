@@ -382,13 +382,7 @@ class Ebm:
             )
         if X.shape[1] != n:
             raise ValueError(f"X has {X.shape[1]} columns but the model has {n} features")
-        if X.dtype.kind in "iu":
-            return [_integer_spec(X[:, j]) for j in range(n)]
-        if X.dtype.kind in "bf":
-            # Column-major, so each column is a contiguous view: no copy per column.
-            Xf = _aligned(np.asfortranarray(X, dtype=np.float64))
-            return [("numbers", Xf[:, j]) for j in range(n)]
-        return [("values", X[:, j].tolist()) for j in range(n)]
+        return _matrix_specs(X)
 
     def _mapping_specs(self, X: Mapping[str, Any]) -> list[_Spec]:
         specs: list[_Spec] = []
@@ -401,14 +395,7 @@ class Ebm:
                 if name not in keys:
                     raise KeyError(f"input has no column named {name!r}")
                 col = X[keys[name]]
-            if isinstance(col, (str, bytes, bytearray)):
-                raise TypeError(f"column {name!r}: expected a 1-D array of values")
-            # Arrays keep their typed fast paths; anything else goes value by
-            # value, since numpy would infer one type for all of a list's values.
-            if isinstance(col, np.ndarray) or hasattr(col, "__array__"):
-                specs.append(_array_spec(col))
-            else:
-                specs.append(("values", list(col)))
+            specs.append(_mapping_column_spec(name, col))
         return specs
 
     def _pandas_specs(self, df: Any) -> list[_Spec]:
@@ -562,6 +549,29 @@ def _plain_array(X: Any) -> Any:
         out[mask] = None
         return out
     return X
+
+
+def _matrix_specs(X: np.ndarray) -> list[_Spec]:
+    """The columns of a 2-D array."""
+    columns = range(X.shape[1])
+    if X.dtype.kind in "iu":
+        return [_integer_spec(X[:, j]) for j in columns]
+    if X.dtype.kind in "bf":
+        # Column-major, so each column is a contiguous view: no copy per column.
+        Xf = _aligned(np.asfortranarray(X, dtype=np.float64))
+        return [("numbers", Xf[:, j]) for j in columns]
+    return [("values", X[:, j].tolist()) for j in columns]
+
+
+def _mapping_column_spec(name: str, col: Any) -> _Spec:
+    """One column of a dict. Arrays keep their typed fast paths; anything else
+    goes value by value, since numpy would infer one type for all of a list's
+    values."""
+    if isinstance(col, (str, bytes, bytearray)):
+        raise TypeError(f"column {name!r}: expected a 1-D array of values")
+    if isinstance(col, np.ndarray) or hasattr(col, "__array__"):
+        return _array_spec(col)
+    return ("values", list(col))
 
 
 def _array_spec(values: Any) -> _Spec:
