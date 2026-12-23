@@ -54,6 +54,16 @@ fn check_binned(m: &Ebm, columns: &[Column<'_>], binned: &Binned) {
             })
             .collect();
         assert_eq!(bits(&got), bits(&want), "term {t}");
+        let one_thread = m.term_contributions_binned_with(t, binned, false).unwrap();
+        assert_eq!(bits(&one_thread), bits(&want), "term {t}");
+    }
+    let one_thread = m.decision_function_binned_with(binned, false).unwrap();
+    assert_eq!(bits(&one_thread), bits(&want));
+    for got in [
+        m.explain_binned(binned).unwrap(),
+        m.explain_binned_with(binned, false).unwrap(),
+    ] {
+        assert_eq!(bits(&got), bits(&explained));
     }
 }
 
@@ -211,6 +221,7 @@ fn binned_data_is_refused_by_a_model_with_other_cuts_or_categories() {
         for result in [
             other.decision_function_binned(&binned).map(drop),
             other.term_contributions_binned(1, &binned).map(drop),
+            other.explain_binned(&binned).map(drop),
             other.bin_columns_into(&mut filled, 0, &columns),
         ] {
             assert!(matches!(result, Err(Error::BinnedMismatch)), "{bins}");
@@ -308,6 +319,7 @@ fn binned_methods_check_their_arguments() {
     assert!(empty.column(0, 0).unwrap().is_empty());
     assert!(m.decision_function_binned(&empty).unwrap().is_empty());
     assert!(m.term_contributions_binned(1, &empty).unwrap().is_empty());
+    assert!(m.explain_binned(&empty).unwrap().is_empty());
 }
 
 /// `small_model` with `n` cuts on x's first level, so `n + 3` bins.

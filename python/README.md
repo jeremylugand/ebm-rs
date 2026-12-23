@@ -82,6 +82,24 @@ score, deviation = model.predict_with_uncertainty(df).T
 It needs a regression or binary model: `interpret` has no uncertainties for multiclass
 ones either.
 
+### Bin once, score many times
+
+To score the same rows again and again (while editing a model's scores, for example),
+bin them once with `bin_rows`, then give the result in place of `df`:
+
+```python
+binned = model.bin_rows(df)
+scores = model.decision_function(binned)  # or predict_proba, predict, explain
+age = model.term_contributions("age", binned)  # one term only
+
+model.set_term_scores("age", new_scores)  # edit, then rescore
+scores = model.decision_function(binned)  # df isn't read or binned again
+```
+
+Results are the same as with `df`. `binned.nbytes` is the memory it takes: one byte per
+row for each feature the terms read, at each resolution, up to 256 bins. A model with other
+cuts or categories refuses it, and `predict_with_uncertainty` needs `df` itself.
+
 ## Inspecting and editing a model
 
 The model's binning and score tables are available as in `interpret`, and can be
