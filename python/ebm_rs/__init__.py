@@ -51,7 +51,7 @@ __all__ = [
     "ExplainableBoostingRegressor",
     "Progress",
 ]
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 _Op = Literal[
     "decision_function", "predict_proba", "predict", "explain", "predict_with_uncertainty", "bin"
