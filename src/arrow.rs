@@ -288,7 +288,8 @@ impl Ebm {
     ///
     /// Columns are matched to features by name; other columns are ignored.
     /// A feature that no term reads needs no column, and one it has isn't
-    /// read: `f` gets [`Column::Missing`] in its place.
+    /// read: `f` gets [`Column::Missing`] in its place. For a model without
+    /// features, `f` gets one, for the number of rows.
     /// Supported types: numbers and booleans, integers of any width (kept
     /// exact), text and ASCII binary, decimals (binned by the text Python's
     /// `Decimal` shows), dictionaries of any of these (each category is
@@ -329,6 +330,9 @@ impl Ebm {
         parallel: bool,
         f: impl FnOnce(&[Column<'_>]) -> Result<T>,
     ) -> Result<T> {
+        if self.features.is_empty() {
+            return f(&[Column::Missing(batch.num_rows())]);
+        }
         let names: Vec<&str> = self.feature_names().collect();
         arrow_columns_impl(batch, &names, |j| self.used_features[j], parallel, f)
     }

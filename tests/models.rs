@@ -859,3 +859,47 @@ fn missing_columns_are_rows_of_missing_values() {
             .unwrap()
     );
 }
+
+/// Without features, `Column::Missing` gives the number of rows.
+#[test]
+fn models_without_features_score_rows() {
+    let model = |outputs: &str, intercept: &str| {
+        Ebm::from_json_str(&format!(
+            r#"{{"version": "1.0", "ebm": {{"outputs": [{outputs}], "intercept": {intercept},
+                "features": [], "terms": []}}}}"#
+        ))
+        .unwrap()
+    };
+    let m = model(r#"{"task": "regression", "link": "identity"}"#, "[2.0]");
+    let n = 100_000;
+    let rows = [Column::Missing(n)];
+    assert_eq!(m.decision_function_batch(&rows).unwrap(), vec![2.0; n]);
+    #[cfg(feature = "parallel")]
+    assert_eq!(m.decision_function_batch_par(&rows).unwrap(), vec![2.0; n]);
+    assert_eq!(
+        m.predict_batch(&rows).unwrap(),
+        vec![Prediction::Value(2.0); n]
+    );
+    assert_eq!(m.explain_batch(&rows).unwrap(), Vec::<f64>::new());
+    let binned = m.bin_columns(&rows).unwrap();
+    assert_eq!(binned.n_rows(), n);
+    assert_eq!(m.decision_function_binned(&binned).unwrap(), vec![2.0; n]);
+
+    // No columns are still no rows, and nothing else is taken.
+    assert_eq!(m.decision_function_batch(&[]).unwrap(), Vec::<f64>::new());
+    for bad in [
+        &[Column::Numbers(&[1.0])][..],
+        &[Column::Missing(1), Column::Missing(1)],
+    ] {
+        assert!(matches!(
+            m.decision_function_batch(bad),
+            Err(Error::RowLength { expected: 0, .. })
+        ));
+    }
+
+    let m = model(
+        r#"{"task": "classification", "link": "logit", "classes": ["no", "yes"]}"#,
+        "[0.0]",
+    );
+    assert_eq!(m.predict_proba_batch(&rows[..]).unwrap(), vec![0.5; 2 * n]);
+}

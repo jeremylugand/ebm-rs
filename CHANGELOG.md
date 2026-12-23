@@ -45,6 +45,9 @@ initial scores. Uncertainties are available.
 - **Breaking (Python):** Arrow and polars tables without a column the model reads
   raise `KeyError`, as pandas tables and dicts do, instead of `ValueError`. Rows
   given as a mapping other than a dict now say which feature is missing.
+- **Breaking (Python):** Arrow and polars columns of a type that can't be read,
+  such as dates, raise `TypeError`, as pandas columns do, instead of `ValueError`,
+  for scoring and for training.
 
 ### Fixed
 
@@ -56,6 +59,10 @@ initial scores. Uncertainties are available.
 - Rust: a model refuses `Binned` rows (`Error::BinnedMismatch`) binned with other
   cuts or categories. With the same numbers of bins, it accepted them and gave
   wrong scores.
+- Python: the keys of a row given as a dict go by their text, as those of a dict
+  of columns do: `predict_one({0: 1.5})` finds the feature `"0"`.
+- Rust: a model without features scores as many rows as an Arrow batch has, or as
+  the `Column::Missing` it is given alone, instead of none.
 
 ## [0.5.1] - 2026-12-23
 
