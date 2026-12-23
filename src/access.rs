@@ -108,7 +108,7 @@ impl<'m> BinningRef<'m> {
                 max_bins: B::MAX + 1,
             });
         }
-        bin_column_into(self.binning, &column, out);
+        bin_column_into(self.binning, &column, out, true);
         Ok(())
     }
 }

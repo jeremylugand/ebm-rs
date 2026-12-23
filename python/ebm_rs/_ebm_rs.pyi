@@ -8,7 +8,7 @@ from numpy.typing import NDArray
 
 _Stage = Literal["binning", "main_effects", "ranking_pairs", "pairs", "finishing"]
 _Op = Literal[
-    "decision_function", "predict_proba", "predict", "explain", "predict_with_uncertainty"
+    "decision_function", "predict_proba", "predict", "explain", "predict_with_uncertainty", "bin"
 ]
 # One column of a batch, as the compiled module expects it.
 _Spec = (
@@ -17,6 +17,13 @@ _Spec = (
     | tuple[Literal["codes"], NDArray[np.int32], list[Any]]
     | tuple[Literal["values"], list[Any]]
 )
+
+class Binned:
+    @property
+    def n_rows(self) -> int: ...
+    @property
+    def nbytes(self) -> int: ...
+    def __len__(self) -> int: ...
 
 class Model:
     @staticmethod
@@ -59,6 +66,7 @@ class Model:
     def predict_proba_one(self, row: Mapping[str, Any] | Any) -> list[float]: ...
     def predict_one(self, row: Mapping[str, Any] | Any) -> Any: ...
     def explain_one(self, row: Mapping[str, Any] | Any) -> dict[str, float | list[float]]: ...
+    # The score_* methods return a Binned for "bin".
     def score_columns(
         self,
         op: _Op,
@@ -88,6 +96,16 @@ class Model:
         parallel: bool = True,
         init: NDArray[np.float64] | None = None,
     ) -> np.ndarray: ...
+    def score_binned(
+        self,
+        op: _Op,
+        binned: Binned,
+        parallel: bool = True,
+        init: NDArray[np.float64] | None = None,
+    ) -> np.ndarray: ...
+    def term_contributions(
+        self, term: int, binned: Binned, parallel: bool = True
+    ) -> NDArray[np.float64]: ...
 
 def transpose_into(x: NDArray[Any], out: NDArray[np.float64], parallel: bool = True) -> None: ...
 def train(

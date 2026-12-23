@@ -252,7 +252,13 @@ fn bin_column(
 
 /// Bin a whole column with `binning` into `out`, which the caller has
 /// checked: same length as `col`, and every bin fits in `B`.
-pub(crate) fn bin_column_into<B: BinIndex>(binning: &Binning, col: &Column<'_>, out: &mut [B]) {
+/// Uses threads for many rows, if `parallel`.
+pub(crate) fn bin_column_into<B: BinIndex>(
+    binning: &Binning,
+    col: &Column<'_>,
+    out: &mut [B],
+    parallel: bool,
+) {
     let code_bins: Vec<u32> = match col {
         Column::Codes { categories, .. } => {
             categories.iter().map(|&v| binning.bin(v) as u32).collect()
@@ -267,13 +273,14 @@ pub(crate) fn bin_column_into<B: BinIndex>(binning: &Binning, col: &Column<'_>, 
         }
     };
     #[cfg(feature = "parallel")]
-    if column_uses_threads(out.len()) {
+    if column_uses_threads(parallel, out.len()) {
         use rayon::prelude::*;
         out.par_chunks_mut(CHUNK)
             .enumerate()
             .for_each_init(|| [0u32; CHUNK], |buf, (i, o)| chunk(i * CHUNK, o, buf));
         return;
     }
+    let _ = parallel;
     let mut buf = [0u32; CHUNK];
     for (i, o) in out.chunks_mut(CHUNK).enumerate() {
         chunk(i * CHUNK, o, &mut buf);
@@ -283,8 +290,8 @@ pub(crate) fn bin_column_into<B: BinIndex>(binning: &Binning, col: &Column<'_>, 
 /// Whether binning a column of `rows` values is worth spreading over threads.
 /// Only affects speed: both paths give identical results.
 #[cfg(feature = "parallel")]
-fn column_uses_threads(rows: usize) -> bool {
-    rows >= PAR_MIN_WORK
+fn column_uses_threads(parallel: bool, rows: usize) -> bool {
+    parallel && rows >= PAR_MIN_WORK
 }
 
 /// Add a term's scores for one chunk, given its `dims` and table. `bins` holds `CHUNK` entries per slot

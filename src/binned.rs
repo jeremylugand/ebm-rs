@@ -96,9 +96,15 @@ impl Bins {
     }
 
     /// Bin `column` into rows `first_row..first_row + column.len()`.
-    fn fill(&mut self, binning: &crate::model::Binning, column: &Column<'_>, first_row: usize) {
+    fn fill(
+        &mut self,
+        binning: &crate::model::Binning,
+        column: &Column<'_>,
+        first_row: usize,
+        parallel: bool,
+    ) {
         let rows = first_row..first_row + column.len();
-        with_bins!(self, v => bin_column_into(binning, column, &mut v[rows]))
+        with_bins!(self, v => bin_column_into(binning, column, &mut v[rows], parallel))
     }
 }
 
@@ -232,11 +238,11 @@ fn pair_scores<const ADD: bool, B0: BinIndex, B1: BinIndex>(
 }
 
 /// Run `f(first_row, out_chunk)` over chunks of `out`, which holds `width`
-/// values per row, on rayon's thread pool when the work is large enough.
+/// values per row, on rayon's thread pool if `threads`.
 fn for_row_chunks(
     out: &mut [f64],
     width: usize,
-    terms: usize,
+    threads: bool,
     f: impl Fn(usize, &mut [f64]) + Sync,
 ) {
     let step = CHUNK * width;
@@ -244,26 +250,31 @@ fn for_row_chunks(
         return;
     }
     #[cfg(feature = "parallel")]
-    if binned_uses_threads(out.len(), width, terms) {
+    if threads {
         use rayon::prelude::*;
         out.par_chunks_mut(step)
             .enumerate()
             .for_each(|(i, chunk)| f(i * CHUNK, chunk));
         return;
     }
-    let _ = terms;
+    let _ = threads;
     for (i, chunk) in out.chunks_mut(step).enumerate() {
         f(i * CHUNK, chunk);
     }
 }
 
-/// Whether filling `values` outputs, `width` per row, with `terms` table
-/// lookups per row (of `width` scores each), is worth spreading over threads. Only affects
-/// speed: both paths give identical results.
+/// Whether `terms` table lookups of `k` scores each, for each of `rows` rows,
+/// are worth spreading over threads. Only affects speed: both paths give
+/// identical results.
 #[cfg(feature = "parallel")]
-fn binned_uses_threads(values: usize, width: usize, terms: usize) -> bool {
-    (values / width).saturating_mul(crate::batch::terms_work(terms, width))
-        >= crate::batch::PAR_MIN_WORK
+fn binned_uses_threads(parallel: bool, rows: usize, k: usize, terms: usize) -> bool {
+    parallel
+        && rows.saturating_mul(crate::batch::terms_work(terms, k)) >= crate::batch::PAR_MIN_WORK
+}
+
+#[cfg(not(feature = "parallel"))]
+fn binned_uses_threads(_: bool, _: usize, _: usize, _: usize) -> bool {
+    false
 }
 
 impl Ebm {
@@ -343,6 +354,19 @@ impl Ebm {
         first_row: usize,
         columns: &[Column<'_>],
     ) -> Result<()> {
+        self.bin_columns_into_with(binned, first_row, columns, true)
+    }
+
+    /// [`bin_columns_into`](Self::bin_columns_into), on the calling thread
+    /// unless `parallel`. For the Python bindings, as the other `_with`.
+    #[doc(hidden)]
+    pub fn bin_columns_into_with(
+        &self,
+        binned: &mut Binned,
+        first_row: usize,
+        columns: &[Column<'_>],
+        parallel: bool,
+    ) -> Result<()> {
         let rows = self.check_columns(columns)?;
         self.check_binned(binned)?;
         if first_row
@@ -358,11 +382,12 @@ impl Ebm {
         let bin = |(slot, bins): (usize, &mut Option<Bins>)| {
             if let Some(bins) = bins {
                 let (fi, level) = self.slots[slot];
-                bins.fill(&self.features[fi].levels[level], &columns[fi], first_row);
+                let binning = &self.features[fi].levels[level];
+                bins.fill(binning, &columns[fi], first_row, parallel);
             }
         };
         #[cfg(feature = "parallel")]
-        if binned_uses_threads(rows, 1, self.used_slots.len()) {
+        if binned_uses_threads(parallel, rows, 1, self.used_slots.len()) {
             use rayon::prelude::*;
             binned.columns.par_iter_mut().enumerate().for_each(bin);
             return Ok(());
@@ -379,19 +404,33 @@ impl Ebm {
     /// Fails with [`Error::BinnedMismatch`] if `binned` comes from a model
     /// with a different binning.
     pub fn decision_function_binned(&self, binned: &Binned) -> Result<Vec<f64>> {
+        self.decision_function_binned_with(binned, true)
+    }
+
+    #[doc(hidden)]
+    pub fn decision_function_binned_with(
+        &self,
+        binned: &Binned,
+        parallel: bool,
+    ) -> Result<Vec<f64>> {
         self.check_binned(binned)?;
         let mut out = output_buffer(binned.n_rows, self.n_scores(), 0.0)?;
-        self.decision_function_binned_into(binned, &mut out)?;
+        self.score_binned_into(binned, &mut out, parallel)?;
         Ok(out)
     }
 
     /// Like [`decision_function_binned`](Self::decision_function_binned),
     /// writing into `out`, which must hold `n_rows * n_scores` values.
     pub fn decision_function_binned_into(&self, binned: &Binned, out: &mut [f64]) -> Result<()> {
+        self.score_binned_into(binned, out, true)
+    }
+
+    fn score_binned_into(&self, binned: &Binned, out: &mut [f64], parallel: bool) -> Result<()> {
         self.check_binned(binned)?;
         let k = self.n_scores();
         check_output(out, output_len(binned.n_rows, k)?)?;
-        for_row_chunks(out, k, self.terms.len(), |start, chunk| {
+        let threads = binned_uses_threads(parallel, binned.n_rows, k, self.terms.len());
+        for_row_chunks(out, k, threads, |start, chunk| {
             for row in chunk.chunks_exact_mut(k) {
                 row.copy_from_slice(&self.intercept);
             }
@@ -411,9 +450,19 @@ impl Ebm {
     /// [`Error::BinnedMismatch`] if `binned` comes from a model with a
     /// different binning.
     pub fn term_contributions_binned(&self, term: usize, binned: &Binned) -> Result<Vec<f64>> {
+        self.term_contributions_binned_with(term, binned, true)
+    }
+
+    #[doc(hidden)]
+    pub fn term_contributions_binned_with(
+        &self,
+        term: usize,
+        binned: &Binned,
+        parallel: bool,
+    ) -> Result<Vec<f64>> {
         self.check_binned(binned)?;
         let mut out = output_buffer(binned.n_rows, self.n_scores(), 0.0)?;
-        self.term_contributions_binned_into(term, binned, &mut out)?;
+        self.term_binned_into(term, binned, &mut out, parallel)?;
         Ok(out)
     }
 
@@ -425,6 +474,16 @@ impl Ebm {
         binned: &Binned,
         out: &mut [f64],
     ) -> Result<()> {
+        self.term_binned_into(term, binned, out, true)
+    }
+
+    fn term_binned_into(
+        &self,
+        term: usize,
+        binned: &Binned,
+        out: &mut [f64],
+        parallel: bool,
+    ) -> Result<()> {
         let t = self.terms.get(term).ok_or(Error::NoSuchTerm {
             index: term,
             n_terms: self.terms.len(),
@@ -432,9 +491,42 @@ impl Ebm {
         self.check_binned(binned)?;
         let k = self.n_scores();
         check_output(out, output_len(binned.n_rows, k)?)?;
-        for_row_chunks(out, k, 1, |start, chunk| {
+        let threads = binned_uses_threads(parallel, binned.n_rows, k, 1);
+        for_row_chunks(out, k, threads, |start, chunk| {
             term_scores::<false>(t, binned, start, k, chunk);
         });
         Ok(())
+    }
+
+    /// Every term's contribution to each binned row: `n_rows * n_terms *
+    /// n_scores` values, row-major, identical to
+    /// [`explain_batch`](Self::explain_batch) on the columns that were
+    /// binned. Uses rayon's thread pool for large batches when the
+    /// `parallel` feature is on.
+    ///
+    /// Fails with [`Error::BinnedMismatch`] if `binned` comes from a model
+    /// with a different binning.
+    pub fn explain_binned(&self, binned: &Binned) -> Result<Vec<f64>> {
+        self.explain_binned_with(binned, true)
+    }
+
+    #[doc(hidden)]
+    pub fn explain_binned_with(&self, binned: &Binned, parallel: bool) -> Result<Vec<f64>> {
+        self.check_binned(binned)?;
+        let k = self.n_scores();
+        let width = output_len(self.terms.len(), k)?;
+        let mut out = output_buffer(binned.n_rows, width, 0.0)?;
+        let threads = binned_uses_threads(parallel, binned.n_rows, k, self.terms.len());
+        for_row_chunks(&mut out, width, threads, |start, chunk| {
+            // One term's scores for the chunk, then each to its row.
+            let mut scores = vec![0.0; chunk.len() / width * k];
+            for (t, term) in self.terms.iter().enumerate() {
+                term_scores::<false>(term, binned, start, k, &mut scores);
+                for (row, scores) in chunk.chunks_exact_mut(width).zip(scores.chunks_exact(k)) {
+                    row[t * k..][..k].copy_from_slice(scores);
+                }
+            }
+        });
+        Ok(out)
     }
 }

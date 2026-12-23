@@ -35,19 +35,26 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sized
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
+from ._ebm_rs import Binned
 from ._ebm_rs import Model as _Model
 from ._ebm_rs import transpose_into as _transpose_into
 
-__all__ = ["Ebm", "ExplainableBoostingClassifier", "ExplainableBoostingRegressor", "Progress"]
+__all__ = [
+    "Binned",
+    "Ebm",
+    "ExplainableBoostingClassifier",
+    "ExplainableBoostingRegressor",
+    "Progress",
+]
 __version__ = "0.5.1"
 
 _Op = Literal[
-    "decision_function", "predict_proba", "predict", "explain", "predict_with_uncertainty"
+    "decision_function", "predict_proba", "predict", "explain", "predict_with_uncertainty", "bin"
 ]
 # One column of a batch, as the compiled module expects it.
 _Spec = (
@@ -268,6 +275,26 @@ class Ebm:
 
     # ---- batches ----------------------------------------------------------
 
+    def bin_rows(self, X: Any, *, parallel: bool = True) -> Binned:
+        """``X`` binned once, to score many times: give the result in place of
+        ``X`` to any batch method but :meth:`predict_with_uncertainty`. The
+        results are the same, without reading and binning ``X`` again: after
+        editing the model's scores, for example.
+
+        It takes one byte per row for each feature and binning level the terms
+        read (two or four past 256 or 65,536 bins); ``nbytes`` gives the
+        total. Only a model with the same cuts and categories can score it."""
+        return cast(Binned, self._score("bin", X, parallel))
+
+    def term_contributions(self, term: int | str, X: Any, *, parallel: bool = True) -> np.ndarray:
+        """One term's contribution per row, by index or name: that term's
+        part of :meth:`explain`, shape ``(n,)``, or ``(n, n_classes)`` for
+        multiclass. Much faster than the others on rows from
+        :meth:`bin_rows`."""
+        index = self._term_index(term)
+        binned = X if isinstance(X, Binned) else self.bin_rows(X, parallel=parallel)
+        return self._model.term_contributions(index, binned, parallel)
+
     def decision_function(
         self, X: Any, init_score: Any = None, *, parallel: bool = True
     ) -> np.ndarray:
@@ -363,6 +390,11 @@ class Ebm:
     def _score(
         self, op: _Op, X: Any, parallel: bool, init: NDArray[np.float64] | None = None
     ) -> np.ndarray:
+        """``op`` for ``X``: an array, or a :class:`Binned` for ``"bin"``."""
+        if isinstance(X, Binned):
+            if op in ("bin", "predict_with_uncertainty"):
+                raise TypeError("this method needs the rows themselves, not binned ones")
+            return self._model.score_binned(op, X, parallel, init)
         X = _plain_array(X)
         pd = sys.modules.get("pandas")
         if pd is not None:
@@ -498,6 +530,11 @@ def _model_predictions(model: Any, X: Any) -> tuple[bool, NDArray[np.float64]] |
                 "classifier or regressor: pass its scores for X as an array"
             )
         return None
+    if isinstance(X, Binned) and not isinstance(model, Ebm):
+        raise TypeError(
+            f"init_score is a {type(model).__name__}, which can't read binned rows: "
+            "pass its scores as an array"
+        )
     classifier = kind == "classifier"
     values = model.predict_proba(X) if classifier else model.predict(X)
     return classifier, np.asarray(values, dtype=np.float64)

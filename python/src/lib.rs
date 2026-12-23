@@ -20,8 +20,8 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use ebm::train::{EbmTrainer, Progress, Target, default_kind};
 use ebm::{
-    BinLayout, ClassLabel, Column, Ebm, FeatureKind, Link, LoadOptions, Prediction, Task, TermRef,
-    Value, WriteOptions,
+    BinLayout, Binned, ClassLabel, Column, Ebm, FeatureKind, Link, LoadOptions, Prediction, Task,
+    TermRef, Value, WriteOptions,
 };
 use numpy::ndarray::ArrayView2;
 use numpy::{
@@ -181,6 +181,8 @@ enum Op {
     Explain,
     /// The raw score and its standard deviation across bags.
     Uncertainty,
+    /// The bins of every row, to score later.
+    Bin,
 }
 
 impl Op {
@@ -191,6 +193,7 @@ impl Op {
             "predict" => Op::Predict,
             "explain" => Op::Explain,
             "predict_with_uncertainty" => Op::Uncertainty,
+            "bin" => Op::Bin,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown operation '{other}'"
@@ -205,6 +208,34 @@ enum Output {
     Floats(Vec<f64>),
     /// Class indexes, for `predict` on a classifier.
     Classes(Vec<i64>),
+    Binned(Binned),
+}
+
+/// Rows binned by a model, to score as many times as needed.
+#[pyclass(frozen, module = "ebm_rs", name = "Binned")]
+struct PyBinned(Binned);
+
+#[pymethods]
+impl PyBinned {
+    /// Number of rows.
+    #[getter]
+    fn n_rows(&self) -> usize {
+        self.0.n_rows()
+    }
+
+    /// Bytes of memory the bins take.
+    #[getter]
+    fn nbytes(&self) -> usize {
+        self.0.memory_size()
+    }
+
+    fn __len__(&self) -> usize {
+        self.0.n_rows()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Binned(rows={}, nbytes={})", self.n_rows(), self.nbytes())
+    }
 }
 
 /// A Python value read for one feature: a plain value (borrowing the Python
@@ -629,6 +660,11 @@ impl Model {
                 Output::Floats(m.predict_with_uncertainty_batch_par(columns)?)
             }
             (Op::Uncertainty, false) => Output::Floats(m.predict_with_uncertainty_batch(columns)?),
+            (Op::Bin, _) => {
+                let mut binned = m.new_binned(n_rows)?;
+                m.bin_columns_into_with(&mut binned, 0, columns, parallel)?;
+                Output::Binned(binned)
+            }
             (Op::Predict, true) => Self::predictions(m, &m.predict_batch_par(columns)?),
             (Op::Predict, false) => Self::predictions(m, &m.predict_batch(columns)?),
         })
@@ -693,6 +729,25 @@ impl Model {
         for (score, init) in scores.iter_mut().zip(init) {
             *score += init;
         }
+        Self::from_scores(m, op, scores, parallel).map_err(|e| e.to_string())
+    }
+
+    /// Compute `op` from binned rows; called without the GIL.
+    fn run_binned(m: &Ebm, op: Op, binned: &Binned, parallel: bool) -> Result<Output, String> {
+        match op {
+            Op::DecisionFunction | Op::PredictProba | Op::Predict => m
+                .decision_function_binned_with(binned, parallel)
+                .and_then(|scores| Self::from_scores(m, op, scores, parallel)),
+            Op::Explain => m.explain_binned_with(binned, parallel).map(Output::Floats),
+            Op::Uncertainty | Op::Bin => {
+                return Err("this method needs the rows themselves, not binned ones".into());
+            }
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// Raw scores turned into what `op` gives.
+    fn from_scores(m: &Ebm, op: Op, scores: Vec<f64>, parallel: bool) -> ebm::Result<Output> {
         match (op, parallel) {
             (Op::PredictProba, true) => {
                 m.predict_proba_from_scores_par(&scores).map(Output::Floats)
@@ -704,9 +759,10 @@ impl Model {
             (Op::Predict, false) => m
                 .predict_from_scores(&scores)
                 .map(|p| Self::predictions(m, &p)),
-            (Op::DecisionFunction | Op::Explain | Op::Uncertainty, _) => Ok(Output::Floats(scores)),
+            (Op::DecisionFunction | Op::Explain | Op::Uncertainty | Op::Bin, _) => {
+                Ok(Output::Floats(scores))
+            }
         }
-        .map_err(|e| e.to_string())
     }
 
     fn run_without_features(m: &Ebm, op: Op, n: usize) -> ebm::Result<Output> {
@@ -726,6 +782,7 @@ impl Model {
             },
             Op::Explain => Output::Floats(Vec::new()),
             Op::Uncertainty => Output::Floats(repeat_output(&m.predict_with_uncertainty(&[])?, n)?),
+            Op::Bin => Output::Binned(m.new_binned(n)?),
         })
     }
 
@@ -745,6 +802,7 @@ impl Model {
             Op::Predict => 1,
             Op::Explain => m.n_terms() * k,
             Op::Uncertainty => 2,
+            Op::Bin => unreachable!("binned rows aren't an array"),
         }
     }
 
@@ -752,6 +810,9 @@ impl Model {
     /// (n, k) for multiclass scores and probabilities, (n, terms[, k]) for
     /// explanations.
     fn to_numpy(&self, py: Python<'_>, op: Op, out: Output, n: usize) -> PyResult<Py<PyAny>> {
+        if let Output::Binned(binned) = out {
+            return Ok(Py::new(py, PyBinned(binned))?.into_any());
+        }
         let m = self.ebm();
         let k = m.n_scores();
         let shape: Vec<usize> = match op {
@@ -765,6 +826,7 @@ impl Model {
         Ok(match out {
             Output::Floats(v) => v.into_pyarray(py).reshape(shape)?.into_any().unbind(),
             Output::Classes(v) => v.into_pyarray(py).reshape(shape)?.into_any().unbind(),
+            Output::Binned(_) => unreachable!("returned above"),
         })
     }
 }
@@ -984,6 +1046,30 @@ fn score_record_batch(
         m.with_arrow_columns(batch, run)
     }
     .map_err(|e| e.to_string())
+}
+
+/// Bin record batches of `n_rows` rows in all, one after another.
+fn bin_record_batches(
+    m: &Ebm,
+    batches: &[RecordBatch],
+    n_rows: usize,
+    parallel: bool,
+) -> Result<Binned, String> {
+    let mut binned = m.new_binned(n_rows).map_err(|e| e.to_string())?;
+    let mut first_row = 0;
+    for batch in batches {
+        let bin = |columns: &[Column<'_>]| {
+            m.bin_columns_into_with(&mut binned, first_row, columns, parallel)
+        };
+        if parallel {
+            m.with_arrow_columns_par(batch, bin)
+        } else {
+            m.with_arrow_columns(batch, bin)
+        }
+        .map_err(|e| e.to_string())?;
+        first_row += batch.num_rows();
+    }
+    Ok(binned)
 }
 
 #[pymethods]
@@ -1383,6 +1469,9 @@ impl Model {
                     .map(|batch| with_names(&m, batch))
                     .collect::<Result<_, _>>()?;
             }
+            if matches!(op, Op::Bin) {
+                return bin_record_batches(&m, &batches, n, parallel).map(Output::Binned);
+            }
             let score = |batch| score_record_batch(&m, op, batch, parallel);
             // Batches too small to be split are spread over the threads;
             // large ones are split further by the scoring itself.
@@ -1399,6 +1488,7 @@ impl Model {
                 match output? {
                     Output::Floats(v) => floats.extend(v),
                     Output::Classes(v) => classes.extend(v),
+                    Output::Binned(_) => unreachable!("binned above"),
                 }
             }
             let is_classes =
@@ -1437,6 +1527,58 @@ impl Model {
             PyTable::try_new(vec![batch], schema)?,
             parallel,
             init,
+        )
+    }
+
+    /// Score rows binned by this model, or by one with the same bins.
+    #[pyo3(signature = (op, binned, parallel = true, init = None))]
+    fn score_binned(
+        &self,
+        py: Python<'_>,
+        op: &str,
+        binned: &Bound<'_, PyBinned>,
+        parallel: bool,
+        init: Option<InitScore<'_>>,
+    ) -> PyResult<Py<PyAny>> {
+        let op = Op::parse(op)?;
+        let binned = &binned.get().0;
+        let n = binned.n_rows();
+        let m = self.ebm();
+        let init = init_values(init.as_ref(), &m, n)?;
+        let run = |op| Self::run_binned(&m, op, binned, parallel);
+        let out = py
+            .detach(|| {
+                with_threads(parallel, || {
+                    Self::run_with_init(&m, op, init, parallel, run)
+                })
+            })
+            .map_err(PyValueError::new_err)?;
+        self.to_numpy(py, op, out, n)
+    }
+
+    /// One term's contribution to each binned row, shaped as raw scores.
+    #[pyo3(signature = (term, binned, parallel = true))]
+    fn term_contributions(
+        &self,
+        py: Python<'_>,
+        term: usize,
+        binned: &Bound<'_, PyBinned>,
+        parallel: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let binned = &binned.get().0;
+        let m = self.ebm();
+        let out = py
+            .detach(|| {
+                with_threads(parallel, || {
+                    m.term_contributions_binned_with(term, binned, parallel)
+                })
+            })
+            .map_err(value_error)?;
+        self.to_numpy(
+            py,
+            Op::DecisionFunction,
+            Output::Floats(out),
+            binned.n_rows(),
         )
     }
 
@@ -1750,6 +1892,7 @@ fn train(
 #[pymodule]
 fn _ebm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Model>()?;
+    m.add_class::<PyBinned>()?;
     m.add_function(wrap_pyfunction!(train, m)?)?;
     m.add_function(wrap_pyfunction!(transpose_into, m)?)?;
     Ok(())

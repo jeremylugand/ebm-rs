@@ -164,6 +164,7 @@ usually have, then `u16` or `u32`). Results are bit-identical to the batch metho
 let binned = model.bin_columns(&columns)?;
 let scores = model.decision_function_binned(&binned)?;   // n_rows × n_scores
 let age = model.term_contributions_binned(0, &binned)?;  // one term, n_rows × n_scores
+let terms = model.explain_binned(&binned)?;              // n_rows × n_terms × n_scores
 
 model.term_scores_mut(0).unwrap()[3] = 0.25;             // edit, then rescore
 let scores = model.decision_function_binned(&binned)?;   // no binning again
