@@ -1659,6 +1659,7 @@ fn trainer(task: &str, params: &Bound<'_, PyDict>) -> PyResult<EbmTrainer> {
             "gain_scale" => t.gain_scale(value.extract()?),
             "min_cat_samples" => t.min_cat_samples(value.extract()?),
             "cat_smooth" => t.cat_smooth(value.extract()?),
+            "objective" => t.objective(value.extract::<String>()?.parse().map_err(value_error)?),
             "keep_category_order" => t.keep_category_order(&value.extract::<Vec<bool>>()?),
             other => {
                 return Err(PyValueError::new_err(format!("unknown setting '{other}'")));
@@ -1781,7 +1782,7 @@ fn interruptible<T: Send>(
 /// stops it. `callback`, if any, is called meanwhile (see `ProgressRelay`),
 /// and stops it by raising.
 #[pyfunction]
-#[pyo3(signature = (task, names, data, kinds, target, sample_weight, params, callback=None))]
+#[pyo3(signature = (task, names, data, kinds, target, sample_weight, params, callback=None, init_score=None))]
 #[allow(clippy::too_many_arguments)]
 fn train(
     py: Python<'_>,
@@ -1793,6 +1794,7 @@ fn train(
     sample_weight: Option<PyReadonlyArray1<'_, f64>>,
     params: &Bound<'_, PyDict>,
     callback: Option<Py<PyAny>>,
+    init_score: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<Model> {
     let mut kinds: Vec<Option<FeatureKind>> = kinds
         .iter()
@@ -1824,9 +1826,21 @@ fn train(
         .as_ref()
         .map(|w| w.as_slice().map_err(value_error))
         .transpose()?;
-    let fit = |trainer: &EbmTrainer, names: &[&str], columns: &[Column<'_>]| match weights {
-        Some(w) => trainer.fit_weighted(names, columns, target, w),
-        None => trainer.fit(names, columns, target),
+    let init = init_score
+        .as_ref()
+        .map(|s| s.as_slice().map_err(value_error))
+        .transpose()?;
+    let n_labels = match target {
+        Target::Values(y) => y.len(),
+        _ => labels.len(),
+    };
+    let fit = |trainer: &EbmTrainer, names: &[&str], columns: &[Column<'_>]| match (weights, init) {
+        (Some(w), Some(init)) => trainer.fit_from_scores(names, columns, target, w, init),
+        (None, Some(init)) => {
+            trainer.fit_from_scores(names, columns, target, &vec![1.0; n_labels], init)
+        }
+        (Some(w), None) => trainer.fit_weighted(names, columns, target, w),
+        (None, None) => trainer.fit(names, columns, target),
     };
 
     let ebm = if let Ok(specs) = data.cast::<PyList>() {

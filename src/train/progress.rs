@@ -73,8 +73,9 @@ pub struct BagProgress {
     pub index: usize,
     /// Boosting steps done in this stage, each updating one term.
     pub step: usize,
-    /// The metric on the bag's validation rows after that step: RMSE, or mean
-    /// log loss. `None` without validation rows.
+    /// The metric on the bag's validation rows after that step: RMSE, mean
+    /// deviance (without its constant part for Tweedie, as in `interpret`) or
+    /// mean log loss. `None` without validation rows.
     pub metric: Option<f64>,
 }
 

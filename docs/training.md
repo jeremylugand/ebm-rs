@@ -111,6 +111,13 @@ vary by up to 2×.
 ## Done
 
 - Main effects for regression (RMSE), binary and multiclass classification.
+- Regression with a log link: Poisson, Gamma and Tweedie deviances
+  (`objective`), with `interpret`'s names, gradients, hessians and metrics. Two
+  differences: the intercepts are exact rather than reached by damped Newton
+  steps, and one update multiplies a prediction by e at most, because where
+  predictions are far off, a Newton step is exponentially too long.
+- Initial scores for each row, such as an offset (`init_score`,
+  `EbmTrainer::fit_from_scores`), for every objective.
 - Pairs: FAST ranking over the bags, a second binning level, boosting with
   2D trees from each bag's main effects (`interactions`,
   `interactions_per_feature`, `max_interaction_bins`,
@@ -165,9 +172,9 @@ vary by up to 2×.
    change the models' last bits), and the multiclass loops.
 2. **Features**: ordinal features with a given order, `exclude`, monotone
    constraints, `inner_bags`, `reg_alpha`, `missing="low"/"high"/"gain"`,
-   `init_score`, explicit bags, chosen pairs (a list instead of a count),
+   explicit bags, chosen pairs (a list instead of a count),
    triples, purification of pairs into the mains.
-3. **Objectives**: Poisson, Tweedie, Gamma (log link), quantile, and others
+3. **Objectives**: pseudo-Huber, squared error with a log link, and others
    interpret supports.
 4. **Parity tests**: a random-model suite like `test_random_models.py` that
    checks ebm-rs is never meaningfully less accurate than interpret.

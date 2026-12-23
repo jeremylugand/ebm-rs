@@ -176,6 +176,41 @@ The settings you are most likely to change:
 
 Rows can be weighted with `fit(X, y, sample_weight=w)`.
 
+### Frequencies, costs and offsets
+
+A regressor minimizes the squared error, unless given another `objective`, by the name
+`interpret` gives it:
+
+| `objective` | For | `y` |
+|---|---|---|
+| `"rmse"` | Anything, the default | Any number |
+| `"poisson_deviance"` | Counts and frequencies: number of claims | 0 or more |
+| `"gamma_deviance"` | Positive amounts: cost of a claim | Above 0 |
+| `"tweedie_deviance:variance_power=1.5"` | Amounts that are often zero: cost of a year of claims. The power goes from 1 (like Poisson) to 2 (like Gamma), both excluded | 0 or more |
+
+All but the first have a log link: predictions are positive, and the features' effects
+multiply each other. The exponential of a term's score is its multiplier.
+
+When rows don't cover the same time, give the log of the exposure as an offset, with
+`init_score`:
+
+```python
+import numpy as np
+from ebm_rs import ExplainableBoostingRegressor
+
+frequency = ExplainableBoostingRegressor(objective="poisson_deviance")
+frequency.fit(X_train, n_claims, init_score=np.log(years))
+
+frequency.predict(X_test)  # claims per year
+frequency.predict(X_test, np.log(years_test))  # claims over the time of each row
+```
+
+The offset isn't in the model: `predict` needs it again to include it. Classifiers take
+`init_score` too, and it can be another fitted model to improve on, as
+[when predicting](#predicting).
+
+### Following a training
+
 To follow a long training, give `fit` a `callback`:
 
 ```python
@@ -201,8 +236,8 @@ What to know before using it:
   [docs/training.md](https://github.com/jeremylugand/ebm-rs/blob/main/docs/training.md)
   has accuracy and times on five public datasets.
 - **Not supported yet:** ordinal features, monotone constraints, `inner_bags`, `exclude`,
-  choosing the pairs (a list for `interactions`), and objectives other than squared error
-  and log loss.
+  choosing the pairs (a list for `interactions`), and objectives other than
+  [those above](#frequencies-costs-and-offsets) and log loss.
 - **No plots of its own:** for `interpret`'s, load the saved model there (below).
 - **Experimental:** the API, and the models a given seed gives, may change between
   releases.

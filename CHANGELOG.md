@@ -7,10 +7,18 @@ All notable changes to this project are listed here. The format follows
 ## [Unreleased]
 
 Batch scoring uses every core for more inputs, with the same results, and takes
-initial scores. Uncertainties are available.
+initial scores. Uncertainties are available. Training learns frequencies and costs
+(Poisson, Gamma, Tweedie), with offsets.
 
 ### Added
 
+- Training: `objective="poisson_deviance"`, `"gamma_deviance"` and
+  `"tweedie_deviance:variance_power=1.5"` for regressors, as in `interpret`: counts,
+  frequencies and costs, with a log link. In Rust, `EbmTrainer::objective` and
+  `RegressionObjective`.
+- Training: `fit` takes `init_score`, as in `interpret`: what each row's score starts
+  from, such as the log of the exposure, or a fitted model to improve on. In Rust,
+  `EbmTrainer::fit_from_scores`.
 - `predict_with_uncertainty`, as in `interpret`: each row's raw score and its
   standard deviation across the model's bags, for regression and binary models that
   have the scores of each bag (loaded with `keep_all_fields`, or trained by

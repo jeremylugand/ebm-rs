@@ -38,7 +38,8 @@
 //! ```
 //!
 //! Not supported yet: ordinal features, monotone constraints, inner bags,
-//! chosen pairs, objectives other than RMSE and log loss.
+//! chosen pairs, objectives other than those of [`RegressionObjective`] and log
+//! loss.
 
 mod bin;
 mod boost;
@@ -60,7 +61,7 @@ use crate::model::{Ebm, FeatureKind};
 
 pub use bin::default_kind;
 use bin::{BinnedFeature, Binning, PairBinning};
-use boost::{Data, Init, Labels, Objective, Params, Role};
+use boost::{Data, Deviance, Init, Labels, Objective, Params, Role};
 pub use progress::{BagProgress, Progress, Stage};
 use progress::{Callback, Costs, Reporter};
 use rng::Rng;
@@ -83,12 +84,98 @@ enum TaskKind {
     Regression,
 }
 
+/// What a regressor minimizes. All but squared error have a log link: their
+/// predictions are the exponential of the score, so they are positive, and
+/// the effects of the features multiply each other.
+///
+/// Parsed from and written as the names `interpret` gives them.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub enum RegressionObjective {
+    /// `"rmse"`, for any target.
+    #[default]
+    SquaredError,
+    /// `"poisson_deviance"`, for counts and frequencies: 0 or more.
+    Poisson,
+    /// `"gamma_deviance"`, for positive amounts, such as the cost of a claim.
+    Gamma,
+    /// `"tweedie_deviance:variance_power=1.5"`, for amounts that are often
+    /// zero, such as the cost of a year of claims: 0 or more.
+    Tweedie {
+        /// The variance is the mean to this power: between 1 (Poisson) and 2
+        /// (Gamma), both excluded. 1.5 when the name leaves it out.
+        variance_power: f64,
+    },
+}
+
+impl std::fmt::Display for RegressionObjective {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SquaredError => f.write_str("rmse"),
+            Self::Poisson => f.write_str("poisson_deviance"),
+            Self::Gamma => f.write_str("gamma_deviance"),
+            Self::Tweedie { variance_power } => {
+                write!(f, "tweedie_deviance:variance_power={variance_power}")
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for RegressionObjective {
+    type Err = Error;
+
+    /// Case and spaces don't matter, as in `interpret`.
+    fn from_str(text: &str) -> Result<Self> {
+        let lower = text.to_ascii_lowercase();
+        let (name, param) = match lower.split_once(':') {
+            Some((name, param)) => (name, Some(param.trim())),
+            None => (lower.as_str(), None),
+        };
+        let param = param.filter(|p| !p.is_empty());
+        match (name.trim(), param) {
+            ("rmse", None) => return Ok(Self::SquaredError),
+            ("poisson_deviance", None) => return Ok(Self::Poisson),
+            ("gamma_deviance", None) => return Ok(Self::Gamma),
+            ("tweedie_deviance", None) => {
+                return Ok(Self::Tweedie {
+                    variance_power: 1.5,
+                });
+            }
+            ("tweedie_deviance", Some(param)) => {
+                if let Some((name, value)) = param.split_once('=')
+                    && name.trim() == "variance_power"
+                    && let Ok(variance_power) = value.trim().parse()
+                {
+                    return Ok(Self::Tweedie { variance_power });
+                }
+            }
+            _ => {}
+        }
+        Err(Error::Training(format!(
+            "unsupported objective '{text}': expected rmse, poisson_deviance, gamma_deviance \
+             or tweedie_deviance:variance_power=1.5"
+        )))
+    }
+}
+
+impl From<RegressionObjective> for Objective {
+    fn from(objective: RegressionObjective) -> Self {
+        Objective::Deviance(match objective {
+            RegressionObjective::SquaredError => return Objective::Rmse,
+            RegressionObjective::Poisson => Deviance::Poisson,
+            RegressionObjective::Gamma => Deviance::Gamma,
+            RegressionObjective::Tweedie { variance_power } => Deviance::Tweedie(variance_power),
+        })
+    }
+}
+
 /// Trains an [`Ebm`]. Start from [`classifier`](Self::classifier) or
 /// [`regressor`](Self::regressor), which hold `interpret`'s defaults, change
 /// settings with the builder methods, then call [`fit`](Self::fit).
 #[derive(Debug, Clone)]
 pub struct EbmTrainer {
     task: TaskKind,
+    objective: RegressionObjective,
     max_bins: usize,
     validation_size: f64,
     outer_bags: usize,
@@ -126,6 +213,7 @@ impl EbmTrainer {
     pub fn classifier() -> Self {
         EbmTrainer {
             task: TaskKind::Classification,
+            objective: RegressionObjective::default(),
             max_bins: 1024,
             validation_size: 0.15,
             outer_bags: 14,
@@ -156,7 +244,8 @@ impl EbmTrainer {
         }
     }
 
-    /// A regressor (squared error), with the defaults of `interpret`'s
+    /// A regressor (of squared error, unless another
+    /// [`objective`](Self::objective) is chosen), with the defaults of `interpret`'s
     /// `ExplainableBoostingRegressor`.
     pub fn regressor() -> Self {
         let mut this = Self::classifier();
@@ -227,6 +316,12 @@ impl EbmTrainer {
         /// Rounds of random splits when boosting pairs (default 75 for
         /// classifiers, 100 for regressors).
         interaction_smoothing_rounds: usize => interaction_smoothing_rounds;
+    }
+
+    /// What a regressor minimizes (default: squared error).
+    pub fn objective(mut self, objective: RegressionObjective) -> Self {
+        self.objective = objective;
+        self
     }
 
     /// Number of pairs of features to add to the main effects, picked by
@@ -341,13 +436,73 @@ impl EbmTrainer {
         target: Target<'_>,
         sample_weight: &[f64],
     ) -> Result<Ebm> {
+        self.fit_rows(feature_names, columns, target, sample_weight, None)
+    }
+
+    /// Like [`fit_weighted`](Self::fit_weighted), with what each row's score
+    /// starts from, before the link function (`init_score` in `interpret`):
+    /// an offset, such as the log of the exposure for a number of claims, or
+    /// the scores of another model to improve on. Row by row, with one score
+    /// per class for 3 classes or more.
+    ///
+    /// The model doesn't include them: add them to its scores to predict,
+    /// then call [`Ebm::predict_from_scores`].
+    ///
+    /// ```
+    /// use ebm::train::{EbmTrainer, RegressionObjective, Target};
+    /// use ebm::Column;
+    ///
+    /// let age = [19.0, 23.0, 35.0, 41.0, 52.0, 58.0, 64.0, 71.0];
+    /// let years = [0.5, 1.0, 1.0, 0.25, 1.0, 1.0, 0.75, 1.0];
+    /// let claims = [1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    /// let offsets: Vec<f64> = years.iter().map(|y: &f64| y.ln()).collect();
+    ///
+    /// let columns = [Column::Numbers(&age)];
+    /// let model = EbmTrainer::regressor()
+    ///     .objective(RegressionObjective::Poisson)
+    ///     .fit_from_scores(&["age"], &columns, Target::Values(&claims), &[1.0; 8], &offsets)?;
+    ///
+    /// // The claims expected in a year, then in the time each row covers.
+    /// let mut scores = model.decision_function_batch(&columns)?;
+    /// let per_year = model.predict_batch(&columns)?;
+    /// for (score, offset) in scores.iter_mut().zip(&offsets) {
+    ///     *score += offset;
+    /// }
+    /// let expected = model.predict_from_scores(&scores)?;
+    /// # Ok::<(), ebm::Error>(())
+    /// ```
+    pub fn fit_from_scores(
+        &self,
+        feature_names: &[&str],
+        columns: &[Column<'_>],
+        target: Target<'_>,
+        sample_weight: &[f64],
+        init_scores: &[f64],
+    ) -> Result<Ebm> {
+        self.fit_rows(
+            feature_names,
+            columns,
+            target,
+            sample_weight,
+            Some(init_scores),
+        )
+    }
+
+    fn fit_rows(
+        &self,
+        feature_names: &[&str],
+        columns: &[Column<'_>],
+        target: Target<'_>,
+        sample_weight: &[f64],
+        init_scores: Option<&[f64]>,
+    ) -> Result<Ebm> {
         let n_rows = sample_weight.len();
-        self.check(feature_names, columns, &target, sample_weight)?;
+        self.check(feature_names, columns, &target, sample_weight, init_scores)?;
 
         // Labels and objective.
         let (labels, objective, classes) = match (self.task, target) {
             (TaskKind::Regression, Target::Values(y)) => {
-                (Labels::Values(y.to_vec()), Objective::Rmse, None)
+                (Labels::Values(y.to_vec()), self.objective.into(), None)
             }
             (TaskKind::Classification, Target::Classes(y)) => {
                 let (classes, codes) = encode_classes(y)?;
@@ -373,6 +528,21 @@ impl EbmTrainer {
                 ));
             }
         };
+
+        if let Some(init) = init_scores {
+            let k = objective.n_scores();
+            if init.len() != n_rows * k {
+                let per_row = if k == 1 {
+                    String::new()
+                } else {
+                    format!(" of {k} classes")
+                };
+                return Err(Error::Training(format!(
+                    "there are {} initial scores for {n_rows} rows{per_row}",
+                    init.len()
+                )));
+            }
+        }
 
         let mut params = self.params.clone();
         params.learning_rate *= objective.step_scale();
@@ -430,13 +600,15 @@ impl EbmTrainer {
                 objective,
                 labels: &labels,
                 weights: sample_weight,
+                init_scores,
                 cancel,
             };
             map_bags(self.outer_bags, |bag| {
                 let mut watch = pass.as_ref().map(|p| p.bag(bag));
                 let mut rng = Rng::fork(self.random_state, bag as u64 + 1);
                 let roles = self.split(&labels, n_rows, &mut rng);
-                let intercept = data.base_scores((0..n_rows).filter(|&r| roles[r] == Role::Train));
+                let train = (0..n_rows).filter(|&r| roles[r] == Role::Train);
+                let intercept = data.base_scores(train)?;
                 let init = Init {
                     intercept: &intercept,
                     base: None,
@@ -498,6 +670,7 @@ impl EbmTrainer {
                 objective,
                 labels: &labels,
                 weights: sample_weight,
+                init_scores,
                 cancel,
             };
             params.smoothing_rounds = self.interaction_smoothing_rounds;
@@ -544,6 +717,7 @@ impl EbmTrainer {
             objective,
             labels: &labels,
             weights: sample_weight,
+            init_scores,
             cancel,
         };
         if let Some(reporter) = reporter {
@@ -602,6 +776,7 @@ impl EbmTrainer {
         columns: &[Column<'_>],
         target: &Target<'_>,
         sample_weight: &[f64],
+        init_scores: Option<&[f64]>,
     ) -> Result<()> {
         let err = |msg: String| Err(Error::Training(msg));
         let n_rows = columns.first().map_or(target_len(target), Column::len);
@@ -646,6 +821,38 @@ impl EbmTrainer {
         {
             return err("the target has values that are NaN or infinite".into());
         }
+        if self.task == TaskKind::Classification && self.objective != RegressionObjective::default()
+        {
+            return err(format!(
+                "a classifier can't have the objective {}",
+                self.objective
+            ));
+        }
+        if let RegressionObjective::Tweedie { variance_power: p } = self.objective
+            && !(p > 1.0 && p < 2.0)
+        {
+            return err(format!(
+                "variance_power must be between 1 and 2, both excluded, got {p}"
+            ));
+        }
+        if let Target::Values(y) = target {
+            let refused = match self.objective {
+                RegressionObjective::SquaredError => None,
+                RegressionObjective::Gamma => y.iter().find(|y| **y <= 0.0).zip(Some("positive")),
+                RegressionObjective::Poisson | RegressionObjective::Tweedie { .. } => {
+                    y.iter().find(|y| **y < 0.0).zip(Some("0 or more"))
+                }
+            };
+            if let Some((y, expected)) = refused {
+                return err(format!(
+                    "the target must be {expected} for {}, got {y}",
+                    self.objective
+                ));
+            }
+        }
+        if init_scores.is_some_and(|init| init.iter().any(|s| !s.is_finite())) {
+            return err("the initial scores have values that are NaN or infinite".into());
+        }
         if sample_weight.iter().any(|w| !w.is_finite() || *w < 0.0) {
             return err("sample weights must be finite and not negative".into());
         }
@@ -653,9 +860,12 @@ impl EbmTrainer {
             return err("sample weights sum to zero".into());
         }
         // Boosting squares weighted sums of the gradients, which are at most
-        // twice the largest target for squared error, and 1 for log loss.
+        // twice the largest target (less its initial score) for squared
+        // error, and 1 for log loss. Those of deviances start from the
+        // scores that balance them, and are no larger than the targets.
+        let largest = |xs: &[f64]| xs.iter().fold(0.0, |max: f64, x| max.max(x.abs()));
         let largest_gradient = match target {
-            Target::Values(y) => 2.0 * y.iter().fold(0.0, |max: f64, y| max.max(y.abs())),
+            Target::Values(y) => 2.0 * (largest(y) + init_scores.map_or(0.0, largest)),
             Target::Classes(_) => 1.0,
         };
         let largest_sum = largest_gradient.max(1.0) * sample_weight.iter().sum::<f64>().max(1.0);
@@ -1019,7 +1229,10 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Result<M
 
     // Fit the intercept to every row, with the terms fixed.
     let n = data.n_rows();
-    let mut row_scores = vec![0.0; n * k];
+    let mut row_scores = match data.init_scores {
+        Some(init) => init.to_vec(),
+        None => vec![0.0; n * k],
+    };
     for (t, term) in terms.iter().enumerate() {
         data.check_cancelled()?;
         for r in 0..n {
@@ -1029,7 +1242,7 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Result<M
             }
         }
     }
-    let change = fit_intercept(data, &row_scores, &intercept)?;
+    let change = data.fit_intercept(&row_scores, &intercept)?;
     for c in 0..k {
         intercept[c] += change[c];
         for b in &mut bagged_intercept {
@@ -1080,69 +1293,6 @@ fn finish(data: &Data<'_>, terms: &[Vec<usize>], mut bags: Vec<Bag>) -> Result<M
     })
 }
 
-/// The most one step of [`fit_intercept`] may move a class's intercept. The
-/// intercept starts close to the best one, unless some bags had no training
-/// weight for a class: it then starts so low that the hessian is almost zero,
-/// and a full Newton step would send it past any useful value. The steps still
-/// add up to more than the lowest start (`ln(1e-15)`).
-const MAX_INTERCEPT_STEP: f64 = 1.0;
-
-/// How much to add to `intercept` to best fit every row, given the terms'
-/// scores of each row: the mean residual for RMSE; for log loss, 100 Newton
-/// steps of size 0.25 (see [`Objective::step_scale`]), as `interpret`'s final
-/// intercept rounds.
-fn fit_intercept(data: &Data<'_>, row_scores: &[f64], intercept: &[f64]) -> Result<Vec<f64>> {
-    let k = intercept.len();
-    let n = data.n_rows();
-    match data.labels {
-        Labels::Values(y) => {
-            let (mut sum, mut total) = (0.0, 0.0);
-            for r in 0..n {
-                sum += (y[r] - intercept[0] - row_scores[r]) * data.weights[r];
-                total += data.weights[r];
-            }
-            Ok(vec![sum / total])
-        }
-        Labels::Classes(y) => {
-            let step_size = 0.25 * data.objective.step_scale();
-            let mut change = vec![0.0; k];
-            let mut s = vec![0.0; k];
-            let mut p = vec![0.0; k];
-            for _ in 0..100 {
-                data.check_cancelled()?;
-                let mut g = vec![0.0; k];
-                let mut h = vec![0.0; k];
-                for r in 0..n {
-                    for c in 0..k {
-                        s[c] = row_scores[r * k + c] + intercept[c] + change[c];
-                    }
-                    let w = data.weights[r];
-                    if k == 1 {
-                        let q = boost::sigmoid(s[0]);
-                        g[0] += (q - f64::from(y[r])) * w;
-                        h[0] += q * (1.0 - q) * w;
-                    } else {
-                        boost::softmax(&s, &mut p);
-                        for c in 0..k {
-                            g[c] += (p[c] - f64::from(c as u32 == y[r])) * w;
-                            h[c] += p[c] * (1.0 - p[c]) * w;
-                        }
-                    }
-                }
-                for c in 0..k {
-                    // The hessian can be zero with rows left to fit, when
-                    // all scores are far off: step by the most then.
-                    if g[c] != 0.0 {
-                        let step = step_size * g[c] / h[c];
-                        change[c] -= step.clamp(-MAX_INTERCEPT_STEP, MAX_INTERCEPT_STEP);
-                    }
-                }
-            }
-            Ok(change)
-        }
-    }
-}
-
 /// Build the model as if read from a file with every field `interpret` needs
 /// to load it back (those of `detail="all"`).
 fn to_ebm(
@@ -1183,6 +1333,7 @@ fn to_ebm(
     };
     let link = match data.objective {
         Objective::Rmse => "identity",
+        Objective::Deviance(_) => "log",
         Objective::Binary => "logit",
         Objective::Multiclass(_) => "mlogit",
     };

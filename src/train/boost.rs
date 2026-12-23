@@ -18,10 +18,12 @@ use super::progress::BagWatch;
 use super::rng::Rng;
 
 /// The loss being minimized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Objective {
     /// Squared error.
     Rmse,
+    /// A deviance of positive predictions, whose score is their log.
+    Deviance(Deviance),
     /// Log loss on two classes, one score per row.
     Binary,
     /// Log loss on this many classes (3 or more), one score per class.
@@ -31,17 +33,19 @@ pub(crate) enum Objective {
 impl Objective {
     pub fn n_scores(self) -> usize {
         match self {
-            Objective::Rmse | Objective::Binary => 1,
+            Objective::Rmse | Objective::Deviance(_) | Objective::Binary => 1,
             Objective::Multiclass(k) => k,
         }
     }
 
-    /// The validation metric from the summed losses: RMSE, or mean log loss.
+    /// The validation metric from the summed losses: RMSE, mean deviance or
+    /// mean log loss.
     fn metric(self, loss_sum: f64, weight_sum: f64) -> f64 {
         let mean = loss_sum / weight_sum;
         match self {
             Objective::Rmse => mean.sqrt(),
-            _ => mean,
+            Objective::Deviance(_) => 2.0 * mean,
+            Objective::Binary | Objective::Multiclass(_) => mean,
         }
     }
 
@@ -49,7 +53,7 @@ impl Objective {
     /// `interpret`, which takes it from <https://arxiv.org/abs/1006.5051>.
     pub fn step_scale(self) -> f64 {
         match self {
-            Objective::Rmse | Objective::Binary => 1.0,
+            Objective::Rmse | Objective::Deviance(_) | Objective::Binary => 1.0,
             Objective::Multiclass(k) => (k as f64 - 1.0) / k as f64,
         }
     }
@@ -62,6 +66,7 @@ impl Objective {
     fn max_update(self) -> f64 {
         match self {
             Objective::Rmse => f64::INFINITY,
+            Objective::Deviance(_) => MAX_LOG_UPDATE,
             Objective::Binary | Objective::Multiclass(_) => MAX_LOG_ODDS_UPDATE,
         }
     }
@@ -70,6 +75,96 @@ impl Objective {
 /// Multiplies or divides the odds by 22,000: more than the steps of ordinary
 /// training, even for a leaf that holds only a rare class.
 const MAX_LOG_ODDS_UPDATE: f64 = 10.0;
+
+/// Multiplies or divides a prediction by e. Where predictions are far below
+/// the targets (or far above, for Gamma), a Newton step is exponentially too
+/// long, and each step back only undoes a learning rate's worth of it.
+const MAX_LOG_UPDATE: f64 = 1.0;
+
+/// The deviances of the Tweedie family, whose variance is the mean to a power
+/// `p`, as a function of the score `s`, the log of the prediction. Their
+/// gradient is `e^((2 - p) s) - y e^((1 - p) s)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Deviance {
+    /// `p` = 1.
+    Poisson,
+    /// `p` = 2.
+    Gamma,
+    /// This `p`, between 1 and 2.
+    Tweedie(f64),
+}
+
+impl Deviance {
+    fn power(self) -> f64 {
+        match self {
+            Deviance::Poisson => 1.0,
+            Deviance::Gamma => 2.0,
+            Deviance::Tweedie(p) => p,
+        }
+    }
+
+    /// The part of a row's loss that its score doesn't change, left out of
+    /// [`loss`]. As in `interpret`, Tweedie's is left out of the metric too.
+    fn constant(self, y: f64) -> f64 {
+        match self {
+            Deviance::Poisson if y > 0.0 => y * y.ln() - y,
+            Deviance::Poisson | Deviance::Tweedie(_) => 0.0,
+            Deviance::Gamma => -1.0 - y.ln(),
+        }
+    }
+
+    /// The best constant to add to the scores of these rows, each given as
+    /// its target, weight and score: where the gradients sum to zero. Summed
+    /// as logs, so that no score is too large. `None` when no row with a
+    /// weight has a positive target.
+    fn best_shift(self, rows: impl Iterator<Item = (f64, f64, f64)>) -> Option<f64> {
+        let p = self.power();
+        let (mut targets, mut predictions) = (LogSum::default(), LogSum::default());
+        for (y, w, s) in rows {
+            if w > 0.0 {
+                predictions.add(w.ln() + (2.0 - p) * s);
+                if y > 0.0 {
+                    targets.add(w.ln() + y.ln() + (1.0 - p) * s);
+                }
+            }
+        }
+        (targets.sum > 0.0).then(|| targets.ln() - predictions.ln())
+    }
+}
+
+/// A sum of exponentials, held as `sum * e^max`.
+struct LogSum {
+    max: f64,
+    sum: f64,
+}
+
+impl Default for LogSum {
+    fn default() -> Self {
+        LogSum {
+            max: f64::NEG_INFINITY,
+            sum: 0.0,
+        }
+    }
+}
+
+impl LogSum {
+    fn add(&mut self, x: f64) {
+        if x > self.max {
+            self.sum = self.sum * (self.max - x).exp() + 1.0;
+            self.max = x;
+        } else {
+            self.sum += (x - self.max).exp();
+        }
+    }
+
+    fn ln(&self) -> f64 {
+        self.max + self.sum.ln()
+    }
+}
+
+/// The log of the prediction when every target is zero, whose best score is
+/// minus infinity.
+const LOG_OF_ZERO: f64 = -34.5; // about ln(1e-15)
 
 /// What each row should predict.
 #[derive(Debug, Clone)]
@@ -94,6 +189,8 @@ pub(crate) struct Data<'a> {
     pub objective: Objective,
     pub labels: &'a Labels,
     pub weights: &'a [f64],
+    /// What each row's scores start from: `n * k` scores, row-major.
+    pub init_scores: Option<&'a [f64]>,
     /// Set from another thread to stop training.
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -143,7 +240,8 @@ impl Data<'_> {
         }
     }
 
-    /// Every row's scores: the intercept plus each term's score.
+    /// Every row's scores: the intercept, plus each term's score and the
+    /// initial score.
     pub fn row_scores(&self, init: &Init<'_>, rows: &[usize]) -> Vec<f64> {
         let k = init.intercept.len();
         let mut scores = Vec::with_capacity(rows.len() * k);
@@ -160,23 +258,42 @@ impl Data<'_> {
                 }
             }
         }
+        if let Some(init) = self.init_scores {
+            for (row, &r) in scores.chunks_exact_mut(k).zip(rows) {
+                for (s, x) in row.iter_mut().zip(&init[r * k..(r + 1) * k]) {
+                    *s += x;
+                }
+            }
+        }
         scores
     }
 
-    /// The best constant scores for these rows: the mean, or the log odds
-    /// of the class frequencies.
-    pub fn base_scores(&self, rows: impl Iterator<Item = usize>) -> Vec<f64> {
+    /// Row `r`'s initial score, with one score per row.
+    fn init_score(&self, r: usize) -> f64 {
+        self.init_scores.map_or(0.0, |init| init[r])
+    }
+
+    /// The best constant scores for these rows, on top of their initial
+    /// scores: the mean, its log, or the log odds of the class frequencies.
+    pub fn base_scores(&self, rows: impl Iterator<Item = usize> + Clone) -> Result<Vec<f64>> {
         let k = self.objective.n_scores();
-        match self.labels {
+        Ok(match self.labels {
             Labels::Values(y) => {
+                if let Objective::Deviance(deviance) = self.objective {
+                    return Ok(vec![self.best_log_shift(deviance, y, rows)]);
+                }
                 let (mut sum, mut total) = (0.0, 0.0);
                 for r in rows {
-                    sum += y[r] * self.weights[r];
+                    sum += (y[r] - self.init_score(r)) * self.weights[r];
                     total += self.weights[r];
                 }
                 vec![if total > 0.0 { sum / total } else { 0.0 }]
             }
             Labels::Classes(y) => {
+                if let Some(init) = self.init_scores {
+                    // As many steps as `interpret` takes.
+                    return self.intercept_change(y, rows, 25, |r, c| init[r * k + c]);
+                }
                 let mut counts = vec![0.0; k.max(2)];
                 for r in rows {
                     counts[y[r] as usize] += self.weights[r];
@@ -190,9 +307,110 @@ impl Data<'_> {
                     counts.iter().map(|&c| log_p(c)).collect()
                 }
             }
+        })
+    }
+
+    /// [`base_scores`](Self::base_scores) for a deviance. When these rows'
+    /// targets are all zero (no claim in the bag), the best score for every
+    /// row: theirs is minus infinity.
+    fn best_log_shift(
+        &self,
+        deviance: Deviance,
+        y: &[f64],
+        rows: impl Iterator<Item = usize>,
+    ) -> f64 {
+        let row = |r: usize| (y[r], self.weights[r], self.init_score(r));
+        deviance
+            .best_shift(rows.map(row))
+            .or_else(|| deviance.best_shift((0..self.n_rows()).map(row)))
+            .unwrap_or(LOG_OF_ZERO)
+    }
+
+    /// How much to add to `intercept` to best fit every row, given the other
+    /// scores of each row.
+    ///
+    /// The mean residual for squared error, the exact solution for a
+    /// deviance; for log loss, 100 Newton steps, as `interpret`'s final
+    /// intercept rounds.
+    pub fn fit_intercept(&self, row_scores: &[f64], intercept: &[f64]) -> Result<Vec<f64>> {
+        let k = intercept.len();
+        let n = self.n_rows();
+        match self.labels {
+            Labels::Values(y) => {
+                if let Objective::Deviance(deviance) = self.objective {
+                    let rows =
+                        (0..n).map(|r| (y[r], self.weights[r], row_scores[r] + intercept[0]));
+                    return Ok(vec![deviance.best_shift(rows).unwrap_or(0.0)]);
+                }
+                let (mut sum, mut total) = (0.0, 0.0);
+                for r in 0..n {
+                    sum += (y[r] - intercept[0] - row_scores[r]) * self.weights[r];
+                    total += self.weights[r];
+                }
+                Ok(vec![sum / total])
+            }
+            Labels::Classes(y) => {
+                let score = |r: usize, c: usize| row_scores[r * k + c] + intercept[c];
+                self.intercept_change(y, 0..n, 100, score)
+            }
         }
     }
+
+    /// `rounds` Newton steps of size 0.25 (see [`Objective::step_scale`]) to
+    /// fit what to add to the scores of these rows, for log loss.
+    fn intercept_change(
+        &self,
+        y: &[u32],
+        rows: impl Iterator<Item = usize> + Clone,
+        rounds: usize,
+        score: impl Fn(usize, usize) -> f64,
+    ) -> Result<Vec<f64>> {
+        let k = self.objective.n_scores();
+        let step_size = 0.25 * self.objective.step_scale();
+        let mut change = vec![0.0; k];
+        let mut s = vec![0.0; k];
+        let mut p = vec![0.0; k];
+        for _ in 0..rounds {
+            self.check_cancelled()?;
+            let mut g = vec![0.0; k];
+            let mut h = vec![0.0; k];
+            for r in rows.clone() {
+                for c in 0..k {
+                    s[c] = score(r, c) + change[c];
+                }
+                let w = self.weights[r];
+                if k == 1 {
+                    let q = sigmoid(s[0]);
+                    g[0] += (q - f64::from(y[r])) * w;
+                    h[0] += q * (1.0 - q) * w;
+                } else {
+                    softmax(&s, &mut p);
+                    for c in 0..k {
+                        g[c] += (p[c] - f64::from(c as u32 == y[r])) * w;
+                        h[c] += p[c] * (1.0 - p[c]) * w;
+                    }
+                }
+            }
+            for c in 0..k {
+                // The hessian can be zero with rows left to fit, when all
+                // scores are far off: step by the most then.
+                if g[c] != 0.0 {
+                    let step = step_size * g[c] / h[c];
+                    change[c] -= step.clamp(-MAX_INTERCEPT_STEP, MAX_INTERCEPT_STEP);
+                }
+            }
+        }
+        Ok(change)
+    }
 }
+
+/// The most one step of [`Data::intercept_change`] may move a class's
+/// intercept. The final intercept starts close to the best one, unless some
+/// bags had no training weight for a class: it then starts so low that the
+/// hessian is almost zero, and a full Newton step would send it past any
+/// useful value. The 100 steps still add up to more than the lowest start
+/// (`ln(1e-15)`).
+const MAX_INTERCEPT_STEP: f64 = 1.0;
 
 pub(crate) use super::fastmath::sigmoid;
 
@@ -217,6 +435,28 @@ fn log_sum_exp(scores: &[f64]) -> f64 {
         .ln()
 }
 
+/// Gradient and hessian of the Poisson deviance.
+#[inline(always)]
+fn poisson(y: f64, s: f64) -> (f64, f64) {
+    let m = fastmath::exp(s);
+    (m - y, m)
+}
+
+/// Gradient and hessian of the Gamma deviance.
+#[inline(always)]
+fn gamma(y: f64, s: f64) -> (f64, f64) {
+    let ratio = y * fastmath::exp(-s);
+    (1.0 - ratio, ratio)
+}
+
+/// Gradient and hessian of the Tweedie deviance of variance power `p`.
+#[inline(always)]
+fn tweedie(p: f64, y: f64, s: f64) -> (f64, f64) {
+    let a = fastmath::exp((2.0 - p) * s);
+    let b = y * fastmath::exp((1.0 - p) * s);
+    (a - b, (2.0 - p) * a + (p - 1.0) * b)
+}
+
 /// Gradient and hessian of one row's loss at `s`, times its weight `w`.
 #[inline(always)]
 fn gradients(objective: Objective, y: f64, w: f64, s: &[f64], g: &mut [f64], h: &mut [f64]) {
@@ -224,6 +464,15 @@ fn gradients(objective: Objective, y: f64, w: f64, s: &[f64], g: &mut [f64], h: 
         Objective::Rmse => {
             g[0] = (s[0] - y) * w;
             h[0] = w;
+        }
+        Objective::Deviance(deviance) => {
+            let (gradient, hessian) = match deviance {
+                Deviance::Poisson => poisson(y, s[0]),
+                Deviance::Gamma => gamma(y, s[0]),
+                Deviance::Tweedie(p) => tweedie(p, y, s[0]),
+            };
+            g[0] = gradient * w;
+            h[0] = hessian * w;
         }
         Objective::Binary => {
             let p = sigmoid(s[0]);
@@ -242,13 +491,26 @@ fn gradients(objective: Objective, y: f64, w: f64, s: &[f64], g: &mut [f64], h: 
     }
 }
 
-/// One row's loss at `s`, times its weight (squared error for RMSE).
+/// One row's loss at `s`, times its weight (squared error for RMSE, half the
+/// deviance without its [`constant`](Deviance::constant) for a deviance).
 #[inline(always)]
 fn loss(objective: Objective, y: f64, w: f64, s: &[f64]) -> f64 {
     match objective {
         Objective::Rmse => {
             let d = s[0] - y;
             d * d * w
+        }
+        Objective::Deviance(deviance) => {
+            let s = s[0];
+            let loss = match deviance {
+                Deviance::Poisson => fastmath::exp(s) - y * s,
+                Deviance::Gamma => y * fastmath::exp(-s) + s,
+                Deviance::Tweedie(p) => {
+                    fastmath::exp((2.0 - p) * s) / (2.0 - p)
+                        + y * fastmath::exp((1.0 - p) * s) / (p - 1.0)
+                }
+            };
+            loss * w
         }
         Objective::Binary => {
             // log(1 + e^s) - y * s.
@@ -534,13 +796,18 @@ fn apply_train<B: BinIndex, N: BinIndex, const FUSE: bool>(
                 }
             }
         },
-        Objective::Binary => {
+        Objective::Binary | Objective::Deviance(_) => {
             // In passes, so that the gradients' loop runs on plain arrays,
             // which the compiler vectorizes.
             for (s, &b) in scores.iter_mut().zip(bins) {
                 *s += update[b.index()];
             }
-            binary_gradients(y, w, scores, grad, hess);
+            match objective {
+                Objective::Deviance(deviance) => {
+                    deviance_gradients(deviance, y, w, scores, grad, hess);
+                }
+                _ => binary_gradients(y, w, scores, grad, hess),
+            }
             if FUSE {
                 sum_rows_2(
                     by_bin,
@@ -579,7 +846,7 @@ fn apply_train<B: BinIndex, N: BinIndex, const FUSE: bool>(
 }
 
 /// Add `update` to the validation rows' scores, and return their loss sum.
-/// For log loss on two classes, in three passes: the scores, then each
+/// For log loss on two classes and deviances, in three passes: the scores, then each
 /// row's loss into `losses` (a loop on plain arrays, which the compiler
 /// vectorizes), then their sum, in row order.
 #[inline(never)]
@@ -591,8 +858,8 @@ fn apply_validation<B: BinIndex>(
     k: usize,
     losses: &mut Vec<f64>,
 ) -> f64 {
-    if objective == Objective::Binary {
-        return binary_validation(bins, update, (y, w, scores), losses);
+    if matches!(objective, Objective::Binary | Objective::Deviance(_)) {
+        return validation_in_passes(objective, bins, update, (y, w, scores), losses);
     }
     let mut total = 0.0;
     for (i, &b) in bins.iter().enumerate() {
@@ -695,10 +962,44 @@ fn binary_gradients(y: &[f64], w: &[f64], scores: &[f64], grad: &mut [f64], hess
     }
 }
 
-/// [`apply_validation`] for log loss on two classes. Not inlined, to keep
-/// the other objectives' loop as it was.
+// Not inlined, to keep the other objectives' loops as they were.
 #[inline(never)]
-fn binary_validation<B: BinIndex>(
+fn deviance_gradients(
+    deviance: Deviance,
+    y: &[f64],
+    w: &[f64],
+    scores: &[f64],
+    grad: &mut [f64],
+    hess: &mut [f64],
+) {
+    #[inline(always)]
+    fn each(
+        (y, w, scores): (&[f64], &[f64], &[f64]),
+        (grad, hess): (&mut [f64], &mut [f64]),
+        f: impl Fn(f64, f64) -> (f64, f64),
+    ) {
+        let n = scores.len();
+        let (y, w, grad, hess) = (&y[..n], &w[..n], &mut grad[..n], &mut hess[..n]);
+        for i in 0..n {
+            let (g, h) = f(y[i], scores[i]);
+            grad[i] = g * w[i];
+            hess[i] = h * w[i];
+        }
+    }
+    let (rows, out) = ((y, w, scores), (grad, hess));
+    // One loop each, for the compiler to vectorize.
+    match deviance {
+        Deviance::Poisson => each(rows, out, poisson),
+        Deviance::Gamma => each(rows, out, gamma),
+        Deviance::Tweedie(p) => each(rows, out, |y, s| tweedie(p, y, s)),
+    }
+}
+
+/// [`apply_validation`] in passes. Not inlined, to keep the other
+/// objectives' loop as it was.
+#[inline(never)]
+fn validation_in_passes<B: BinIndex>(
+    objective: Objective,
     bins: &[B],
     update: &[f64],
     (y, w, scores): (&[f64], &[f64], &mut [f64]),
@@ -709,15 +1010,34 @@ fn binary_validation<B: BinIndex>(
     }
     losses.clear();
     losses.resize(scores.len(), 0.0);
-    row_losses_binary(y, w, scores, losses);
+    // One loop each, for the compiler to vectorize.
+    match objective {
+        Objective::Deviance(Deviance::Poisson) => {
+            row_losses(Objective::Deviance(Deviance::Poisson), y, w, scores, losses);
+        }
+        Objective::Deviance(Deviance::Gamma) => {
+            row_losses(Objective::Deviance(Deviance::Gamma), y, w, scores, losses);
+        }
+        Objective::Deviance(Deviance::Tweedie(p)) => {
+            row_losses(
+                Objective::Deviance(Deviance::Tweedie(p)),
+                y,
+                w,
+                scores,
+                losses,
+            );
+        }
+        _ => row_losses(Objective::Binary, y, w, scores, losses),
+    }
     losses.iter().fold(0.0, |total, &l| total + l)
 }
 
-fn row_losses_binary(y: &[f64], w: &[f64], scores: &[f64], out: &mut [f64]) {
+#[inline(always)]
+fn row_losses(objective: Objective, y: &[f64], w: &[f64], scores: &[f64], out: &mut [f64]) {
     let n = out.len();
     let (y, w, scores) = (&y[..n], &w[..n], &scores[..n]);
     for i in 0..n {
-        out[i] = loss(Objective::Binary, y[i], w[i], &scores[i..i + 1]);
+        out[i] = loss(objective, y[i], w[i], &scores[i..i + 1]);
     }
 }
 
@@ -849,6 +1169,8 @@ struct Booster<'a> {
     hess: Vec<f64>,
     train_weight: f64,
     validation_weight: f64,
+    /// The part of the validation rows' loss that no update changes.
+    validation_constant: f64,
     hist: Histogram,
     /// The histogram of term `next_term`, built by the last
     /// [`apply`](Self::apply) from the gradients as they are now.
@@ -969,12 +1291,20 @@ impl<'a> Booster<'a> {
                 Some((order, starts))
             })
             .collect();
+        let validation_constant = match data.objective {
+            Objective::Deviance(deviance) => {
+                let rows = validation.y.iter().zip(&validation.w);
+                rows.map(|(&y, &w)| deviance.constant(y) * w).sum()
+            }
+            _ => 0.0,
+        };
         Booster {
             params,
             objective: data.objective,
             k,
             train_weight: train.weight(),
             validation_weight: validation.weight(),
+            validation_constant,
             train,
             validation,
             grad,
@@ -1013,7 +1343,12 @@ impl<'a> Booster<'a> {
     }
 
     fn validation_metric(&self) -> f64 {
-        let loss = self.validation.loss(self.objective, self.k);
+        self.metric(self.validation.loss(self.objective, self.k))
+    }
+
+    /// The validation metric from the loss sum of the validation rows.
+    fn metric(&self, loss: f64) -> f64 {
+        let loss = loss + self.validation_constant;
         self.objective.metric(loss, self.validation_weight)
     }
 
@@ -2005,8 +2340,7 @@ pub(crate) fn boost_bag(
                 *m += u;
             }
             changed[term] = true;
-            let cur_metric =
-                has_validation.then(|| data.objective.metric(loss, booster.validation_weight));
+            let cur_metric = has_validation.then(|| booster.metric(loss));
             if let Some(cur_metric) = cur_metric {
                 if cur_metric < best_metric {
                     best_metric = cur_metric;
@@ -2234,6 +2568,101 @@ mod tests {
         }
     }
 
+    const DEVIANCES: [Deviance; 4] = [
+        Deviance::Poisson,
+        Deviance::Gamma,
+        Deviance::Tweedie(1.5),
+        Deviance::Tweedie(1.1),
+    ];
+
+    /// The gradients and hessians are the derivatives of the loss, row by row
+    /// and in the loop over all rows.
+    #[test]
+    fn deviance_gradients_match_the_loss() {
+        for deviance in DEVIANCES {
+            let objective = Objective::Deviance(deviance);
+            for y in [0.0, 0.3, 1.0, 7.5] {
+                if y == 0.0 && deviance == Deviance::Gamma {
+                    continue;
+                }
+                for s in [-3.0, -0.4, 0.0, 0.7, 2.5] {
+                    let w = 1.7;
+                    let at = |s: f64| loss(objective, y, w, &[s]);
+                    let slope = |s: f64| {
+                        let (mut g, mut h) = ([0.0], [0.0]);
+                        gradients(objective, y, w, &[s], &mut g, &mut h);
+                        (g[0], h[0])
+                    };
+                    let d = 1e-5;
+                    let (g, h) = slope(s);
+                    let g_near = (at(s + d) - at(s - d)) / (2.0 * d);
+                    let h_near = (slope(s + d).0 - slope(s - d).0) / (2.0 * d);
+                    let case = format!("{deviance:?}, y {y}, s {s}");
+                    assert!((g - g_near).abs() < 1e-7 * (1.0 + g.abs()), "{case}");
+                    assert!((h - h_near).abs() < 1e-7 * (1.0 + h.abs()), "{case}");
+                    assert!(h > 0.0, "{case}");
+                    let (mut gs, mut hs) = ([0.0; 3], [0.0; 3]);
+                    deviance_gradients(deviance, &[y; 3], &[w; 3], &[s; 3], &mut gs, &mut hs);
+                    assert_eq!((gs, hs), ([g; 3], [h; 3]), "{case}");
+                }
+            }
+        }
+    }
+
+    /// With its constant, a deviance is zero for an exact prediction and
+    /// positive otherwise (Tweedie's is left out, as in `interpret`).
+    #[test]
+    fn exact_predictions_have_no_deviance() {
+        for deviance in [Deviance::Poisson, Deviance::Gamma] {
+            let objective = Objective::Deviance(deviance);
+            for y in [0.2f64, 1.0, 30.0] {
+                let at = |s: f64| loss(objective, y, 1.0, &[s]) + deviance.constant(y);
+                assert!(at(y.ln()).abs() < 1e-12, "{deviance:?} {y}");
+                assert!(at(y.ln() + 0.1) > 1e-4 && at(y.ln() - 0.1) > 1e-4);
+            }
+        }
+        assert_eq!(Deviance::Poisson.constant(0.0), 0.0);
+        // 2 (3 ln(3 / 2) - 1): the Poisson deviance of 3 when 2 is expected.
+        let objective = Objective::Deviance(Deviance::Poisson);
+        let half = loss(objective, 3.0, 1.0, &[2f64.ln()]) + Deviance::Poisson.constant(3.0);
+        let expected = 2.0 * (3.0 * 1.5f64.ln() - 1.0);
+        assert!((objective.metric(half, 1.0) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_best_shift_balances_the_gradients() {
+        let y = [0.0, 2.0, 0.5, 4.0];
+        let w = [1.0, 0.5, 2.0, 0.0];
+        for deviance in DEVIANCES {
+            for (scale, shift) in [(1.0, 0.0), (1.0, 5000.0), (1.0, -5000.0), (0.0, 0.0)] {
+                let init = [0.3, -1.0, 2.0, 9.0].map(|s| s * scale + shift);
+                let rows = || (0..4).map(|r| (y[r], w[r], init[r]));
+                let best = deviance.best_shift(rows()).unwrap();
+                let (mut sum, mut size) = (0.0, 0.0);
+                for (y, w, s) in rows() {
+                    let (mut g, mut h) = ([0.0], [0.0]);
+                    gradients(
+                        Objective::Deviance(deviance),
+                        y,
+                        w,
+                        &[s + best],
+                        &mut g,
+                        &mut h,
+                    );
+                    sum += g[0];
+                    size += g[0].abs();
+                }
+                assert!(
+                    sum.abs() < 1e-10 * size,
+                    "{deviance:?} {shift}: {sum} of {size}"
+                );
+            }
+            // Only rows without weight have a positive target.
+            let none = deviance.best_shift([(0.0, 1.0, 0.0), (3.0, 0.0, 0.0)].into_iter());
+            assert_eq!(none, None);
+        }
+    }
+
     fn params() -> Params {
         Params {
             learning_rate: 0.1,
@@ -2348,6 +2777,7 @@ mod tests {
                 objective,
                 labels: &labels,
                 weights: &weights,
+                init_scores: None,
                 cancel: None,
             };
             let k = objective.n_scores();

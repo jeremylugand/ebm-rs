@@ -16,6 +16,7 @@ import numpy as np
 from . import (
     Ebm,
     _aligned,
+    _init_scores,
     _mapping_column_spec,
     _matrix_specs,
     _pandas_column_spec,
@@ -46,7 +47,8 @@ class Progress:
     step: int | None
     """Boosting steps that bag has done in this stage, each updating one term."""
     metric: float | None
-    """The metric on the bag's validation rows after that step: RMSE, or mean
+    """The metric on the bag's validation rows after that step: RMSE, mean
+    deviance (without its constant part for Tweedie, as in interpret) or mean
     log loss. ``None`` without validation rows."""
 
 
@@ -132,6 +134,7 @@ class _ExplainableBoosting(_Base):
     feature_types: list[str | None] | None
     interactions: int | float | str
     random_state: int | None
+    objective: str | None
 
     # ---- fitting ----------------------------------------------------------
 
@@ -141,6 +144,7 @@ class _ExplainableBoosting(_Base):
         y: Any,
         sample_weight: Any = None,
         *,
+        init_score: Any = None,
         callback: Callable[[Progress], object] | None = None,
     ) -> Any:
         """Train on ``X`` (pandas, polars, pyarrow, numpy, a dict of columns
@@ -151,6 +155,13 @@ class _ExplainableBoosting(_Base):
         text nominal unless all of it spells numbers, unless
         ``feature_types`` says otherwise. The GIL is released while training,
         on every core.
+
+        ``init_score``, as in interpret, is what the scores start from, before
+        the link function: an array of one score per row (one per class for 3
+        classes or more), such as the log of the exposure for a number of
+        claims, or a fitted model to improve on (an ``Ebm`` or a scikit-learn
+        estimator). The model doesn't include it: give it to :meth:`predict`
+        too. ``score`` doesn't take it.
 
         ``callback`` is called with a :class:`Progress` about ten times a
         second, then once the model is ready, from the thread that called
@@ -166,10 +177,13 @@ class _ExplainableBoosting(_Base):
         if sample_weight is not None:
             weights = _one_dimension(np.asarray(sample_weight, dtype=np.float64), "sample_weight")
             weights = _aligned(np.ascontiguousarray(weights))
+        init = None
+        if init_score is not None:
+            init = _init_scores(init_score, X, *self._link(target))
         params = self._settings(n_features)
         params["keep_category_order"] = _have_ordered_categories(X)
         tell = None if callback is None else lambda *report: callback(Progress(*report))
-        model = _train(self._task, names, data, kinds, target, weights, params, tell)
+        model = _train(self._task, names, data, kinds, target, weights, params, tell, init)
         self.ebm_ = Ebm(model)
         self.feature_names_in_ = np.asarray(self.ebm_.feature_names, dtype=object)
         self.n_features_in_ = len(self.ebm_.feature_names)
@@ -208,7 +222,19 @@ class _ExplainableBoosting(_Base):
             seed = int.from_bytes(os.urandom(8), "little")
         settings["random_state"] = int(seed) & _U64
         settings.update(_interactions(self.interactions, n_features))
+        if self._task == "regression":
+            settings["objective"] = self.objective or "rmse"
+        elif self.objective and self.objective.strip().lower() != "log_loss":
+            raise ValueError(f"unsupported objective {self.objective!r}: expected log_loss")
         return settings
+
+    def _link(self, target: Any) -> tuple[str, int]:
+        """The link function of the model to train, and its scores per row."""
+        if self._task == "regression":
+            squared_error = (self.objective or "rmse").strip().lower() == "rmse"
+            return ("identity" if squared_error else "log"), 1
+        n_classes = len(set(target))
+        return ("mlogit", n_classes) if n_classes > 2 else ("logit", 1)
 
     def _columns(self, X: Any) -> tuple[list[str] | None, Any, list[str | None]]:
         """The feature names, the data (column specs, or an Arrow stream
@@ -393,6 +419,7 @@ class ExplainableBoostingClassifier(_ClassifierMixin, _ExplainableBoosting):
         min_cat_samples: int = 10,
         cat_smooth: float = 10.0,
         random_state: int | None = 42,
+        objective: str | None = "log_loss",
     ) -> None:
         self.feature_names = feature_names
         self.feature_types = feature_types
@@ -416,6 +443,7 @@ class ExplainableBoostingClassifier(_ClassifierMixin, _ExplainableBoosting):
         self.min_cat_samples = min_cat_samples
         self.cat_smooth = cat_smooth
         self.random_state = random_state
+        self.objective = objective
 
     def predict_proba(self, X: Any, init_score: Any = None) -> np.ndarray:
         """Class probabilities, shape ``(n, n_classes)``.
@@ -424,9 +452,17 @@ class ExplainableBoostingClassifier(_ClassifierMixin, _ExplainableBoosting):
 
 
 class ExplainableBoostingRegressor(_RegressorMixin, _ExplainableBoosting):
-    """An Explainable Boosting regressor (squared error) trained by ebm-rs
-    (experimental), with interpret's parameter names and defaults. See
-    :class:`ExplainableBoostingClassifier`."""
+    """An Explainable Boosting regressor trained by ebm-rs (experimental),
+    with interpret's parameter names and defaults. See
+    :class:`ExplainableBoostingClassifier`.
+
+    ``objective`` is what it minimizes: ``"rmse"`` (squared error),
+    ``"poisson_deviance"`` for counts and frequencies, ``"gamma_deviance"``
+    for positive amounts, or ``"tweedie_deviance:variance_power=1.5"`` for
+    amounts that are often zero, with a power between 1 and 2. All but the
+    first have a log link: predictions are positive, and the features' effects
+    multiply each other.
+    """
 
     _task = "regression"
 
@@ -454,6 +490,7 @@ class ExplainableBoostingRegressor(_RegressorMixin, _ExplainableBoosting):
         min_cat_samples: int = 10,
         cat_smooth: float = 10.0,
         random_state: int | None = 42,
+        objective: str | None = "rmse",
     ) -> None:
         self.feature_names = feature_names
         self.feature_types = feature_types
@@ -477,6 +514,7 @@ class ExplainableBoostingRegressor(_RegressorMixin, _ExplainableBoosting):
         self.min_cat_samples = min_cat_samples
         self.cat_smooth = cat_smooth
         self.random_state = random_state
+        self.objective = objective
 
 
 def _interactions(value: Any, n_features: int) -> dict[str, Any]:
