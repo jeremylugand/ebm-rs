@@ -497,3 +497,21 @@ fn features_no_term_reads_need_no_column() {
     let err = scores(&m, &batch(vec![("c", dates())])).unwrap_err();
     assert!(matches!(&err, Error::MissingColumn(name) if name == "x"));
 }
+
+#[test]
+fn models_without_features_score_every_row() {
+    let m = Ebm::from_json_str(
+        r#"{"version": "1.0", "ebm": {"outputs": [{"task": "regression", "link": "identity"}],
+            "intercept": [2.0], "features": [], "terms": []}}"#,
+    )
+    .unwrap();
+    let batch = RecordBatch::try_from_iter([(
+        "other",
+        Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])) as ArrayRef,
+    )])
+    .unwrap();
+    let scores = m.with_arrow_columns(&batch, |c| m.decision_function_batch(c));
+    assert_eq!(scores.unwrap(), [2.0; 3]);
+    let binned = m.bin_arrow_batches(&[batch.clone(), batch]).unwrap();
+    assert_eq!(binned.n_rows(), 6);
+}

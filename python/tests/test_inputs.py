@@ -411,9 +411,9 @@ def test_dict_of_numpy_arrays(m: ebm_rs.Ebm) -> None:
 def test_arrow_unsupported_types(m: ebm_rs.Ebm) -> None:
     pa = pytest.importorskip("pyarrow")
     dates = pa.array([0, 1], pa.date32())
-    with pytest.raises(ValueError, match="column 'x': unsupported type Date32"):
+    with pytest.raises(TypeError, match="column 'x': unsupported type Date32"):
         m.decision_function(pa.table({"x": dates, "c": ["a", "b"]}))
-    with pytest.raises(ValueError, match="unsupported dictionary values of type Date32"):
+    with pytest.raises(TypeError, match="unsupported dictionary values of type Date32"):
         m.decision_function(pa.table({"x": [1.0, 2.0], "c": dates.dictionary_encode()}))
 
 
@@ -426,7 +426,7 @@ def test_arrow_validates_empty_and_ambiguous_schemas(m: ebm_rs.Ebm) -> None:
     with pytest.raises(KeyError, match="no column named 'c'"):
         m.predict(empty.select(["x"]))
     bad = pa.Table.from_batches([], schema=pa.schema([("x", pa.date32()), ("c", pa.string())]))
-    with pytest.raises(ValueError, match="column 'x': unsupported type Date32"):
+    with pytest.raises(TypeError, match="column 'x': unsupported type Date32"):
         m.predict(bad)
     duplicates = pa.Table.from_arrays([[0.5], [2.5], ["a"]], names=["x", "x", "c"])
     with pytest.raises(ValueError, match="more than one column named 'x'"):
@@ -698,3 +698,44 @@ def test_errors_of_a_row_mapping_are_kept(m: ebm_rs.Ebm) -> None:
 
     with pytest.raises(RuntimeError, match="can't read x"):
         m.predict_one(Broken(x=0.5, c="a"))
+
+
+def test_unsupported_types_raise_type_errors(m: ebm_rs.Ebm) -> None:
+    """For every kind of table; values that can't be read stay value errors."""
+    pa = pytest.importorskip("pyarrow")
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+    df = pd.DataFrame({"x": pd.to_datetime(["2024-01-01", "2024-01-02"]), "c": ["a", "b"]})
+    y = [1.0, 2.0]
+    for table in (df, pa.Table.from_pandas(df), pl.from_pandas(df)):
+        with pytest.raises(TypeError, match="column 'x': unsupported"):
+            m.predict(table)
+        with pytest.raises(TypeError, match="column 'x': unsupported"):
+            m.bin_rows(table)
+        with pytest.raises(TypeError, match="column 'x': unsupported"):
+            ebm_rs.ExplainableBoostingRegressor(max_rounds=2, outer_bags=1).fit(table, y)
+    binary = pa.table({"x": [1.0], "c": pa.array([b"\xff"])})
+    with pytest.raises(ValueError, match="column 'c': binary values must be ASCII"):
+        m.predict(binary)
+
+
+def test_row_keys_go_by_their_text() -> None:
+    """As the keys of a dict of columns do."""
+    X = np.array([[0.0, 1.0], [2.0, 5.0], [4.0, 3.0], [6.0, 7.0]] * 25)
+    trained = ebm_rs.ExplainableBoostingRegressor(max_rounds=20, outer_bags=1, interactions=0)
+    model = trained.fit({0: X[:, 0], 1: X[:, 1]}, X[:, 0] - X[:, 1]).ebm_
+    assert model.feature_names == ["0", "1"]
+    expected = model.predict_one([2.0, 5.0])
+    assert expected == model.predict({0: [2.0], 1: [5.0]})[0]
+    assert expected != model.predict_one([5.0, 2.0])
+    rows: list[Any] = [{0: 2.0, 1: 5.0}, {"0": 2.0, 1: 5.0}, {np.int64(0): 2.0, "1": 5.0}]
+    # The text itself comes first.
+    rows.append({0: 9.0, "0": 2.0, 1: 5.0})
+    for row in rows:
+        for one in (row, UserDict(row)):
+            assert model.predict_one(one) == expected
+            assert model.explain_one(one) == model.explain_one([2.0, 5.0])
+    for one in ({0: 2.0}, UserDict({0: 2.0})):
+        with pytest.raises(KeyError) as missing:
+            model.predict_one(one)
+        assert missing.value.args == ("row has no value for feature '1'",)

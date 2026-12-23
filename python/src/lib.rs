@@ -41,12 +41,17 @@ fn value_error(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
-/// A scoring error: `KeyError` for a column that isn't there, as for a missing
-/// key of a dict, else `ValueError`. Doesn't need the GIL.
+/// The library's errors, with the types the Python layer gives them for
+/// pandas: `KeyError` for a column that isn't there, `TypeError` for one of a
+/// type it can't read, else `ValueError`. Doesn't need the GIL.
 fn ebm_error(e: ebm::Error) -> PyErr {
-    match e {
+    match &e {
         ebm::Error::MissingColumn(_) => PyKeyError::new_err(e.to_string()),
-        e => value_error(e),
+        // The other reasons are about the values: binary that isn't ASCII.
+        ebm::Error::UnsupportedColumn { reason, .. } if reason.starts_with("unsupported ") => {
+            PyTypeError::new_err(e.to_string())
+        }
+        _ => value_error(e),
     }
 }
 
@@ -375,9 +380,27 @@ fn read_value<'a>(obj: &'a Bound<'_, PyAny>, categorical: bool) -> PyResult<Read
     Ok(Read::Text(obj.str()?.to_str()?.to_owned()))
 }
 
-/// A row's mapping lacks a feature some term reads.
-fn no_value(feature: &str) -> PyErr {
-    PyKeyError::new_err(format!("row has no value for feature '{feature}'"))
+/// The value of `feature` under a key of a row that isn't text (the number 0
+/// for `"0"`): such keys go by their text, as the names of columns do.
+/// `texts` keeps the row's keys by their text for the next feature.
+fn value_by_text<'py>(
+    row: &Bound<'py, PyMapping>,
+    feature: &str,
+    texts: &mut Option<Bound<'py, PyDict>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if texts.is_none() {
+        let by_text = PyDict::new(row.py());
+        for key in row.keys()?.iter() {
+            by_text.set_item(key.str()?, key)?;
+        }
+        *texts = Some(by_text);
+    }
+    match texts.as_ref().expect("just set").get_item(feature)? {
+        Some(key) => row.get_item(key),
+        None => Err(PyKeyError::new_err(format!(
+            "row has no value for feature '{feature}'"
+        ))),
+    }
 }
 
 /// Whether feature `j` of `m` is nominal or ordinal.
@@ -485,21 +508,6 @@ fn class_to_py(py: Python<'_>, c: &ClassLabel) -> PyResult<Py<PyAny>> {
     })
 }
 
-fn repeat_output<T: Copy>(row: &[T], n: usize) -> ebm::Result<Vec<T>> {
-    let len = row.len().checked_mul(n).ok_or(ebm::Error::OutputTooLarge)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| ebm::Error::OutputTooLarge)?;
-    if let [value] = row {
-        out.resize(n, *value);
-    } else {
-        for _ in 0..n {
-            out.extend_from_slice(row);
-        }
-    }
-    Ok(out)
-}
-
 impl Model {
     /// The model as it is now. Take it once per call: an edit from another
     /// thread then can't change the model halfway through.
@@ -525,8 +533,11 @@ impl Model {
         init: Option<&InitScore<'_>>,
     ) -> PyResult<Py<PyAny>> {
         let values = prepared_values(prepared);
-        let columns = prepared_columns(prepared, &values);
-        let n = columns.first().map_or(n_rows, Column::len);
+        let mut columns = prepared_columns(prepared, &values);
+        if columns.is_empty() {
+            columns.push(Column::Missing(n_rows)); // a model without features
+        }
+        let n = columns[0].len();
         let m = self.ebm();
         let init = init_values(init, &m, n)?;
         let run = |op| Self::run(&m, op, &columns, parallel, n).map_err(ebm_error);
@@ -567,16 +578,17 @@ impl Model {
         let n = m.n_features();
         if let Ok(d) = row.cast::<PyDict>() {
             let mut items = Vec::with_capacity(n);
+            let mut texts = None;
             for (key, &used) in self.feature_keys.iter().zip(&self.used) {
                 if !used {
                     items.push(row.py().None().into_bound(row.py()));
                     continue;
                 }
                 let key = key.bind(row.py());
-                let value = d
-                    .get_item(key)?
-                    .ok_or_else(|| no_value(&key.to_string_lossy()))?;
-                items.push(value);
+                items.push(match d.get_item(key)? {
+                    Some(value) => value,
+                    None => value_by_text(d.as_mapping(), &key.to_string_lossy(), &mut texts)?,
+                });
             }
             return Ok(items);
         }
@@ -598,18 +610,18 @@ impl Model {
             return Ok(tuple.iter().collect());
         }
         if let Ok(mapping) = row.cast::<PyMapping>() {
+            let mut texts = None;
             return m
                 .feature_names()
                 .zip(&self.used)
                 .map(|(name, &used)| {
                     if used {
-                        mapping.get_item(name).map_err(|e| {
-                            if e.is_instance_of::<PyKeyError>(row.py()) {
-                                no_value(name)
-                            } else {
-                                e
+                        match mapping.get_item(name) {
+                            Err(e) if e.is_instance_of::<PyKeyError>(row.py()) => {
+                                value_by_text(mapping, name, &mut texts)
                             }
-                        })
+                            value => value,
+                        }
                     } else {
                         Ok(row.py().None().into_bound(row.py()))
                     }
@@ -682,9 +694,6 @@ impl Model {
         parallel: bool,
         n_rows: usize,
     ) -> ebm::Result<Output> {
-        if columns.is_empty() && n_rows > 0 {
-            return Self::run_without_features(m, op, n_rows);
-        }
         Ok(match (op, parallel) {
             (Op::DecisionFunction, true) => Output::Floats(m.decision_function_batch_par(columns)?),
             (Op::DecisionFunction, false) => Output::Floats(m.decision_function_batch(columns)?),
@@ -801,27 +810,6 @@ impl Model {
                 Ok(Output::Floats(scores))
             }
         }
-    }
-
-    fn run_without_features(m: &Ebm, op: Op, n: usize) -> ebm::Result<Output> {
-        Ok(match op {
-            Op::DecisionFunction => Output::Floats(repeat_output(m.intercept(), n)?),
-            Op::PredictProba => Output::Floats(repeat_output(&m.predict_proba(&[])?, n)?),
-            Op::Predict => match m.predict(&[])? {
-                Prediction::Value(value) => Output::Floats(repeat_output(&[value], n)?),
-                Prediction::Class(class) => {
-                    let Task::Classification { classes } = m.task() else {
-                        unreachable!()
-                    };
-                    let index = classes.iter().position(|c| std::ptr::eq(c, class)).unwrap();
-                    Output::Classes(repeat_output(&[index as i64], n)?)
-                }
-                _ => unreachable!("predictions are classes or values"),
-            },
-            Op::Explain => Output::Floats(Vec::new()),
-            Op::Uncertainty => Output::Floats(repeat_output(&m.predict_with_uncertainty(&[])?, n)?),
-            Op::Bin => Output::Binned(m.new_binned(n)?),
-        })
     }
 
     /// Values per row of the result of `op`.
@@ -1907,7 +1895,7 @@ fn train(
             })
         })?
     }
-    .map_err(value_error)?;
+    .map_err(ebm_error)?;
     // What came since the last call: at least that training is done.
     if let Some(progress) = progress {
         progress.tell(py)?;
