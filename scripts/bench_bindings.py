@@ -58,7 +58,11 @@ def formats(df, numeric):
         "dict of lists": {c: df[c].tolist() for c in df.columns},
     }
     if numeric:
-        out["numpy float64"] = df.to_numpy(dtype=np.float64)
+        # pandas gives a column-major array (Fortran order); numpy's own
+        # default, and most arrays, are row-major. One row is both at once.
+        out["numpy float64"] = np.asfortranarray(df.to_numpy(dtype=np.float64))
+        if len(df) > 1:
+            out["numpy float64, C order"] = np.ascontiguousarray(out["numpy float64"])
     else:
         out["numpy object"] = df.to_numpy(dtype=object)
     return out

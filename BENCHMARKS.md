@@ -64,10 +64,14 @@ busy (CPU time over wall time).
 | breast_cancer | list of rows | 148 ms | 38.4 ms (3.9×) | 32.5 ms (**4.6×**) | 1.0 / 1.4 |
 | breast_cancer | dict of lists | 92.6 ms | 37.6 ms (2.5×) | 33.7 ms (**2.8×**) | 1.0 / 1.4 |
 | breast_cancer | numpy float64 | 16.5 ms | 7.73 ms (2.1×) | 1.59 ms (**10.4×**) | 1.0 / 9.5 |
+| breast_cancer | numpy float64, C order | 21.5 ms | 10.2 ms (2.1×) | 3.01 ms (**7.1×**) | 1.0 / 7.0 |
 
-- **Typed columns use the whole machine.** A float64 numpy array or a pandas frame of
-  numeric columns keeps 8.5–9.5 of the 10 cores busy, 8.8–10.4× faster than
+- **Typed columns use the whole machine.** A column-major float64 numpy array (Fortran
+  order, as `df.to_numpy()` gives here) or a pandas frame of numeric columns keeps 8.5–9.5 of the 10 cores busy, 8.8–10.4× faster than
   `interpret`, which stays on one.
+- **C order costs a copy.** numpy's default order is row-major, so the columns are first
+  copied one after another, on every core: 7.1× faster than `interpret`. Pass
+  `np.asfortranarray(X)` if you score the same array several times.
 - **Python objects limit the cores.** Lists, dicts, object arrays and text columns are
   read value by value through Python, under the GIL, so on one core; only the scoring
   that follows runs in parallel. ebm-rs then keeps 1.4–3.3 cores busy.
@@ -87,7 +91,8 @@ changing the input type gains once you use ebm-rs.
 
 - **`*_one` methods** skip the batch machinery: 0.4–0.9 µs per row, of which the Rust
   scoring is 0.09–0.31 µs. The rest is Python's call overhead and reading the row.
-- **polars, pyarrow and numpy** reach the Rust code without copying their data. pandas
+- **polars, pyarrow and numpy** (in Fortran order) reach the Rust code without copying
+  their data. pandas
   text columns are first turned into integer codes plus their distinct values
   (`pd.factorize`), so each distinct value crosses into Rust once, not once per row.
 
