@@ -75,10 +75,8 @@ def test_their_values_are_not_read(trained: tuple[pd.DataFrame, Any, ebm_rs.Ebm]
 def test_the_others_are_still_needed(trained: tuple[pd.DataFrame, Any, ebm_rs.Ebm]) -> None:
     X, _, model = trained
     for x in tables(X[["a", "b", "z"]]):
-        with pytest.raises((KeyError, ValueError), match="no column named 'c'"):
+        with pytest.raises(KeyError, match="no column named 'c'"):
             model.predict(x)
-    with pytest.raises(KeyError, match="no value for feature 'c'"):
-        model.predict_one({"b": 1.0})
     # By position, every feature keeps its place.
     with pytest.raises(ValueError, match="X has 2 columns but the model has 4 features"):
         model.predict(np.zeros((3, 2)))

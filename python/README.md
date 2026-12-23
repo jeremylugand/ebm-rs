@@ -237,7 +237,8 @@ table in order, if it has as many columns as the model has features.
 
 Extra columns are ignored. A feature that no term reads (after `remove_terms` in `interpret`,
 for example) needs no column in inputs matched by name, nor a key in a row's dict, and its
-values are never read. Missing values can be `None`, `NaN`, `pd.NA` or nulls.
+values are never read. Without a column that a term reads, scoring raises `KeyError`.
+Missing values can be `None`, `NaN`, `pd.NA` or nulls.
 For a model without terms, the first column in a mapping provides the row count.
 
 Integers stay exact (Python and numpy ints, and integer columns of every input type),

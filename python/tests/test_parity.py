@@ -409,7 +409,7 @@ def test_errors():
     pl = pytest.importorskip("polars")
     with pytest.raises(TypeError, match="collect"):
         m.predict(pl.DataFrame({"age": [1.0]}).lazy())
-    with pytest.raises(ValueError, match="no column named 'color'"):
+    with pytest.raises(KeyError, match="no column named 'color'"):
         m.predict(pl.DataFrame({"age": [1.0]}))
 
 

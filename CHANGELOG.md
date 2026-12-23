@@ -42,6 +42,9 @@ initial scores. Uncertainties are available.
 - Multiclass models use threads from fewer rows, since each class adds work: with
   100 classes and 10 terms, `predict_proba` of 2,000 rows takes 0.38 ms instead of
   1.0 ms. Scoring binned rows follows the same rule.
+- **Breaking (Python):** Arrow and polars tables without a column the model reads
+  raise `KeyError`, as pandas tables and dicts do, instead of `ValueError`. Rows
+  given as a mapping other than a dict now say which feature is missing.
 
 ### Fixed
 
