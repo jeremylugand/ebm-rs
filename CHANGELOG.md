@@ -6,6 +6,13 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
+Training now learns categories in a meaningful order, such as dates, about as well
+as `interpret`, and can be followed with a callback. Models trained with nominal
+features change. Scoring changes only for pandas categoricals of timestamps, of
+timedeltas or of mixed types, whose rows were taken for unknown categories.
+
 ### Added
 
 - Follow training while it runs, for a progress bar: in Rust,
@@ -422,7 +429,8 @@ First release.
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
 
-[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/jeremylugand/ebm-rs/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.0...v0.3.1
