@@ -56,6 +56,18 @@ model.predict_proba_one({"age": 42, "color": "blue", "visits": 3})
 model.explain_one([42, "blue", 3])  # {"age": ..., "color": ..., "age & color": ...}
 ```
 
+A model trained with `init_score` in `interpret` (an offset per row, or another model to
+improve on) needs it to predict too. `decision_function`, `predict_proba` and `predict`
+take it as `interpret` does, as do the estimators below:
+
+```python
+model.predict_proba(df, init_score=offsets)  # one score per row, or per row and class
+model.predict_proba(df, init_score=base_model)  # an Ebm or a scikit-learn estimator
+```
+
+An array is added to the scores, before the link function. A model's predictions for `df`
+are first turned into scores. `explain` and the `*_one` methods don't take it.
+
 ## Inspecting and editing a model
 
 The model's binning and score tables are available as in `interpret`, and can be

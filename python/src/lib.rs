@@ -387,6 +387,29 @@ fn not_rows() -> PyErr {
     )
 }
 
+/// Scores to start from, one row of `n_scores` values per row of the batch.
+type InitScore<'py> = PyReadonlyArray1<'py, f64>;
+
+/// The initial scores as a slice, checked against the batch's `n` rows.
+fn init_values<'a>(
+    init: Option<&'a InitScore<'_>>,
+    m: &Ebm,
+    n: usize,
+) -> PyResult<Option<&'a [f64]>> {
+    let Some(init) = init else {
+        return Ok(None);
+    };
+    let init = init.as_slice().map_err(value_error)?;
+    let k = m.n_scores();
+    if Some(init.len()) != n.checked_mul(k) {
+        return Err(PyValueError::new_err(format!(
+            "init_score has {} rows but X has {n}",
+            init.len() / k
+        )));
+    }
+    Ok(Some(init))
+}
+
 /// The scored model, shared by every Python thread.
 #[pyclass(frozen, module = "ebm_rs._ebm_rs", name = "Model")]
 struct Model {
@@ -448,13 +471,20 @@ impl Model {
         prepared: &[Prepared<'_>],
         parallel: bool,
         n_rows: usize,
+        init: Option<&InitScore<'_>>,
     ) -> PyResult<Py<PyAny>> {
         let values = prepared_values(prepared);
         let columns = prepared_columns(prepared, &values);
         let n = columns.first().map_or(n_rows, Column::len);
         let m = self.ebm();
+        let init = init_values(init, &m, n)?;
+        let run = |op| Self::run(&m, op, &columns, parallel, n).map_err(|e| e.to_string());
         let out = py
-            .detach(|| with_threads(parallel, || Self::run(&m, op, &columns, parallel, n)))
+            .detach(|| {
+                with_threads(parallel, || {
+                    Self::run_with_init(&m, op, init, parallel, run)
+                })
+            })
             .map_err(value_error)?;
         self.to_numpy(py, op, out, n)
     }
@@ -592,37 +622,69 @@ impl Model {
             (Op::PredictProba, false) => Output::Floats(m.predict_proba_batch(columns)?),
             (Op::Explain, true) => Output::Floats(m.explain_batch_par(columns)?),
             (Op::Explain, false) => Output::Floats(m.explain_batch(columns)?),
-            (Op::Predict, par) => {
-                let preds = if par {
-                    m.predict_batch_par(columns)?
-                } else {
-                    m.predict_batch(columns)?
-                };
-                match m.task() {
-                    Task::Classification { classes } => Output::Classes(
-                        preds
-                            .iter()
-                            .map(|p| match p {
-                                Prediction::Class(c) => {
-                                    classes.iter().position(|x| std::ptr::eq(x, *c)).unwrap() as i64
-                                }
-                                _ => unreachable!("a classifier predicts classes"),
-                            })
-                            .collect(),
-                    ),
-                    Task::Regression => Output::Floats(
-                        preds
-                            .iter()
-                            .map(|p| match p {
-                                Prediction::Value(v) => *v,
-                                _ => unreachable!("a regressor predicts values"),
-                            })
-                            .collect(),
-                    ),
-                    _ => unreachable!("the bindings rejected this task when loading the model"),
-                }
-            }
+            (Op::Predict, true) => Self::predictions(m, &m.predict_batch_par(columns)?),
+            (Op::Predict, false) => Self::predictions(m, &m.predict_batch(columns)?),
         })
+    }
+
+    fn predictions(m: &Ebm, predictions: &[Prediction<'_>]) -> Output {
+        match m.task() {
+            Task::Classification { classes } => Output::Classes(
+                predictions
+                    .iter()
+                    .map(|p| match p {
+                        Prediction::Class(c) => {
+                            classes.iter().position(|x| std::ptr::eq(x, *c)).unwrap() as i64
+                        }
+                        _ => unreachable!("a classifier predicts classes"),
+                    })
+                    .collect(),
+            ),
+            Task::Regression => Output::Floats(
+                predictions
+                    .iter()
+                    .map(|p| match p {
+                        Prediction::Value(v) => *v,
+                        _ => unreachable!("a regressor predicts values"),
+                    })
+                    .collect(),
+            ),
+            _ => unreachable!("the bindings rejected this task when loading the model"),
+        }
+    }
+
+    /// Compute `op` with `run`, adding `init` to the raw scores, if given:
+    /// `n` rows of one value per score.
+    fn run_with_init(
+        m: &Ebm,
+        op: Op,
+        init: Option<&[f64]>,
+        parallel: bool,
+        run: impl FnOnce(Op) -> Result<Output, String>,
+    ) -> Result<Output, String> {
+        let Some(init) = init else {
+            return run(op);
+        };
+        let Output::Floats(mut scores) = run(Op::DecisionFunction)? else {
+            unreachable!("raw scores are floats")
+        };
+        for (score, init) in scores.iter_mut().zip(init) {
+            *score += init;
+        }
+        match (op, parallel) {
+            (Op::PredictProba, true) => {
+                m.predict_proba_from_scores_par(&scores).map(Output::Floats)
+            }
+            (Op::PredictProba, false) => m.predict_proba_from_scores(&scores).map(Output::Floats),
+            (Op::Predict, true) => m
+                .predict_from_scores_par(&scores)
+                .map(|p| Self::predictions(m, &p)),
+            (Op::Predict, false) => m
+                .predict_from_scores(&scores)
+                .map(|p| Self::predictions(m, &p)),
+            (Op::DecisionFunction | Op::Explain, _) => Ok(Output::Floats(scores)),
+        }
+        .map_err(|e| e.to_string())
     }
 
     fn run_without_features(m: &Ebm, op: Op, n: usize) -> ebm::Result<Output> {
@@ -1191,7 +1253,7 @@ impl Model {
     /// Score a batch given as one column spec per feature, in feature order:
     /// `("numbers", float64 array)`, `("integers", int64 array, bool mask or
     /// None)`, `("codes", int32 array, [categories])` or `("values", [python values])`.
-    #[pyo3(signature = (op, specs, parallel = true, n_rows = 0))]
+    #[pyo3(signature = (op, specs, parallel = true, n_rows = 0, init = None))]
     fn score_columns(
         &self,
         py: Python<'_>,
@@ -1199,6 +1261,7 @@ impl Model {
         specs: &Bound<'_, PyList>,
         parallel: bool,
         n_rows: usize,
+        init: Option<InitScore<'_>>,
     ) -> PyResult<Py<PyAny>> {
         let op = Op::parse(op)?;
         let m = self.ebm();
@@ -1215,19 +1278,20 @@ impl Model {
             .collect::<PyResult<Vec<_>>>()?;
 
         let prepared = prepare(&specs, |j| categorical(&m, j))?;
-        self.score_prepared(py, op, &prepared, parallel, n_rows)
+        self.score_prepared(py, op, &prepared, parallel, n_rows, init.as_ref())
     }
 
     /// Score a list (or tuple) of rows, each a sequence of values in feature
     /// order. Values are read straight into columns and binned value by value,
     /// exactly as single rows are: no type is inferred from other rows.
-    #[pyo3(signature = (op, rows, parallel = true))]
+    #[pyo3(signature = (op, rows, parallel = true, init = None))]
     fn score_rows(
         &self,
         py: Python<'_>,
         op: &str,
         rows: &Bound<'_, PyAny>,
         parallel: bool,
+        init: Option<InitScore<'_>>,
     ) -> PyResult<Py<PyAny>> {
         let op = Op::parse(op)?;
         let m = self.ebm();
@@ -1266,77 +1330,90 @@ impl Model {
             .enumerate()
             .map(|(j, c)| object_column(c, categorical(&m, j)).map(Prepared::Objects))
             .collect::<PyResult<Vec<_>>>()?;
-        self.score_prepared(py, op, &prepared, parallel, n_rows)
+        self.score_prepared(py, op, &prepared, parallel, n_rows, init.as_ref())
     }
 
     /// Score anything with `__arrow_c_stream__` (polars, pyarrow, DuckDB, ...).
     /// Columns are matched to features by name; extra columns are ignored.
-    #[pyo3(signature = (op, table, parallel = true))]
+    #[pyo3(signature = (op, table, parallel = true, init = None))]
     fn score_arrow(
         &self,
         py: Python<'_>,
         op: &str,
         table: PyTable,
         parallel: bool,
+        init: Option<InitScore<'_>>,
     ) -> PyResult<Py<PyAny>> {
         let op = Op::parse(op)?;
         let (mut batches, schema) = table.into_inner();
         let n: usize = batches.iter().map(RecordBatch::num_rows).sum();
         let m = self.ebm();
-        let score = || {
-            with_threads(parallel, || {
-                if batches.is_empty() {
-                    batches.push(RecordBatch::new_empty(schema));
+        let init = init_values(init.as_ref(), &m, n)?;
+        let score_batches = |op| {
+            if batches.is_empty() {
+                batches.push(RecordBatch::new_empty(schema));
+            }
+            if by_position(&m, &batches[0]) {
+                batches = batches
+                    .into_iter()
+                    .map(|batch| with_names(&m, batch))
+                    .collect::<Result<_, _>>()?;
+            }
+            let score = |batch| score_record_batch(&m, op, batch, parallel);
+            // Batches too small to be split are spread over the threads;
+            // large ones are split further by the scoring itself.
+            let work = n.saturating_mul(m.n_features() + m.n_terms());
+            let outputs: Vec<_> = if parallel && batches.len() > 1 && work >= PAR_MIN_WORK {
+                batches.par_iter().map(score).collect()
+            } else {
+                batches.iter().map(score).collect()
+            };
+            let mut floats = Vec::new();
+            let mut classes = Vec::new();
+            // In order, so the error is the first batch's that has one.
+            for output in outputs {
+                match output? {
+                    Output::Floats(v) => floats.extend(v),
+                    Output::Classes(v) => classes.extend(v),
                 }
-                if by_position(&m, &batches[0]) {
-                    batches = batches
-                        .into_iter()
-                        .map(|batch| with_names(&m, batch))
-                        .collect::<Result<_, _>>()?;
-                }
-                let score = |batch| score_record_batch(&m, op, batch, parallel);
-                // Batches too small to be split are spread over the threads;
-                // large ones are split further by the scoring itself.
-                let work = n.saturating_mul(m.n_features() + m.n_terms());
-                let outputs: Vec<_> = if parallel && batches.len() > 1 && work >= PAR_MIN_WORK {
-                    batches.par_iter().map(score).collect()
-                } else {
-                    batches.iter().map(score).collect()
-                };
-                let mut floats = Vec::new();
-                let mut classes = Vec::new();
-                // In order, so the error is the first batch's that has one.
-                for output in outputs {
-                    match output? {
-                        Output::Floats(v) => floats.extend(v),
-                        Output::Classes(v) => classes.extend(v),
-                    }
-                }
-                let is_classes =
-                    matches!(op, Op::Predict) && matches!(m.task(), Task::Classification { .. });
-                Ok::<_, String>(if is_classes {
-                    Output::Classes(classes)
-                } else {
-                    Output::Floats(floats)
-                })
+            }
+            let is_classes =
+                matches!(op, Op::Predict) && matches!(m.task(), Task::Classification { .. });
+            Ok::<_, String>(if is_classes {
+                Output::Classes(classes)
+            } else {
+                Output::Floats(floats)
             })
         };
-        let out = py.detach(score).map_err(PyValueError::new_err)?;
+        let out = py
+            .detach(|| {
+                with_threads(parallel, || {
+                    Self::run_with_init(&m, op, init, parallel, score_batches)
+                })
+            })
+            .map_err(PyValueError::new_err)?;
         self.to_numpy(py, op, out, n)
     }
 
     /// Score a single record batch exported through `__arrow_c_array__`.
-    #[pyo3(signature = (op, batch, parallel = true))]
+    #[pyo3(signature = (op, batch, parallel = true, init = None))]
     fn score_arrow_batch(
         &self,
         py: Python<'_>,
         op: &str,
         batch: PyRecordBatch,
         parallel: bool,
+        init: Option<InitScore<'_>>,
     ) -> PyResult<Py<PyAny>> {
         let batch = batch.into_inner();
         let schema = batch.schema();
-        self.score_arrow(py, op, PyTable::try_new(vec![batch], schema)?, parallel)
+        self.score_arrow(
+            py,
+            op,
+            PyTable::try_new(vec![batch], schema)?,
+            parallel,
+            init,
+        )
     }
 
     fn __repr__(&self) -> String {

@@ -62,6 +62,16 @@ pub enum Error {
         got: usize,
     },
 
+    /// Scores to turn into predictions aren't a whole number of rows (see
+    /// [`Ebm::predict_from_scores`](crate::Ebm::predict_from_scores)).
+    #[error("got {got} scores, not a multiple of the model's {n_scores} scores per row")]
+    ScoresLength {
+        /// Number of scores per row.
+        n_scores: usize,
+        /// Number of scores given.
+        got: usize,
+    },
+
     /// The bin indexes of a binning don't fit in the integer type asked for
     /// (see [`BinningRef::bin_column`](crate::BinningRef::bin_column)).
     #[error("the binning has {n_bins} bins, more than this index type holds ({max_bins})")]

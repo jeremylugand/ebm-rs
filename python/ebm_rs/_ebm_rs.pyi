@@ -58,12 +58,33 @@ class Model:
     def predict_one(self, row: Mapping[str, Any] | Any) -> Any: ...
     def explain_one(self, row: Mapping[str, Any] | Any) -> dict[str, float | list[float]]: ...
     def score_columns(
-        self, op: _Op, specs: list[_Spec], parallel: bool = True, n_rows: int = 0
+        self,
+        op: _Op,
+        specs: list[_Spec],
+        parallel: bool = True,
+        n_rows: int = 0,
+        init: NDArray[np.float64] | None = None,
     ) -> np.ndarray: ...
-    def score_arrow(self, op: _Op, table: Any, parallel: bool = True) -> np.ndarray: ...
-    def score_arrow_batch(self, op: _Op, batch: Any, parallel: bool = True) -> np.ndarray: ...
+    def score_arrow(
+        self,
+        op: _Op,
+        table: Any,
+        parallel: bool = True,
+        init: NDArray[np.float64] | None = None,
+    ) -> np.ndarray: ...
+    def score_arrow_batch(
+        self,
+        op: _Op,
+        batch: Any,
+        parallel: bool = True,
+        init: NDArray[np.float64] | None = None,
+    ) -> np.ndarray: ...
     def score_rows(
-        self, op: _Op, rows: list[Any] | tuple[Any, ...], parallel: bool = True
+        self,
+        op: _Op,
+        rows: list[Any] | tuple[Any, ...],
+        parallel: bool = True,
+        init: NDArray[np.float64] | None = None,
     ) -> np.ndarray: ...
 
 def transpose_into(x: NDArray[Any], out: NDArray[np.float64], parallel: bool = True) -> None: ...

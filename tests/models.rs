@@ -580,6 +580,12 @@ fn monoclassification_validates_scores_in_rows_and_batches() {
     );
     assert_eq!(m.predict_proba(&row).unwrap(), [1.0]);
     assert_eq!(m.predict_proba_batch(&columns).unwrap(), [1.0, 1.0]);
+    let scores = m.decision_function_batch(&columns).unwrap();
+    assert_eq!(m.predict_proba_from_scores(&scores).unwrap(), [1.0, 1.0]);
+    assert!(matches!(
+        m.predict_proba_from_scores(&[f64::NEG_INFINITY, 0.0]),
+        Err(Error::Format(_))
+    ));
 
     j["ebm"]["intercept"] = json!(["nan"]);
     let m = load(&j);

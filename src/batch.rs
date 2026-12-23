@@ -540,11 +540,7 @@ impl Ebm {
             if self.link == Link::Logit {
                 let scores = &mut scratch.scores[..rows];
                 self.score_chunk(&batch, start, &mut scratch.bins, scores);
-                for (pair, &s) in chunk.as_chunks_mut::<2>().0.iter_mut().zip(scores.iter()) {
-                    let p = crate::model::sigmoid(s);
-                    pair[0] = 1.0 - p;
-                    pair[1] = p;
-                }
+                binary_probabilities(scores, chunk);
             } else {
                 self.score_chunk(&batch, start, &mut scratch.bins, chunk);
                 for row in chunk.chunks_exact_mut(k) {
@@ -567,6 +563,94 @@ impl Ebm {
             }
         });
         Ok(out)
+    }
+
+    /// The number of rows `scores` holds.
+    fn score_rows(&self, scores: &[f64]) -> Result<usize> {
+        let n_scores = self.n_scores();
+        if scores.len().is_multiple_of(n_scores) {
+            Ok(scores.len() / n_scores)
+        } else {
+            Err(Error::ScoresLength {
+                n_scores,
+                got: scores.len(),
+            })
+        }
+    }
+
+    fn predict_proba_from_scores_impl(&self, scores: &[f64], parallel: bool) -> Result<Vec<f64>> {
+        if !matches!(self.task, Task::Classification { .. }) {
+            return Err(Error::NotClassifier);
+        }
+        let n = self.score_rows(scores)?;
+        if self.link == Link::Monoclassification {
+            let probabilities = scores
+                .iter()
+                .map(|&s| crate::model::monoclass_probability(s));
+            return probabilities.collect();
+        }
+        let k = self.n_scores();
+        let width = if self.link == Link::Logit { 2 } else { k };
+        let mut out = output_buffer(n, width, 0.0)?;
+        for_score_chunks(scores, k, &mut out, width, parallel, |scores, out| {
+            if self.link == Link::Logit {
+                binary_probabilities(scores, out);
+            } else {
+                out.copy_from_slice(scores);
+                for row in out.chunks_exact_mut(k) {
+                    crate::model::softmax_in_place(row);
+                }
+            }
+        });
+        Ok(out)
+    }
+
+    fn predict_from_scores_impl(
+        &self,
+        scores: &[f64],
+        parallel: bool,
+    ) -> Result<Vec<Prediction<'_>>> {
+        let n = self.score_rows(scores)?;
+        let k = self.n_scores();
+        let mut out = output_buffer(n, 1, Prediction::Value(0.0))?;
+        for_score_chunks(scores, k, &mut out, 1, parallel, |scores, out| {
+            for (o, s) in out.iter_mut().zip(scores.chunks_exact(k)) {
+                *o = self.prediction_from_scores(s);
+            }
+        });
+        Ok(out)
+    }
+
+    /// Class probabilities from raw scores (`n_rows * n_scores` values,
+    /// row-major), laid out as in
+    /// [`predict_proba_batch`](Self::predict_proba_batch): what that method
+    /// does once a batch is scored.
+    ///
+    /// Use it to change scores before they become probabilities, such as to
+    /// add an offset known for each row (`init_score` in `interpret`), or with
+    /// [`decision_function_binned`](Self::decision_function_binned):
+    ///
+    /// ```no_run
+    /// # fn run(model: &ebm::Ebm, columns: &[ebm::Column<'_>], offsets: &[f64]) -> ebm::Result<()> {
+    /// let mut scores = model.decision_function_batch(columns)?;
+    /// for (score, offset) in scores.iter_mut().zip(offsets) {
+    ///     *score += offset;
+    /// }
+    /// let proba = model.predict_proba_from_scores(&scores)?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Fails with [`Error::ScoresLength`] if `scores` isn't a whole number of
+    /// rows.
+    pub fn predict_proba_from_scores(&self, scores: &[f64]) -> Result<Vec<f64>> {
+        self.predict_proba_from_scores_impl(scores, false)
+    }
+
+    /// Predictions from raw scores, one per row, as in
+    /// [`predict_batch`](Self::predict_batch). See
+    /// [`predict_proba_from_scores`](Self::predict_proba_from_scores).
+    pub fn predict_from_scores(&self, scores: &[f64]) -> Result<Vec<Prediction<'_>>> {
+        self.predict_from_scores_impl(scores, false)
     }
 
     /// Raw scores for a batch given as one [`Column`] per feature, written
@@ -649,6 +733,60 @@ impl Ebm {
     pub fn explain_batch_par(&self, columns: &[Column<'_>]) -> Result<Vec<f64>> {
         self.explain_impl(columns, true)
     }
+}
+
+/// Multi-core versions of the methods that start from scores: same results.
+#[cfg(feature = "parallel")]
+impl Ebm {
+    /// Multi-core [`predict_proba_from_scores`](Self::predict_proba_from_scores).
+    pub fn predict_proba_from_scores_par(&self, scores: &[f64]) -> Result<Vec<f64>> {
+        self.predict_proba_from_scores_impl(scores, true)
+    }
+
+    /// Multi-core [`predict_from_scores`](Self::predict_from_scores).
+    pub fn predict_from_scores_par(&self, scores: &[f64]) -> Result<Vec<Prediction<'_>>> {
+        self.predict_from_scores_impl(scores, true)
+    }
+}
+
+/// Both classes' probabilities for each score of a binary model.
+fn binary_probabilities(scores: &[f64], out: &mut [f64]) {
+    for (pair, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(scores) {
+        let p = crate::model::sigmoid(s);
+        pair[0] = 1.0 - p;
+        pair[1] = p;
+    }
+}
+
+/// Run `f(scores, out)` on chunks of the same rows: `k` scores and `width`
+/// outputs per row. With `parallel`, large batches use rayon's thread pool.
+fn for_score_chunks<T: Send>(
+    scores: &[f64],
+    k: usize,
+    out: &mut [T],
+    width: usize,
+    parallel: bool,
+    f: impl Fn(&[f64], &mut [T]) + Sync,
+) {
+    #[cfg(feature = "parallel")]
+    if scores_use_threads(parallel, scores.len()) {
+        use rayon::prelude::*;
+        out.par_chunks_mut(CHUNK * width)
+            .zip(scores.par_chunks(CHUNK * k))
+            .for_each(|(out, scores)| f(scores, out));
+        return;
+    }
+    let _ = parallel;
+    for (out, scores) in out.chunks_mut(CHUNK * width).zip(scores.chunks(CHUNK * k)) {
+        f(scores, out);
+    }
+}
+
+/// Whether turning this many scores into predictions is worth spreading over
+/// threads. Only affects speed: both paths give identical results.
+#[cfg(feature = "parallel")]
+fn scores_use_threads(parallel: bool, n_scores: usize) -> bool {
+    parallel && n_scores >= PAR_MIN_WORK
 }
 
 /// A checked batch, with the categories of `Codes` columns already binned.
