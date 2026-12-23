@@ -6,9 +6,12 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
 Batch scoring uses every core for more inputs, with the same results, and takes
 initial scores. Uncertainties are available. Training learns frequencies and costs
-(Poisson, Gamma, Tweedie), with offsets.
+(Poisson, Gamma, Tweedie), with offsets. In Python, two errors for Arrow and polars
+tables change type (see Changed).
 
 ### Added
 
@@ -495,7 +498,8 @@ First release.
   (`__arrow_c_stream__`) input, plus `Ebm.from_interpret` to convert a fitted model in
   memory.
 
-[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/jeremylugand/ebm-rs/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/jeremylugand/ebm-rs/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jeremylugand/ebm-rs/compare/v0.3.1...v0.4.0
