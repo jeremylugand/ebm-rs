@@ -7,7 +7,7 @@
 
 use crate::access::BinIndex;
 use crate::error::{Error, Result};
-use crate::model::{Binning, Ebm, Link, Prediction, Task, Term, Value, number_key};
+use crate::model::{Binning, Ebm, Link, Prediction, Task, Value, number_key};
 
 /// Rows per chunk.
 const CHUNK: usize = 512;
@@ -287,13 +287,19 @@ fn column_uses_threads(rows: usize) -> bool {
     rows >= PAR_MIN_WORK
 }
 
-/// Add `term`'s scores for one chunk. `bins` holds `CHUNK` entries per slot
+/// Add a term's scores for one chunk, given its `dims` and table. `bins` holds `CHUNK` entries per slot
 /// and `out` holds `n_scores` values per row. Mains and pairs, which are
 /// nearly every term, get dedicated loops; others go through the generic one.
-fn add_term(term: &Term, bins: &[u32], rows: usize, k: usize, out: &mut [f64]) {
+pub(crate) fn add_term(
+    dims: &[(usize, usize)],
+    scores: &[f64],
+    bins: &[u32],
+    rows: usize,
+    k: usize,
+    out: &mut [f64],
+) {
     let slot = |s: usize| &bins[s * CHUNK..s * CHUNK + rows];
-    let scores = term.scores.as_slice();
-    match (term.dims.as_slice(), k) {
+    match (dims, k) {
         (&[(s0, _)], 1) => {
             for (o, &b0) in out.iter_mut().zip(slot(s0)) {
                 *o += scores[b0 as usize];
@@ -357,7 +363,7 @@ impl Ebm {
     }
 
     /// Check the columns and bin the categories of any `Codes` columns once.
-    fn prepare<'c>(&self, columns: &'c [Column<'c>]) -> Result<(usize, Batch<'c>)> {
+    pub(crate) fn prepare<'c>(&self, columns: &'c [Column<'c>]) -> Result<(usize, Batch<'c>)> {
         let n = self.check_columns(columns)?;
         let code_bins = self
             .slots
@@ -374,7 +380,7 @@ impl Ebm {
     }
 
     /// Bin rows `start..start + rows` into every used slot of `bins`.
-    fn bin_chunk(&self, batch: &Batch<'_>, start: usize, rows: usize, bins: &mut [u32]) {
+    pub(crate) fn bin_chunk(&self, batch: &Batch<'_>, start: usize, rows: usize, bins: &mut [u32]) {
         for &s in &self.used_slots {
             let (fi, level) = self.slots[s];
             let binning = &self.features[fi].levels[level];
@@ -392,18 +398,21 @@ impl Ebm {
             row.copy_from_slice(&self.intercept);
         }
         for term in &self.terms {
-            add_term(term, bins, rows, k, scores);
+            add_term(&term.dims, &term.scores, bins, rows, k, scores);
         }
     }
 
     /// Run `f(first_row, scratch, out_chunk)` for each chunk of rows, where
     /// `out` holds `width` values per row. With `parallel`, chunks are spread
     /// over rayon's thread pool, each worker reusing its own scratch space.
-    fn for_each_chunk<T: Send>(
+    /// `passes` is how many times `f` scores each row, to tell whether threads
+    /// are worth it.
+    pub(crate) fn for_each_chunk<T: Send>(
         &self,
         out: &mut [T],
         rows: usize,
         width: usize,
+        passes: usize,
         parallel: bool,
         f: impl Fn(usize, &mut Scratch, &mut [T]) + Sync,
     ) {
@@ -417,7 +426,7 @@ impl Ebm {
         };
         let step = rows_per_chunk * width;
         #[cfg(feature = "parallel")]
-        if self.use_threads(parallel, rows) {
+        if self.use_threads(parallel, rows.saturating_mul(passes)) {
             use rayon::prelude::*;
             out.par_chunks_mut(step)
                 .enumerate()
@@ -426,7 +435,7 @@ impl Ebm {
                 });
             return;
         }
-        let _ = parallel;
+        let _ = (parallel, passes);
         let mut scratch = new_scratch();
         for (i, chunk) in out.chunks_mut(step).enumerate() {
             f(i * rows_per_chunk, &mut scratch, chunk);
@@ -455,7 +464,7 @@ impl Ebm {
         let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
         check_output(out, output_len(n, k)?)?;
-        self.for_each_chunk(out, n, k, parallel, |start, scratch, chunk| {
+        self.for_each_chunk(out, n, k, 1, parallel, |start, scratch, chunk| {
             self.score_chunk(&batch, start, &mut scratch.bins, chunk);
         });
         Ok(())
@@ -466,7 +475,7 @@ impl Ebm {
         let k = self.n_scores();
         let width = output_len(self.terms.len(), k)?;
         let mut out = output_buffer(n, width, 0.0)?;
-        self.for_each_chunk(&mut out, n, width, parallel, |start, scratch, chunk| {
+        self.for_each_chunk(&mut out, n, width, 1, parallel, |start, scratch, chunk| {
             let rows = chunk.len() / width;
             self.bin_chunk(&batch, start, rows, &mut scratch.bins);
             let bins = &scratch.bins;
@@ -535,7 +544,7 @@ impl Ebm {
         // Binary models report both classes, like interpret.
         let width = if self.link == Link::Logit { 2 } else { k };
         let mut out = output_buffer(n, width, 0.0)?;
-        self.for_each_chunk(&mut out, n, width, parallel, |start, scratch, chunk| {
+        self.for_each_chunk(&mut out, n, width, 1, parallel, |start, scratch, chunk| {
             let rows = chunk.len() / width;
             if self.link == Link::Logit {
                 let scores = &mut scratch.scores[..rows];
@@ -555,7 +564,7 @@ impl Ebm {
         let (n, batch) = self.prepare(columns)?;
         let k = self.n_scores();
         let mut out = output_buffer(n, 1, Prediction::Value(0.0))?;
-        self.for_each_chunk(&mut out, n, 1, parallel, |start, scratch, chunk| {
+        self.for_each_chunk(&mut out, n, 1, 1, parallel, |start, scratch, chunk| {
             let scores = &mut scratch.scores[..chunk.len() * k];
             self.score_chunk(&batch, start, &mut scratch.bins, scores);
             for (o, s) in chunk.iter_mut().zip(scores.chunks_exact(k)) {
@@ -790,15 +799,15 @@ fn scores_use_threads(parallel: bool, n_scores: usize) -> bool {
 }
 
 /// A checked batch, with the categories of `Codes` columns already binned.
-struct Batch<'c> {
+pub(crate) struct Batch<'c> {
     columns: &'c [Column<'c>],
     /// Per slot: the bin of each category, for `Codes` columns (else empty).
     code_bins: Vec<Vec<u32>>,
 }
 
 /// Per-worker buffers reused across chunks.
-struct Scratch {
-    bins: Vec<u32>,
+pub(crate) struct Scratch {
+    pub(crate) bins: Vec<u32>,
     scores: Vec<f64>,
 }
 

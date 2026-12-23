@@ -307,6 +307,11 @@ class _ExplainableBoosting(_Base):
         See :meth:`Ebm.decision_function` for ``init_score``."""
         return self._ebm().predict(X, init_score)
 
+    def predict_with_uncertainty(self, X: Any, init_score: Any = None) -> np.ndarray:
+        """Raw scores and their standard deviations across bags, shape
+        ``(n, 2)``. See :meth:`Ebm.predict_with_uncertainty`."""
+        return self._ebm().predict_with_uncertainty(X, init_score)
+
     def eval_terms(self, X: Any) -> np.ndarray:
         """Each term's contribution per row, as interpret's ``eval_terms``."""
         return self._ebm().explain(X)

@@ -131,6 +131,20 @@ pub enum Error {
     #[error("training was cancelled")]
     Cancelled,
 
+    /// The model doesn't have the scores of each of its bags, which
+    /// [`Ebm::predict_with_uncertainty`](crate::Ebm::predict_with_uncertainty)
+    /// needs.
+    #[error(
+        "the model has no bagged scores, which uncertainties come from: load it with \
+         keep_all_fields, from a file that has them (detail=\"all\" in interpret)"
+    )]
+    NoBaggedScores,
+
+    /// Uncertainties were asked of a multiclass model: they are those of one
+    /// score per row.
+    #[error("uncertainties need a model with one score per row, and this one has {0}")]
+    SeveralScores(usize),
+
     /// The batch output is too large to allocate.
     #[error("prediction output is too large to allocate")]
     OutputTooLarge,

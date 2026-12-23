@@ -179,6 +179,8 @@ enum Op {
     PredictProba,
     Predict,
     Explain,
+    /// The raw score and its standard deviation across bags.
+    Uncertainty,
 }
 
 impl Op {
@@ -188,6 +190,7 @@ impl Op {
             "predict_proba" => Op::PredictProba,
             "predict" => Op::Predict,
             "explain" => Op::Explain,
+            "predict_with_uncertainty" => Op::Uncertainty,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown operation '{other}'"
@@ -622,6 +625,10 @@ impl Model {
             (Op::PredictProba, false) => Output::Floats(m.predict_proba_batch(columns)?),
             (Op::Explain, true) => Output::Floats(m.explain_batch_par(columns)?),
             (Op::Explain, false) => Output::Floats(m.explain_batch(columns)?),
+            (Op::Uncertainty, true) => {
+                Output::Floats(m.predict_with_uncertainty_batch_par(columns)?)
+            }
+            (Op::Uncertainty, false) => Output::Floats(m.predict_with_uncertainty_batch(columns)?),
             (Op::Predict, true) => Self::predictions(m, &m.predict_batch_par(columns)?),
             (Op::Predict, false) => Self::predictions(m, &m.predict_batch(columns)?),
         })
@@ -665,9 +672,24 @@ impl Model {
         let Some(init) = init else {
             return run(op);
         };
-        let Output::Floats(mut scores) = run(Op::DecisionFunction)? else {
+        let first = match op {
+            Op::Uncertainty => op,
+            _ => Op::DecisionFunction,
+        };
+        let Output::Floats(mut scores) = run(first)? else {
             unreachable!("raw scores are floats")
         };
+        if matches!(op, Op::Uncertainty) {
+            for ([score, deviation], init) in scores.as_chunks_mut::<2>().0.iter_mut().zip(init) {
+                // The same score added to every bag moves their mean only. An
+                // infinite one makes the deviation NaN, as in interpret.
+                *score += init;
+                if init.is_infinite() {
+                    *deviation = f64::NAN;
+                }
+            }
+            return Ok(Output::Floats(scores));
+        }
         for (score, init) in scores.iter_mut().zip(init) {
             *score += init;
         }
@@ -682,7 +704,7 @@ impl Model {
             (Op::Predict, false) => m
                 .predict_from_scores(&scores)
                 .map(|p| Self::predictions(m, &p)),
-            (Op::DecisionFunction | Op::Explain, _) => Ok(Output::Floats(scores)),
+            (Op::DecisionFunction | Op::Explain | Op::Uncertainty, _) => Ok(Output::Floats(scores)),
         }
         .map_err(|e| e.to_string())
     }
@@ -703,6 +725,7 @@ impl Model {
                 _ => unreachable!("predictions are classes or values"),
             },
             Op::Explain => Output::Floats(Vec::new()),
+            Op::Uncertainty => Output::Floats(repeat_output(&m.predict_with_uncertainty(&[])?, n)?),
         })
     }
 
@@ -721,6 +744,7 @@ impl Model {
             }
             Op::Predict => 1,
             Op::Explain => m.n_terms() * k,
+            Op::Uncertainty => 2,
         }
     }
 
@@ -732,7 +756,7 @@ impl Model {
         let k = m.n_scores();
         let shape: Vec<usize> = match op {
             Op::Predict => vec![n],
-            Op::PredictProba => vec![n, self.width(op)],
+            Op::PredictProba | Op::Uncertainty => vec![n, self.width(op)],
             Op::Explain if k == 1 => vec![n, m.n_terms()],
             Op::Explain => vec![n, m.n_terms(), k],
             _ if self.width(op) == 1 => vec![n],

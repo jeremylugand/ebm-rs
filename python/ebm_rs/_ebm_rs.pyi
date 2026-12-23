@@ -7,7 +7,9 @@ import numpy as np
 from numpy.typing import NDArray
 
 _Stage = Literal["binning", "main_effects", "ranking_pairs", "pairs", "finishing"]
-_Op = Literal["decision_function", "predict_proba", "predict", "explain"]
+_Op = Literal[
+    "decision_function", "predict_proba", "predict", "explain", "predict_with_uncertainty"
+]
 # One column of a batch, as the compiled module expects it.
 _Spec = (
     tuple[Literal["numbers"], NDArray[np.float64]]
