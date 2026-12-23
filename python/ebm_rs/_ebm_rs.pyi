@@ -120,4 +120,5 @@ def train(
     sample_weight: NDArray[np.float64] | None,
     params: dict[str, Any],
     callback: Callable[[_Stage, float, int | None, int | None, float | None], object] | None = None,
+    init_score: NDArray[np.float64] | None = None,
 ) -> Model: ...

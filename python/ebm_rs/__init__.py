@@ -370,24 +370,7 @@ class Ebm:
         rows is checked against ``X`` when scoring."""
         if init_score is None:
             return None
-        k = self._model.n_scores
-        predictions = _model_predictions(init_score, X)
-        if predictions is not None:
-            # Certain predictions (a probability of 0 or 1) are infinite scores.
-            scores = _link_scores(*predictions, self.link)
-        else:
-            scores = np.asarray(_plain_array(init_score), dtype=np.float64)
-            if not np.isfinite(scores).all():
-                raise ValueError("init_score cannot contain missing values or infinities")
-        shape = scores.shape
-        if k == 1:
-            scores = np.atleast_1d(scores.squeeze())  # (n, 1) is (n,), as in interpret
-        elif scores.ndim == 1 and scores.size in (0, k):  # no rows, or one
-            scores = scores.reshape(-1, k)
-        if scores.ndim != (1 if k == 1 else 2) or (k > 1 and scores.shape[1] != k):
-            expected = "(rows,)" if k == 1 else f"(rows, {k})"
-            raise ValueError(f"init_score has shape {shape}, expected {expected}")
-        return _aligned(np.ascontiguousarray(scores)).reshape(-1)
+        return _init_scores(init_score, X, self.link, self._model.n_scores)
 
     def _score(
         self, op: _Op, X: Any, parallel: bool, init: NDArray[np.float64] | None = None
@@ -524,6 +507,28 @@ class Ebm:
                 raise ValueError(f"input has more than one column named {name!r}")
             specs.append(_pandas_column_spec(name, s, kinds[name] == "continuous"))
         return specs
+
+
+def _init_scores(init_score: Any, X: Any, link: str, k: int) -> NDArray[np.float64]:
+    """``init_score``, an array or a fitted model, as one row of ``k`` scores
+    after another."""
+    predictions = _model_predictions(init_score, X)
+    if predictions is not None:
+        # Certain predictions (a probability of 0 or 1) are infinite scores.
+        scores = _link_scores(*predictions, link)
+    else:
+        scores = np.asarray(_plain_array(init_score), dtype=np.float64)
+        if not np.isfinite(scores).all():
+            raise ValueError("init_score cannot contain missing values or infinities")
+    shape = scores.shape
+    if k == 1:
+        scores = np.atleast_1d(scores.squeeze())  # (n, 1) is (n,), as in interpret
+    elif scores.ndim == 1 and scores.size in (0, k):  # no rows, or one
+        scores = scores.reshape(-1, k)
+    if scores.ndim != (1 if k == 1 else 2) or (k > 1 and scores.shape[1] != k):
+        expected = "(rows,)" if k == 1 else f"(rows, {k})"
+        raise ValueError(f"init_score has shape {shape}, expected {expected}")
+    return _aligned(np.ascontiguousarray(scores)).reshape(-1)
 
 
 def _model_predictions(model: Any, X: Any) -> tuple[bool, NDArray[np.float64]] | None:

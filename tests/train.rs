@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ebm::train::{EbmTrainer, Progress, Stage, Target};
+use ebm::train::{EbmTrainer, Progress, RegressionObjective, Stage, Target};
 use ebm::{ClassLabel, Column, Ebm, Error, FeatureKind, Link, Task};
 
 /// A deterministic stream of floats in [0, 1).
@@ -1319,6 +1319,292 @@ fn pairs_with_huge_tables_rank_last() {
 fn trainers_are_unwind_safe() {
     fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
     check::<EbmTrainer>();
+}
+
+const LOG_OBJECTIVES: [RegressionObjective; 3] = [
+    RegressionObjective::Poisson,
+    RegressionObjective::Gamma,
+    RegressionObjective::Tweedie {
+        variance_power: 1.5,
+    },
+];
+
+/// Values equal to their expectation (a count's times the exposure), which
+/// any objective should find.
+#[test]
+fn log_link_objectives_recover_multiplicative_effects() {
+    let data = Synthetic::new(1500, 31);
+    let mut rng = Lcg(32);
+    let offsets: Vec<f64> = (0..1500).map(|_| (0.1 + 0.9 * rng.next()).ln()).collect();
+    let y: Vec<f64> = data.score.iter().map(|s| s.exp()).collect();
+    let exposed: Vec<f64> = y.iter().zip(&offsets).map(|(y, o)| y * o.exp()).collect();
+    for objective in LOG_OBJECTIVES {
+        let trainer = fast(EbmTrainer::regressor())
+            .objective(objective)
+            .outer_bags(2)
+            .interactions(0);
+        let plain = trainer
+            .fit(
+                &["x", "color", "noise"],
+                &data.columns(),
+                Target::Values(&y),
+            )
+            .unwrap();
+        let offset = trainer
+            .fit_from_scores(
+                &["x", "color", "noise"],
+                &data.columns(),
+                Target::Values(&exposed),
+                &vec![1.0; 1500],
+                &offsets,
+            )
+            .unwrap();
+        for model in [plain, offset] {
+            assert_eq!(model.link(), Link::Log);
+            assert_eq!(model.task(), &Task::Regression);
+            let scores = model.decision_function_batch(&data.columns()).unwrap();
+            let error = mean(scores.iter().zip(&data.score).map(|(a, b)| (a - b).abs()));
+            assert!(error < 0.1, "{objective}: {error}");
+        }
+    }
+}
+
+/// The final intercept makes the predictions add up to the targets.
+#[test]
+fn poisson_predictions_add_up() {
+    let data = Synthetic::new(1000, 33);
+    let mut rng = Lcg(34);
+    let y: Vec<f64> = (0..1000).map(|_| (rng.next() * 3.0).floor()).collect();
+    let offsets: Vec<f64> = (0..1000).map(|_| rng.next() * 4.0 - 2.0).collect();
+    let weights: Vec<f64> = (0..1000).map(|_| rng.next()).collect();
+    let model = fast(EbmTrainer::regressor())
+        .objective(RegressionObjective::Poisson)
+        .fit_from_scores(
+            &["x", "color", "noise"],
+            &data.columns(),
+            Target::Values(&y),
+            &weights,
+            &offsets,
+        )
+        .unwrap();
+    let scores = model.decision_function_batch(&data.columns()).unwrap();
+    let predicted: f64 = (0..1000)
+        .map(|r| (scores[r] + offsets[r]).exp() * weights[r])
+        .sum();
+    let total: f64 = (0..1000).map(|r| y[r] * weights[r]).sum();
+    assert!(
+        (predicted / total - 1.0).abs() < 1e-9,
+        "{predicted} {total}"
+    );
+}
+
+/// What the initial scores explain is not learned again, for each kind of
+/// model, and constants added to them only move the intercept.
+#[test]
+fn initial_scores_are_not_learned_again() {
+    let n = 1000;
+    let data = Synthetic::new(n, 35);
+    let names = ["x", "color", "noise"];
+    let spread = |model: &Ebm, class: usize| {
+        let k = model.n_scores();
+        let scores = model.decision_function_batch(&data.columns()).unwrap();
+        let of = |r: usize| scores[r * k + class] - scores[r * k];
+        let score = |r: usize| if k == 1 { scores[r] } else { of(r) };
+        let center = mean((0..n).map(score));
+        mean((0..n).map(|r| (score(r) - center).abs()))
+    };
+
+    let labels = binary_labels(&data, 36);
+    let trainer = fast(EbmTrainer::classifier()).outer_bags(2).interactions(0);
+    let target = Target::Classes(&labels);
+    let alone = trainer.fit(&names, &data.columns(), target).unwrap();
+    let ones = vec![1.0; n];
+    let from = |init: &[f64]| {
+        trainer
+            .fit_from_scores(&names, &data.columns(), target, &ones, init)
+            .unwrap()
+    };
+    let learned = alone.decision_function_batch(&data.columns()).unwrap();
+    let rest = from(&learned);
+    assert!(spread(&rest, 0) < 0.25 * spread(&alone, 0));
+
+    // Three classes, by their scores relative to the first one's.
+    let mut rng = Lcg(37);
+    let labels: Vec<ClassLabel> = data
+        .score
+        .iter()
+        .map(|&s| s + 3.0 * (rng.next() - 0.5))
+        .map(|s| ClassLabel::Int(i64::from(s > -0.5) + i64::from(s > 0.8)))
+        .collect();
+    let alone = trainer
+        .fit(&names, &data.columns(), Target::Classes(&labels))
+        .unwrap();
+    let learned = alone.decision_function_batch(&data.columns()).unwrap();
+    let rest = trainer
+        .fit_from_scores(
+            &names,
+            &data.columns(),
+            Target::Classes(&labels),
+            &ones,
+            &learned,
+        )
+        .unwrap();
+    assert!(spread(&rest, 2) < 0.5 * spread(&alone, 2));
+
+    let trainer = fast(EbmTrainer::regressor()).outer_bags(2);
+    let fit = |init: &[f64]| {
+        trainer
+            .fit_from_scores(
+                &names,
+                &data.columns(),
+                Target::Values(&data.score),
+                &ones,
+                init,
+            )
+            .unwrap()
+    };
+    let rest = fit(&data.score);
+    assert!(spread(&rest, 0) < 1e-9);
+    let (zero, moved) = (fit(&vec![0.0; n]), fit(&vec![2.0; n]));
+    assert!((zero.intercept()[0] - moved.intercept()[0] - 2.0).abs() < 1e-9);
+    let alone = trainer
+        .fit(&names, &data.columns(), Target::Values(&data.score))
+        .unwrap();
+    assert_eq!(
+        zero.to_json_string().unwrap(),
+        alone.to_json_string().unwrap()
+    );
+}
+
+#[test]
+fn objectives_have_interpret_names() {
+    let parse = |text: &str| text.parse::<RegressionObjective>();
+    for objective in LOG_OBJECTIVES
+        .into_iter()
+        .chain([RegressionObjective::default()])
+    {
+        assert_eq!(parse(&objective.to_string()).unwrap(), objective);
+    }
+    let tweedie = |variance_power| RegressionObjective::Tweedie { variance_power };
+    assert_eq!(parse("tweedie_deviance").unwrap(), tweedie(1.5));
+    assert_eq!(
+        parse(" Tweedie_Deviance : variance_power = 1.3 ").unwrap(),
+        tweedie(1.3)
+    );
+    for bad in [
+        "",
+        "poisson",
+        "rmse:x=1",
+        "poisson_deviance:max_delta_step=1",
+        "tweedie_deviance:power=1.5",
+        "tweedie_deviance:variance_power=x",
+        "tweedie_deviance:variance_power",
+    ] {
+        let error = parse(bad).unwrap_err().to_string();
+        assert!(error.contains("unsupported objective"), "{bad}: {error}");
+    }
+}
+
+#[test]
+fn bad_targets_and_initial_scores_are_errors() {
+    let x = [1.0, 2.0, 3.0];
+    let columns = [Column::Numbers(&x)];
+    let labels = [0, 1, 0].map(ClassLabel::Int);
+    let fails = |trainer: EbmTrainer, target: Target<'_>, init: &[f64], expected: &str| {
+        let result = trainer.fit_from_scores(&["x"], &columns, target, &[1.0; 3], init);
+        match result {
+            Err(Error::Training(message)) => {
+                assert!(message.contains(expected), "{message} / {expected}");
+            }
+            other => panic!("{expected}: {other:?}"),
+        }
+    };
+    let with = |objective| EbmTrainer::regressor().objective(objective);
+    let zeros = [0.0; 3];
+    let [poisson, gamma, tweedie] = LOG_OBJECTIVES;
+    for (objective, y, expected) in [
+        (poisson, [1.0, -1.0, 0.0], "must be 0 or more"),
+        (tweedie, [1.0, -1.0, 0.0], "must be 0 or more"),
+        (gamma, [1.0, 1.0, 0.0], "must be positive"),
+    ] {
+        fails(with(objective), Target::Values(&y), &zeros, expected);
+    }
+    for variance_power in [1.0, 2.0, 0.0, f64::NAN] {
+        let trainer = with(RegressionObjective::Tweedie { variance_power });
+        fails(trainer, Target::Values(&x), &zeros, "variance_power");
+    }
+    let classifier = EbmTrainer::classifier();
+    let target = Target::Classes(&labels);
+    fails(
+        classifier.clone().objective(poisson),
+        target,
+        &zeros,
+        "can't have",
+    );
+    fails(classifier, target, &[0.0; 6], "6 initial scores for 3 rows");
+    let regressor = EbmTrainer::regressor();
+    for bad in [f64::NAN, f64::INFINITY] {
+        let target = Target::Values(&x);
+        fails(
+            regressor.clone(),
+            target,
+            &[0.0, bad, 0.0],
+            "initial scores",
+        );
+    }
+    fails(
+        regressor.clone(),
+        Target::Values(&x),
+        &[0.0; 2],
+        "2 initial",
+    );
+    fails(
+        regressor,
+        Target::Values(&x),
+        &[1e200, 0.0, 0.0],
+        "too large",
+    );
+}
+
+/// Few claims or none, far apart targets and far off offsets: the scores stay
+/// finite, and the predictions close to the targets.
+#[test]
+fn extreme_counts_and_amounts_train() {
+    let n = 400;
+    let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let columns = [Column::Numbers(&x)];
+    let trainer = fast(EbmTrainer::regressor()).max_rounds(2000);
+    let fit = |objective, y: &[f64], init: &[f64]| {
+        let model = trainer
+            .clone()
+            .objective(objective)
+            .fit_from_scores(&["x"], &columns, Target::Values(y), &vec![1.0; n], init)
+            .unwrap();
+        let scores = model.decision_function_batch(&columns).unwrap();
+        let rows = scores.iter().zip(init);
+        rows.map(|(s, o)| (s + o).exp()).collect::<Vec<f64>>()
+    };
+    let zeros = vec![0.0; n];
+    let [poisson, gamma, tweedie] = LOG_OBJECTIVES;
+    // No claim at all, then a single one: bags may train without any.
+    for objective in [poisson, tweedie] {
+        assert!(fit(objective, &zeros, &zeros).iter().all(|&p| p < 1e-12));
+    }
+    let mut one = zeros.clone();
+    one[7] = 1.0;
+    let total: f64 = fit(poisson, &one, &zeros).iter().sum();
+    assert!((total - 1.0).abs() < 1e-6, "{total}");
+    // Two levels a million times apart, where a Newton step from their mean
+    // is a million times too long (interpret predicts 500 everywhere).
+    let y: Vec<f64> = (0..n).map(|i| if i < 200 { 1e-3 } else { 1e3 }).collect();
+    for objective in [poisson, gamma, tweedie] {
+        let p = fit(objective, &y, &zeros);
+        assert!((p[300] / 1e3).ln().abs() < 0.25, "{objective}: {}", p[300]);
+    }
+    // Offsets that overflow on their own.
+    let far = vec![1000.0; n];
+    let total: f64 = fit(poisson, &one, &far).iter().sum();
+    assert!((total - 1.0).abs() < 1e-6, "{total}");
 }
 
 #[test]

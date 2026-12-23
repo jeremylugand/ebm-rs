@@ -3,14 +3,15 @@
 //! large log odds behind.
 //!
 //! Every `Column` type, NaN, infinite and huge values, missing flags, codes
-//! out of range, sample weights (zero, huge, negative, NaN), every kind of target
+//! out of range, sample weights (zero, huge, negative, NaN), initial scores, every
+//! objective, every kind of target
 //! and label, and a target of the wrong length. Data, rounds and bags stay
 //! small, so that an input trains in milliseconds.
 
 #![no_main]
 
 use arbitrary::Arbitrary;
-use ebm::train::{EbmTrainer, Target};
+use ebm::train::{EbmTrainer, RegressionObjective, Target};
 use ebm::{ClassLabel, Column, Error, FeatureKind, Value};
 use ebm_fuzz::{assert_same, batch, check_loaded_model};
 use libfuzzer_sys::fuzz_target;
@@ -84,6 +85,15 @@ enum Weight {
     Any(Float),
 }
 
+#[derive(Debug, Clone, Copy, Arbitrary)]
+enum Objective {
+    Default,
+    Poisson,
+    Gamma,
+    /// A variance power of 1 to 2, in 64ths.
+    Tweedie(u8),
+}
+
 #[derive(Debug, Arbitrary)]
 struct Settings {
     outer_bags: u8,
@@ -111,6 +121,8 @@ struct Input {
     features: Vec<Feature>,
     target: TargetSpec,
     weights: Option<Vec<Weight>>,
+    init_scores: Option<Vec<Float>>,
+    objective: Objective,
     /// Drop the target's last row, which must be an error.
     short_target: bool,
     regressor: bool,
@@ -272,7 +284,15 @@ fuzz_target!(|input: Input| {
         OwnedTarget::Values(y) => Target::Values(y),
         OwnedTarget::Classes(y) => Target::Classes(y),
     };
-    let trainer = trainer(&input.settings, input.regressor, &kinds);
+    let objective = match input.objective {
+        Objective::Default => RegressionObjective::SquaredError,
+        Objective::Poisson => RegressionObjective::Poisson,
+        Objective::Gamma => RegressionObjective::Gamma,
+        Objective::Tweedie(p) => RegressionObjective::Tweedie {
+            variance_power: 1.0 + f64::from(p % 65) / 64.0,
+        },
+    };
+    let trainer = trainer(&input.settings, input.regressor, &kinds).objective(objective);
     let weights = input.weights.as_ref().map(|w| {
         fill(w, n, 1.0, |w| match w {
             Weight::One => 1.0,
@@ -280,9 +300,25 @@ fuzz_target!(|input: Input| {
             Weight::Any(f) => float(f),
         })
     });
-    let fitted = match &weights {
-        None => trainer.fit(names, &columns, y),
-        Some(w) => trainer.fit_weighted(names, &columns, y, w),
+    // As many scores per row as there are classes.
+    let k = match &y {
+        Target::Classes(y) => {
+            let mut classes: Vec<String> = y.iter().map(|c| format!("{c:?}")).collect();
+            classes.sort();
+            classes.dedup();
+            if classes.len() > 2 { classes.len() } else { 1 }
+        }
+        _ => 1,
+    };
+    let init = input.init_scores.as_ref().map(|s| fill(s, n * k, 0.0, float));
+    let fitted = match (&weights, &init) {
+        (None, None) => trainer.fit(names, &columns, y),
+        (Some(w), None) => trainer.fit_weighted(names, &columns, y, w),
+        (w, Some(init)) => {
+            let ones = vec![1.0; n];
+            let w = w.as_ref().unwrap_or(&ones);
+            trainer.fit_from_scores(names, &columns, y, w, init)
+        }
     };
     let model = match fitted {
         Ok(model) => model,
@@ -292,7 +328,7 @@ fuzz_target!(|input: Input| {
         Err(e) => panic!("training failed with {e:?}"),
     };
 
-    let max = if input.regressor { f64::MAX } else { MAX_LOG_ODDS };
+    let max = if input.regressor || init.is_some() { f64::MAX } else { MAX_LOG_ODDS };
     let finite = |xs: &[f64], what: &str| {
         assert!(xs.iter().all(|x| x.abs() <= max), "{what}: {xs:?}");
     };

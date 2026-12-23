@@ -84,9 +84,9 @@ clf.ebm_  # the trained model, as an Ebm
   0.9289 against 0.9288). The models are not identical to `interpret`'s: the two use
   different random numbers, among other details.
 - **As fast or faster:** 1.2× to 3.2× faster on those datasets with the default settings.
-- **Not complete:** regression (squared error), binary and multiclass classification,
-  with pairs of features. No monotone constraints, ordinal features or other objectives
-  yet, and the API may still change.
+- **Not complete:** regression (squared error, Poisson, Gamma and Tweedie, with offsets),
+  binary and multiclass classification, with pairs of features. No monotone constraints,
+  ordinal features or other objectives yet, and the API may still change.
 
 See the [training guide](python/README.md#training-experimental) for the settings and
 limits, [Training from Rust](#training-from-rust-experimental), and
@@ -259,6 +259,10 @@ let model = EbmTrainer::classifier()
     .fit(&["age", "color", "visits"], &columns, Target::Classes(&labels))?;
 let proba = model.predict_proba_batch(&columns)?;
 ```
+
+For counts, frequencies and costs, a regressor takes another objective than squared error
+(`EbmTrainer::objective`), and `fit_from_scores` takes an offset for each row, such as the
+log of the exposure.
 
 Bags are trained in parallel with the `parallel` feature. To stop a training from another
 thread, give the trainer a flag with `cancel_flag`. To show how far it is, in a terminal or
