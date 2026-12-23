@@ -27,7 +27,9 @@ initial scores. Uncertainties are available. Training learns frequencies and cos
 - Python: bin rows once with `Ebm.bin_rows(X)`, then give the resulting `Binned` in
   place of `X` to score them as many times as needed, after editing the model for
   example. `Ebm.term_contributions(term, X)` gives one term's contributions.
-- Rust: `Ebm::explain_binned`, every term's contribution to binned rows.
+- Rust: `Ebm::explain_binned`, every term's contribution to binned rows, and
+  `Ebm::bin_arrow_batches` (feature `arrow`), which bins many record batches into
+  one `Binned`, several at a time.
 - Python: `decision_function`, `predict_proba` and `predict` take `init_score`, as
   in `interpret`: an array of scores to start from, or a fitted model (an `Ebm` or
   a scikit-learn estimator). A model trained with one needs it to predict. The
@@ -48,9 +50,17 @@ initial scores. Uncertainties are available. Training learns frequencies and cos
 - Multiclass models use threads from fewer rows, since each class adds work: with
   100 classes and 10 terms, `predict_proba` of 2,000 rows takes 0.38 ms instead of
   1.0 ms. Scoring binned rows follows the same rule.
+- **Breaking (Python):** Arrow and polars tables without a column the model reads
+  raise `KeyError`, as pandas tables and dicts do, instead of `ValueError`. Rows
+  given as a mapping other than a dict now say which feature is missing.
 
 ### Fixed
 
+- Features that no term reads (after `remove_terms` in `interpret`, for example)
+  are no longer required in inputs matched by name: pandas, Arrow and polars
+  tables, dicts, and rows as dicts. Their values are no longer read either, so
+  they can be of any type. In Rust, `with_arrow_columns` gives the new
+  `Column::Missing` in their place, and `FeatureRef::is_used` tells which they are.
 - Rust: a model refuses `Binned` rows (`Error::BinnedMismatch`) binned with other
   cuts or categories. With the same numbers of bins, it accepted them and gave
   wrong scores.

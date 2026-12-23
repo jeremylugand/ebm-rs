@@ -173,8 +173,9 @@ let scores = model.decision_function_binned(&binned)?;   // no binning again
 A model with other cuts or categories refuses the binned rows
 (`Error::BinnedMismatch`), since its bins stand for other values.
 
-Rows that arrive in batches (Arrow record batches, Parquet row groups) fill one `Binned`
-without first gathering the raw columns:
+Arrow record batches are binned together with `model.bin_arrow_batches(&batches)` (feature
+`arrow`), on every core even when they are small. Rows that arrive in batches fill one
+`Binned` without first gathering the raw columns:
 
 ```rust
 let mut binned = model.new_binned(n_rows)?;

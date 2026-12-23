@@ -62,6 +62,9 @@ pub enum Column<'a> {
         /// The distinct values the codes refer to.
         categories: &'a [Value<'a>],
     },
+    /// This many missing values: for a feature there is no data for, or that
+    /// no term reads (see [`FeatureRef::is_used`](crate::FeatureRef::is_used)).
+    Missing(usize),
 }
 
 impl Column<'_> {
@@ -73,6 +76,7 @@ impl Column<'_> {
             Column::Integers { values, .. } => values.len(),
             Column::Values(v) => v.len(),
             Column::Codes { codes, .. } => codes.len(),
+            Column::Missing(n) => *n,
         }
     }
 
@@ -192,6 +196,7 @@ fn bin_column(
 ) {
     let end = start + out.len();
     match (binning, col) {
+        (_, Column::Missing(_)) => out.fill(0),
         (b, Column::Codes { codes, .. }) => {
             let unknown = (b.n_bins() - 1) as u32;
             for (o, &c) in out.iter_mut().zip(&codes[start..end]) {

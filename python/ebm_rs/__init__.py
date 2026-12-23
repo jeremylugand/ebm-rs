@@ -62,6 +62,7 @@ _Spec = (
     | tuple[Literal["integers"], NDArray[np.int64], NDArray[np.bool_] | None]
     | tuple[Literal["codes"], NDArray[np.int32], list[Any]]
     | tuple[Literal["values"], list[Any]]
+    | tuple[Literal["missing"], int]
 )
 
 
@@ -77,7 +78,8 @@ class Ebm:
     * a 2-D numpy array or nested list (columns in the model's feature order),
     * a dict mapping feature names to 1-D arrays.
 
-    Extra columns are ignored. Batch scoring releases the GIL and, with
+    Extra columns are ignored, and columns matched by name are only needed for
+    the features some term reads. Batch scoring releases the GIL and, with
     ``parallel=True`` (the default), uses every core for large batches.
     """
 
@@ -392,14 +394,17 @@ class Ebm:
                 op, self._numpy_specs(X, parallel), parallel, len(X), init
             )
         if isinstance(X, Mapping):
-            specs = self._mapping_specs(X)
-            if specs:
+            columns = self._mapping_specs(X)
+            if any(columns):
+                n_rows = max(_n_rows(spec) for spec in columns if spec)
+                specs = [spec or ("missing", n_rows) for spec in columns]
                 return self._model.score_columns(op, specs, parallel, init=init)
-            # With no model features, the first column still gives the batch size.
+            # When no term reads a feature, the first column still gives the batch size.
             column = next(iter(X.values()), ())
             if isinstance(column, (str, bytes, bytearray)):
                 raise TypeError("expected a 1-D array of values for a column")
             n_rows = len(column) if isinstance(column, Sized) else sum(1 for _ in column)
+            specs = [("missing", n_rows) for _ in columns]
             return self._model.score_columns(op, specs, parallel, n_rows, init)
         if isinstance(X, (list, tuple)):
             # Value by value, as single rows: numpy would infer one type for all.
@@ -453,12 +458,16 @@ class Ebm:
             )
         if X.shape[1] != n:
             raise ValueError(f"X has {X.shape[1]} columns but the model has {n} features")
-        return _matrix_specs(X, parallel)
+        return _matrix_specs(X, parallel, self._model.used_features)
 
-    def _mapping_specs(self, X: Mapping[str, Any]) -> list[_Spec]:
-        specs: list[_Spec] = []
+    def _mapping_specs(self, X: Mapping[str, Any]) -> list[_Spec | None]:
+        """One spec per feature, or ``None`` for those no term reads."""
+        specs: list[_Spec | None] = []
         keys: dict[str, Any] | None = None
-        for name in self.feature_names:
+        for name, used in zip(self.feature_names, self._model.used_features, strict=True):
+            if not used:
+                specs.append(None)
+                continue
             if name in X:
                 col = X[name]
             else:  # keys that aren't text go by their text, as when training
@@ -474,7 +483,8 @@ class Ebm:
 
         specs: list[_Spec] = []
         kinds = dict(zip(self.feature_names, self.feature_types, strict=True))
-        if not all(name in df.columns for name in self.feature_names):
+        used = dict(zip(self.feature_names, self._model.used_features, strict=True))
+        if not all(name in df.columns for name in self.feature_names if used[name]):
             # Names that aren't text (the numbers of pd.DataFrame(array)) go
             # by their text, as interpret reads them.
             names = [str(c) for c in df.columns]
@@ -487,6 +497,9 @@ class Ebm:
                 names = self.feature_names
             df = df.set_axis(names, axis=1)
         for name in self.feature_names:
+            if not used[name]:
+                specs.append(("missing", len(df)))
+                continue
             if name not in df.columns:
                 raise KeyError(f"input has no column named {name!r}")
             s = df[name]
@@ -698,8 +711,15 @@ def _plain_array(X: Any) -> Any:
     return X
 
 
-def _matrix_specs(X: np.ndarray, parallel: bool = True) -> list[_Spec]:
-    """The columns of a 2-D array. ``parallel`` only affects speed."""
+def _n_rows(spec: _Spec) -> int:
+    return spec[1] if spec[0] == "missing" else len(spec[1])
+
+
+def _matrix_specs(
+    X: np.ndarray, parallel: bool = True, used: list[bool] | None = None
+) -> list[_Spec]:
+    """The columns of a 2-D array. Those that aren't ``used`` may be left out.
+    ``parallel`` only affects speed."""
     columns = range(X.shape[1])
     if X.dtype.kind in "iu":
         return [_integer_spec(X[:, j]) for j in columns]
@@ -712,7 +732,10 @@ def _matrix_specs(X: np.ndarray, parallel: bool = True) -> list[_Spec]:
             return [("numbers", column) for column in columns_first]
         Xf = _aligned(np.asfortranarray(X, dtype=np.float64))
         return [("numbers", Xf[:, j]) for j in columns]
-    return [("values", X[:, j].tolist()) for j in columns]
+    return [
+        ("values", X[:, j].tolist()) if used is None or used[j] else ("missing", len(X))
+        for j in columns
+    ]
 
 
 def _mapping_column_spec(name: str, col: Any) -> _Spec:

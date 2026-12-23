@@ -16,6 +16,7 @@ _Spec = (
     | tuple[Literal["integers"], NDArray[np.int64], NDArray[np.bool_] | None]
     | tuple[Literal["codes"], NDArray[np.int32], list[Any]]
     | tuple[Literal["values"], list[Any]]
+    | tuple[Literal["missing"], int]
 )
 
 class Binned:
@@ -39,6 +40,8 @@ class Model:
     def feature_names(self) -> list[str]: ...
     @property
     def feature_types(self) -> list[str]: ...
+    @property
+    def used_features(self) -> list[bool]: ...
     @property
     def term_names(self) -> list[str]: ...
     @property

@@ -41,6 +41,15 @@ fn value_error(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
+/// A scoring error: `KeyError` for a column that isn't there, as for a missing
+/// key of a dict, else `ValueError`. Doesn't need the GIL.
+fn ebm_error(e: ebm::Error) -> PyErr {
+    match e {
+        ebm::Error::MissingColumn(_) => PyKeyError::new_err(e.to_string()),
+        e => value_error(e),
+    }
+}
+
 /// Run `f`, which uses rayon if `parallel`, on a thread pool of this very
 /// process; if not, on this thread.
 ///
@@ -366,6 +375,11 @@ fn read_value<'a>(obj: &'a Bound<'_, PyAny>, categorical: bool) -> PyResult<Read
     Ok(Read::Text(obj.str()?.to_str()?.to_owned()))
 }
 
+/// A row's mapping lacks a feature some term reads.
+fn no_value(feature: &str) -> PyErr {
+    PyKeyError::new_err(format!("row has no value for feature '{feature}'"))
+}
+
 /// Whether feature `j` of `m` is nominal or ordinal.
 fn categorical(m: &Ebm, j: usize) -> bool {
     m.feature_kind(j)
@@ -452,6 +466,9 @@ struct Model {
     inner: RwLock<Arc<Ebm>>,
     /// Reused Python keys for single-row dictionary lookups.
     feature_keys: Vec<Py<PyString>>,
+    /// Per feature: whether some term reads it. The values of the others are
+    /// neither needed nor read. Edits don't change it.
+    used: Vec<bool>,
     /// Class labels as Python objects (empty for regression).
     classes: Vec<Py<PyAny>>,
     /// Whether what scoring doesn't need was kept when loading.
@@ -512,18 +529,17 @@ impl Model {
         let n = columns.first().map_or(n_rows, Column::len);
         let m = self.ebm();
         let init = init_values(init, &m, n)?;
-        let run = |op| Self::run(&m, op, &columns, parallel, n).map_err(|e| e.to_string());
-        let out = py
-            .detach(|| {
-                with_threads(parallel, || {
-                    Self::run_with_init(&m, op, init, parallel, run)
-                })
+        let run = |op| Self::run(&m, op, &columns, parallel, n).map_err(ebm_error);
+        let out = py.detach(|| {
+            with_threads(parallel, || {
+                Self::run_with_init(&m, op, init, parallel, run)
             })
-            .map_err(value_error)?;
+        })?;
         self.to_numpy(py, op, out, n)
     }
 
     fn new(py: Python<'_>, ebm: Ebm, keep_all_fields: bool) -> PyResult<Self> {
+        let used = ebm.features().map(|f| f.is_used()).collect();
         let feature_keys = ebm
             .feature_names()
             .map(|name| PyString::new(py, name).unbind())
@@ -539,24 +555,27 @@ impl Model {
         Ok(Model {
             inner: RwLock::new(Arc::new(ebm)),
             feature_keys,
+            used,
             classes,
             keep_all_fields,
         })
     }
 
-    /// The row's values in feature order, from a mapping or a sequence.
+    /// The row's values in feature order, from a mapping (`None` for features
+    /// no term reads) or a sequence.
     fn row<'py>(&self, m: &Ebm, row: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let n = m.n_features();
         if let Ok(d) = row.cast::<PyDict>() {
             let mut items = Vec::with_capacity(n);
-            for key in &self.feature_keys {
+            for (key, &used) in self.feature_keys.iter().zip(&self.used) {
+                if !used {
+                    items.push(row.py().None().into_bound(row.py()));
+                    continue;
+                }
                 let key = key.bind(row.py());
-                let value = d.get_item(key)?.ok_or_else(|| {
-                    PyKeyError::new_err(format!(
-                        "row has no value for feature '{}'",
-                        key.to_string_lossy()
-                    ))
-                })?;
+                let value = d
+                    .get_item(key)?
+                    .ok_or_else(|| no_value(&key.to_string_lossy()))?;
                 items.push(value);
             }
             return Ok(items);
@@ -581,7 +600,20 @@ impl Model {
         if let Ok(mapping) = row.cast::<PyMapping>() {
             return m
                 .feature_names()
-                .map(|name| mapping.get_item(name))
+                .zip(&self.used)
+                .map(|(name, &used)| {
+                    if used {
+                        mapping.get_item(name).map_err(|e| {
+                            if e.is_instance_of::<PyKeyError>(row.py()) {
+                                no_value(name)
+                            } else {
+                                e
+                            }
+                        })
+                    } else {
+                        Ok(row.py().None().into_bound(row.py()))
+                    }
+                })
                 .collect();
         }
         if row.is_instance_of::<PyString>() || row.is_instance_of::<PyBytes>() {
@@ -614,6 +646,10 @@ impl Model {
         let mut values = Vec::with_capacity(items.len());
         let mut owned_text = Vec::new();
         for (j, item) in items.iter().enumerate() {
+            if !self.used[j] {
+                values.push(Value::Missing);
+                continue;
+            }
             let value = match read_value(item, categorical(m, j))? {
                 Read::Value(value) => value,
                 Read::Text(text) => {
@@ -703,8 +739,8 @@ impl Model {
         op: Op,
         init: Option<&[f64]>,
         parallel: bool,
-        run: impl FnOnce(Op) -> Result<Output, String>,
-    ) -> Result<Output, String> {
+        run: impl FnOnce(Op) -> PyResult<Output>,
+    ) -> PyResult<Output> {
         let Some(init) = init else {
             return run(op);
         };
@@ -729,21 +765,23 @@ impl Model {
         for (score, init) in scores.iter_mut().zip(init) {
             *score += init;
         }
-        Self::from_scores(m, op, scores, parallel).map_err(|e| e.to_string())
+        Self::from_scores(m, op, scores, parallel).map_err(ebm_error)
     }
 
     /// Compute `op` from binned rows; called without the GIL.
-    fn run_binned(m: &Ebm, op: Op, binned: &Binned, parallel: bool) -> Result<Output, String> {
+    fn run_binned(m: &Ebm, op: Op, binned: &Binned, parallel: bool) -> PyResult<Output> {
         match op {
             Op::DecisionFunction | Op::PredictProba | Op::Predict => m
                 .decision_function_binned_with(binned, parallel)
                 .and_then(|scores| Self::from_scores(m, op, scores, parallel)),
             Op::Explain => m.explain_binned_with(binned, parallel).map(Output::Floats),
             Op::Uncertainty | Op::Bin => {
-                return Err("this method needs the rows themselves, not binned ones".into());
+                return Err(PyTypeError::new_err(
+                    "this method needs the rows themselves, not binned ones",
+                ));
             }
         }
-        .map_err(|e| e.to_string())
+        .map_err(ebm_error)
     }
 
     /// Raw scores turned into what `op` gives.
@@ -855,6 +893,7 @@ fn prepared_columns<'a>(
         .iter()
         .zip(values)
         .map(|(p, values)| match p {
+            Prepared::Missing(n) => Column::Missing(*n),
             Prepared::Numbers(v) => Column::Numbers(v),
             Prepared::Integers(v, missing) => Column::Integers {
                 values: v,
@@ -886,6 +925,7 @@ fn prepare<'a>(
         .map(|(j, s)| {
             let categorical = categorical(j);
             Ok(match s {
+                Spec::Missing(n) => Prepared::Missing(*n),
                 Spec::Numbers(a) => Prepared::Numbers(a.as_slice().map_err(value_error)?),
                 Spec::Integers(a, mask) => Prepared::Integers(
                     a.as_slice().map_err(value_error)?,
@@ -907,6 +947,8 @@ fn prepare<'a>(
 
 /// A column borrowed as plain Rust data, so scoring can run without the GIL.
 enum Prepared<'a> {
+    /// A feature no term reads: this many rows.
+    Missing(usize),
     Numbers(&'a [f64]),
     Integers(&'a [i64], Option<&'a [bool]>),
     Codes(&'a [i32], Vec<Read<'a>>),
@@ -969,6 +1011,8 @@ fn object_column<'a>(
 
 /// A column spec from the Python layer, before borrowing it as a `Column`.
 enum Spec<'py> {
+    /// A feature no term reads: this many rows.
+    Missing(usize),
     Numbers(PyReadonlyArray1<'py, f64>),
     /// Values, and optional missing flags.
     Integers(
@@ -983,6 +1027,7 @@ fn parse_spec<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Spec<'py>> {
     if let Ok(t) = obj.cast::<PyTuple>() {
         let kind: String = t.get_item(0)?.extract()?;
         return match kind.as_str() {
+            "missing" => Ok(Spec::Missing(t.get_item(1)?.extract()?)),
             "numbers" => Ok(Spec::Numbers(t.get_item(1)?.extract()?)),
             "integers" => {
                 let mask = t.get_item(2)?;
@@ -1023,53 +1068,24 @@ fn by_position(m: &Ebm, batch: &RecordBatch) -> bool {
 }
 
 /// `batch` with its columns named after the model's features.
-fn with_names(m: &Ebm, batch: RecordBatch) -> Result<RecordBatch, String> {
+fn with_names(m: &Ebm, batch: RecordBatch) -> PyResult<RecordBatch> {
     let mut schema = batch.schema_ref().as_ref().clone();
     let fields = schema.fields.iter().zip(m.feature_names());
     schema.fields = fields
         .map(|(field, name)| Arc::new(field.as_ref().clone().with_name(name)))
         .collect();
-    RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).map_err(|e| e.to_string())
+    RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).map_err(value_error)
 }
 
 /// Score one record batch, with feature columns matched by name.
-fn score_record_batch(
-    m: &Ebm,
-    op: Op,
-    batch: &RecordBatch,
-    parallel: bool,
-) -> Result<Output, String> {
+fn score_record_batch(m: &Ebm, op: Op, batch: &RecordBatch, parallel: bool) -> PyResult<Output> {
     let run = |columns: &[Column<'_>]| Model::run(m, op, columns, parallel, batch.num_rows());
     if parallel {
         m.with_arrow_columns_par(batch, run)
     } else {
         m.with_arrow_columns(batch, run)
     }
-    .map_err(|e| e.to_string())
-}
-
-/// Bin record batches of `n_rows` rows in all, one after another.
-fn bin_record_batches(
-    m: &Ebm,
-    batches: &[RecordBatch],
-    n_rows: usize,
-    parallel: bool,
-) -> Result<Binned, String> {
-    let mut binned = m.new_binned(n_rows).map_err(|e| e.to_string())?;
-    let mut first_row = 0;
-    for batch in batches {
-        let bin = |columns: &[Column<'_>]| {
-            m.bin_columns_into_with(&mut binned, first_row, columns, parallel)
-        };
-        if parallel {
-            m.with_arrow_columns_par(batch, bin)
-        } else {
-            m.with_arrow_columns(batch, bin)
-        }
-        .map_err(|e| e.to_string())?;
-        first_row += batch.num_rows();
-    }
-    Ok(binned)
+    .map_err(ebm_error)
 }
 
 #[pymethods]
@@ -1131,6 +1147,7 @@ impl Model {
         Model {
             inner: RwLock::new(self.ebm()),
             feature_keys: self.feature_keys.iter().map(|k| k.clone_ref(py)).collect(),
+            used: self.used.clone(),
             classes: self.classes.iter().map(|c| c.clone_ref(py)).collect(),
             keep_all_fields: self.keep_all_fields,
         }
@@ -1157,6 +1174,12 @@ impl Model {
                 FeatureKind::Ordinal => "ordinal",
             })
             .collect()
+    }
+
+    /// Per feature: whether some term reads it.
+    #[getter]
+    fn used_features(&self) -> Vec<bool> {
+        self.used.clone()
     }
 
     #[getter]
@@ -1362,7 +1385,8 @@ impl Model {
 
     /// Score a batch given as one column spec per feature, in feature order:
     /// `("numbers", float64 array)`, `("integers", int64 array, bool mask or
-    /// None)`, `("codes", int32 array, [categories])` or `("values", [python values])`.
+    /// None)`, `("codes", int32 array, [categories])`, `("values", [python values])`
+    /// or, for a feature no term reads, `("missing", number of rows)`.
     #[pyo3(signature = (op, specs, parallel = true, n_rows = 0, init = None))]
     fn score_columns(
         &self,
@@ -1438,7 +1462,13 @@ impl Model {
         let prepared = columns
             .iter()
             .enumerate()
-            .map(|(j, c)| object_column(c, categorical(&m, j)).map(Prepared::Objects))
+            .map(|(j, c)| {
+                if self.used[j] {
+                    object_column(c, categorical(&m, j)).map(Prepared::Objects)
+                } else {
+                    Ok(Prepared::Missing(n_rows))
+                }
+            })
             .collect::<PyResult<Vec<_>>>()?;
         self.score_prepared(py, op, &prepared, parallel, n_rows, init.as_ref())
     }
@@ -1470,7 +1500,8 @@ impl Model {
                     .collect::<Result<_, _>>()?;
             }
             if matches!(op, Op::Bin) {
-                return bin_record_batches(&m, &batches, n, parallel).map(Output::Binned);
+                let binned = m.bin_arrow_batches_with(&batches, parallel);
+                return binned.map(Output::Binned).map_err(ebm_error);
             }
             let score = |batch| score_record_batch(&m, op, batch, parallel);
             // Batches too small to be split are spread over the threads;
@@ -1493,19 +1524,17 @@ impl Model {
             }
             let is_classes =
                 matches!(op, Op::Predict) && matches!(m.task(), Task::Classification { .. });
-            Ok::<_, String>(if is_classes {
+            Ok::<_, PyErr>(if is_classes {
                 Output::Classes(classes)
             } else {
                 Output::Floats(floats)
             })
         };
-        let out = py
-            .detach(|| {
-                with_threads(parallel, || {
-                    Self::run_with_init(&m, op, init, parallel, score_batches)
-                })
+        let out = py.detach(|| {
+            with_threads(parallel, || {
+                Self::run_with_init(&m, op, init, parallel, score_batches)
             })
-            .map_err(PyValueError::new_err)?;
+        })?;
         self.to_numpy(py, op, out, n)
     }
 
@@ -1546,13 +1575,11 @@ impl Model {
         let m = self.ebm();
         let init = init_values(init.as_ref(), &m, n)?;
         let run = |op| Self::run_binned(&m, op, binned, parallel);
-        let out = py
-            .detach(|| {
-                with_threads(parallel, || {
-                    Self::run_with_init(&m, op, init, parallel, run)
-                })
+        let out = py.detach(|| {
+            with_threads(parallel, || {
+                Self::run_with_init(&m, op, init, parallel, run)
             })
-            .map_err(PyValueError::new_err)?;
+        })?;
         self.to_numpy(py, op, out, n)
     }
 
