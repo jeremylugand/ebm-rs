@@ -457,3 +457,99 @@ def _converted(convert: Any, frame: Any) -> Any:
         return convert(frame)
     except (TypeError, ValueError, OverflowError, NotImplementedError):
         return None
+
+
+def _layouts(X: np.ndarray) -> dict[str, np.ndarray]:
+    """The same matrix laid out in memory in every way numpy can."""
+    n, k = X.shape
+    wide = np.zeros((2 * n, 2 * k), X.dtype)
+    wide[::2, :k] = X
+    spread = np.zeros((n, 2 * k), X.dtype)
+    spread[:, ::2] = X
+    unaligned = np.ndarray(X.shape, X.dtype, bytearray(X.nbytes + 1), offset=1)
+    unaligned[:] = X
+    read_only = X.copy(order="C")
+    read_only.flags.writeable = False
+    return {
+        "C": X.copy(order="C"),
+        "F": X.copy(order="F"),
+        "some rows and columns of a larger one": wide[::2, :k],
+        "values apart": spread[:, ::2],
+        "rows reversed": X[::-1].copy(order="C")[::-1],
+        "columns reversed": X[:, ::-1].copy(order="C")[:, ::-1],
+        "unaligned": unaligned,
+        "read-only": read_only,
+        "other byte order": X.astype(X.dtype.newbyteorder()),
+    }
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("n_rows", [0, 1, 31, 513, 20_000])
+def test_matrix_layout_does_not_change_scores(n_rows: int, dtype: type) -> None:
+    """20,000 rows are transposed on several threads, the others on one."""
+    model = ebm_rs.Ebm.load(FIXTURES / "breast_cancer.model.json")
+    k = len(model.feature_names)
+    rng = np.random.default_rng(0)
+    X: np.ndarray = (rng.lognormal(size=(n_rows, k)) * rng.choice([0.01, 1, 100], k)).astype(dtype)
+    X[rng.random(X.shape) < 0.05] = np.nan
+    columns = {name: X[:, j].astype(np.float64) for j, name in enumerate(model.feature_names)}
+    want = model.explain(columns, parallel=False)
+    for name, x in _layouts(X).items():
+        np.testing.assert_array_equal(x, X, err_msg=name)
+        for parallel in (True, False):
+            got = model.explain(x, parallel=parallel)
+            np.testing.assert_array_equal(got, want, err_msg=f"{name}, parallel={parallel}")
+
+
+def test_transpose_into_checks_its_arrays() -> None:
+    from ebm_rs._ebm_rs import transpose_into
+
+    x = np.arange(6.0).reshape(2, 3)
+    out = np.zeros((3, 2))
+    transpose_into(x, out)
+    np.testing.assert_array_equal(out, x.T)
+    for bad_x, bad_out in [(x, np.zeros((2, 3))), (x[:, ::2], np.zeros((2, 2)))]:
+        with pytest.raises(ValueError, match="contiguous rows"):
+            transpose_into(bad_x, bad_out)
+
+
+@pytest.mark.parametrize("op", ["decision_function", "predict_proba", "predict", "explain"])
+@pytest.mark.parametrize("name", ["binary", "multiclass", "regression"])
+def test_small_arrow_batches_keep_their_order(name: str, op: str) -> None:
+    """Many small batches are scored on several threads, one batch per task."""
+    pa = pytest.importorskip("pyarrow")
+    model = ebm_rs.Ebm.load(FIXTURES / f"{name}.model.json")
+    if op == "predict_proba" and model.classes is None:
+        return
+    rng = np.random.default_rng(0)
+    n = 20_000
+    columns = {}
+    for feature, kind, levels in zip(
+        model.feature_names, model.feature_types, model.bins, strict=True
+    ):
+        if kind == "continuous":
+            columns[feature] = pa.array(rng.choice(np.append(levels[0], np.nan), n))
+        else:
+            columns[feature] = pa.array(rng.choice([*levels[0], "never seen"], n).tolist())
+    table = pa.table(columns)
+    score = getattr(model, op)
+    want = score(table, parallel=False)
+    for size in (n, 5_000, 97):
+        batches = table.to_batches(max_chunksize=size)
+        batches.insert(1, batches[0].slice(0, 0))  # an empty one changes nothing
+        chunked = pa.Table.from_batches(batches)
+        for parallel in (True, False):
+            np.testing.assert_array_equal(score(chunked, parallel=parallel), want)
+
+
+def test_the_first_bad_arrow_batch_is_reported() -> None:
+    pa = pytest.importorskip("pyarrow")
+    model = ebm_rs.Ebm.load(FIXTURES / "breast_cancer.model.json")
+    n = 20_000
+    first, *others = model.feature_names
+    text = pa.array([b"1"] * 5_000 + ["é".encode()] + [b"1"] * (n - 5_001))
+    table = pa.table({first: text, **{f: np.zeros(n) for f in others}})
+    chunked = pa.Table.from_batches(table.to_batches(max_chunksize=100))
+    for parallel in (True, False):
+        with pytest.raises(ValueError, match="binary values must be ASCII"):
+            model.predict(chunked, parallel=parallel)

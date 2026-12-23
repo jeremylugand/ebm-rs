@@ -41,6 +41,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ._ebm_rs import Model as _Model
+from ._ebm_rs import transpose_into as _transpose_into
 
 __all__ = ["Ebm", "ExplainableBoostingClassifier", "ExplainableBoostingRegressor", "Progress"]
 __version__ = "0.5.1"
@@ -319,7 +320,7 @@ class Ebm:
                     "a pandas Series is unsupported as input; pass a DataFrame or rows"
                 )
         if isinstance(X, np.ndarray):
-            return self._model.score_columns(op, self._numpy_specs(X), parallel, len(X))
+            return self._model.score_columns(op, self._numpy_specs(X, parallel), parallel, len(X))
         if isinstance(X, Mapping):
             specs = self._mapping_specs(X)
             if specs:
@@ -368,7 +369,7 @@ class Ebm:
             raise ValueError("X mixes rows and single values; expected a list of rows")
         return [_row_values(r) for r in X]
 
-    def _numpy_specs(self, X: np.ndarray) -> list[_Spec]:
+    def _numpy_specs(self, X: np.ndarray, parallel: bool) -> list[_Spec]:
         X = np.asarray(X)  # ndarray subclasses can change the shape of a column slice
         n = len(self.feature_names)
         if X.ndim == 1 and X.size:  # interpret's rule for 1-D input
@@ -382,7 +383,7 @@ class Ebm:
             )
         if X.shape[1] != n:
             raise ValueError(f"X has {X.shape[1]} columns but the model has {n} features")
-        return _matrix_specs(X)
+        return _matrix_specs(X, parallel)
 
     def _mapping_specs(self, X: Mapping[str, Any]) -> list[_Spec]:
         specs: list[_Spec] = []
@@ -551,13 +552,18 @@ def _plain_array(X: Any) -> Any:
     return X
 
 
-def _matrix_specs(X: np.ndarray) -> list[_Spec]:
-    """The columns of a 2-D array."""
+def _matrix_specs(X: np.ndarray, parallel: bool = True) -> list[_Spec]:
+    """The columns of a 2-D array. ``parallel`` only affects speed."""
     columns = range(X.shape[1])
     if X.dtype.kind in "iu":
         return [_integer_spec(X[:, j]) for j in columns]
     if X.dtype.kind in "bf":
         # Column-major, so each column is a contiguous view: no copy per column.
+        by_row = X.strides[1] == X.itemsize and not X.flags.f_contiguous
+        if by_row and X.flags.aligned and X.dtype in (np.float64, np.float32):
+            columns_first = np.zeros((X.shape[1], X.shape[0]))
+            _transpose_into(X, columns_first, parallel)
+            return [("numbers", column) for column in columns_first]
         Xf = _aligned(np.asfortranarray(X, dtype=np.float64))
         return [("numbers", Xf[:, j]) for j in columns]
     return [("values", X[:, j].tolist()) for j in columns]

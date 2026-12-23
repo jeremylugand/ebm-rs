@@ -190,7 +190,8 @@ brackets.
   each without waiting for each other.
 - **Small batches stay on one thread.** The `_par` methods only use other threads when
   the batch is big enough: at least 50,000 units, where a unit is one row times one
-  column binned or one term added. Below that, handing out the work costs more than it
+  column binned or one term added (multiclass models count more, as each class adds
+  work). Below that, handing out the work costs more than it
   saves. For example, 1,000 rows of `binary` take 18.9 µs with
   `predict_proba_batch_par`, as on one thread: they stay on the calling thread.
 - **For a production service scoring one row per request,** share one `Arc<Ebm>`

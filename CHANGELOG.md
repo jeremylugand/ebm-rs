@@ -6,6 +6,21 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+Batch scoring uses every core for more inputs. Results are the same.
+
+### Changed
+
+- Python: numpy arrays in C order, numpy's default, are read on every core and in
+  an order that suits the cache: 1M rows of 30 features take 25 ms instead of
+  116 ms (Apple M5, 10 cores), and 108 ms instead of 186 ms on one core. The same
+  goes for float32 arrays (24 ms instead of 71 ms). Arrays in Fortran order, still
+  the fastest (14 ms), are read in place as before.
+- Python: Arrow tables made of many small batches are scored on every core, several
+  batches at a time: the same rows in batches of 1,024 take 32 ms instead of 94 ms.
+- Multiclass models use threads from fewer rows, since each class adds work: with
+  100 classes and 10 terms, `predict_proba` of 2,000 rows takes 0.38 ms instead of
+  1.0 ms. Scoring binned rows follows the same rule.
+
 ## [0.5.1] - 2026-12-23
 
 Training now learns categories in a meaningful order, such as dates, about as well

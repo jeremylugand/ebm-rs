@@ -236,7 +236,7 @@ fn pair_scores<const ADD: bool, B0: BinIndex, B1: BinIndex>(
 fn for_row_chunks(
     out: &mut [f64],
     width: usize,
-    work_per_row: usize,
+    terms: usize,
     f: impl Fn(usize, &mut [f64]) + Sync,
 ) {
     let step = CHUNK * width;
@@ -244,25 +244,26 @@ fn for_row_chunks(
         return;
     }
     #[cfg(feature = "parallel")]
-    if binned_uses_threads(out.len(), width, work_per_row) {
+    if binned_uses_threads(out.len(), width, terms) {
         use rayon::prelude::*;
         out.par_chunks_mut(step)
             .enumerate()
             .for_each(|(i, chunk)| f(i * CHUNK, chunk));
         return;
     }
-    let _ = work_per_row;
+    let _ = terms;
     for (i, chunk) in out.chunks_mut(step).enumerate() {
         f(i * CHUNK, chunk);
     }
 }
 
-/// Whether filling `values` outputs, `width` per row and `work_per_row`
-/// table lookups per row, is worth spreading over threads. Only affects
+/// Whether filling `values` outputs, `width` per row, with `terms` table
+/// lookups per row (of `width` scores each), is worth spreading over threads. Only affects
 /// speed: both paths give identical results.
 #[cfg(feature = "parallel")]
-fn binned_uses_threads(values: usize, width: usize, work_per_row: usize) -> bool {
-    (values / width).saturating_mul(work_per_row) >= crate::batch::PAR_MIN_WORK
+fn binned_uses_threads(values: usize, width: usize, terms: usize) -> bool {
+    (values / width).saturating_mul(crate::batch::terms_work(terms, width))
+        >= crate::batch::PAR_MIN_WORK
 }
 
 impl Ebm {
