@@ -423,7 +423,7 @@ def test_arrow_validates_empty_and_ambiguous_schemas(m: ebm_rs.Ebm) -> None:
     assert m.decision_function(empty).shape == (0,)
     with pytest.raises(ValueError, match="predict_proba needs a classification model"):
         m.predict_proba(empty)
-    with pytest.raises(ValueError, match="no column named 'c'"):
+    with pytest.raises(KeyError, match="no column named 'c'"):
         m.predict(empty.select(["x"]))
     bad = pa.Table.from_batches([], schema=pa.schema([("x", pa.date32()), ("c", pa.string())]))
     with pytest.raises(ValueError, match="column 'x': unsupported type Date32"):
@@ -659,3 +659,42 @@ def test_pandas_categories_are_named_as_in_interpret(kind: str) -> None:
     ours = ebm_rs.ExplainableBoostingRegressor(**settings).fit(X, y)
     assert ours.ebm_.bins[0][0] == reference.bins_[0][0]
     np.testing.assert_allclose(ours.predict(X), expected, atol=0.2)
+
+
+def test_missing_columns_raise_key_errors(m: ebm_rs.Ebm) -> None:
+    """Of the same type and message for every input matched by name."""
+    pd = pytest.importorskip("pandas")
+    pa = pytest.importorskip("pyarrow")
+    pl = pytest.importorskip("polars")
+    columns = {"x": [0.5, 1.5]}
+    table = pa.table(columns)
+    many = pa.table({"x": np.zeros(100_000)}).to_batches(max_chunksize=1_000)
+    for x in (
+        columns,
+        pd.DataFrame(columns),
+        pl.DataFrame(columns),
+        table,
+        table[:0],
+        table.to_batches()[0],
+        pa.Table.from_batches(many),
+    ):
+        for call in (m.predict, m.explain, m.bin_rows, lambda x: m.predict(x, init_score=m)):
+            for parallel in (True, False):
+                method: Any = call
+                options = {} if call.__name__ == "<lambda>" else {"parallel": parallel}
+                with pytest.raises(KeyError) as missing:
+                    method(x, **options)
+                assert missing.value.args == ("input has no column named 'c'",)
+    for row in ({"x": 0.5}, UserDict(x=0.5)):
+        with pytest.raises(KeyError) as missing:
+            m.predict_one(row)
+        assert missing.value.args == ("row has no value for feature 'c'",)
+
+
+def test_errors_of_a_row_mapping_are_kept(m: ebm_rs.Ebm) -> None:
+    class Broken(UserDict):  # type: ignore[type-arg]
+        def __getitem__(self, key: str) -> float:
+            raise RuntimeError(f"can't read {key}")
+
+    with pytest.raises(RuntimeError, match="can't read x"):
+        m.predict_one(Broken(x=0.5, c="a"))
