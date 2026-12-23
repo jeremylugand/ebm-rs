@@ -1312,3 +1312,11 @@ fn pairs_with_huge_tables_rank_last() {
     // Last, but still picked when no other pair is left.
     assert_eq!(picked(1024, 1025, false, 2), "a & b");
 }
+
+/// Its callback must not take these from it: that would break code that
+/// trains inside `catch_unwind`.
+#[test]
+fn trainers_are_unwind_safe() {
+    fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    check::<EbmTrainer>();
+}
