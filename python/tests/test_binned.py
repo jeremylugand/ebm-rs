@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 import warnings
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -16,7 +12,6 @@ import pytest
 
 import ebm_rs
 
-FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 N = 3_000
 KINDS = ["binary", "regression", "multiclass"]
 
@@ -168,34 +163,3 @@ def test_a_model_without_features() -> None:
     assert (len(binned), binned.nbytes) == (3, 0)
     np.testing.assert_array_equal(model.predict(binned), [2, 2, 2])
     assert model.explain(binned).shape == (3, 0)
-
-
-@pytest.mark.skipif(not Path("/proc/self/task").exists() and sys.platform != "darwin", reason="ps")
-def test_one_thread_starts_no_other() -> None:
-    """``parallel=False`` starts no thread, even for many rows."""
-    code = f"""
-import os, subprocess, sys
-import numpy as np, ebm_rs
-model = ebm_rs.Ebm.load({str(FIXTURES / "regression.model.json")!r})
-X = {{name: np.zeros(300_000) for name in model.feature_names}}
-def threads():
-    if sys.platform == "darwin":
-        out = subprocess.run(["ps", "-M", str(os.getpid())], capture_output=True, text=True)
-        return len(out.stdout.splitlines()) - 1
-    return len(os.listdir("/proc/self/task"))
-before = threads()
-binned = model.bin_rows(X, parallel=False)
-model.predict(binned, parallel=False)
-model.explain(binned, parallel=False)
-model.term_contributions(0, binned, parallel=False)
-alone = threads()
-model.predict(binned)
-print(before, alone, threads())
-"""
-    env = {**os.environ, "RAYON_NUM_THREADS": "3"}
-    run = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
-    )
-    before, alone, after = map(int, run.stdout.split())
-    assert alone == before
-    assert after > before

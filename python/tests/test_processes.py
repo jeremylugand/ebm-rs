@@ -132,3 +132,35 @@ print(threads() > before or os.cpu_count() == 1, np.array_equal(one, many))
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.split() == ["0", "True", "True"]
+
+
+def test_binned_rows_with_parallel_false_start_no_thread() -> None:
+    code = """
+import os, subprocess, sys
+import numpy as np
+from ebm_rs import Ebm
+def threads():
+    if os.path.isdir("/proc/self/task"):
+        return len(os.listdir("/proc/self/task"))
+    lines = subprocess.run(["ps", "-M", str(os.getpid())], capture_output=True, text=True).stdout
+    return len(lines.splitlines()) - 1
+model = Ebm.load(sys.argv[1])
+X = {name: np.zeros(300_000) for name in model.feature_names}
+before = threads()
+binned = model.bin_rows(X, parallel=False)
+model.predict(binned, parallel=False)
+model.explain(binned, parallel=False)
+model.term_contributions(0, binned, parallel=False)
+print(threads() - before)
+model.predict(binned)
+print(threads() > before or os.cpu_count() == 1)
+"""
+    done = subprocess.run(  # noqa: S603 - our own code
+        [sys.executable, "-c", code, str(FIXTURE)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["0", "True"]
