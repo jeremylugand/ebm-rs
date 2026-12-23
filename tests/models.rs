@@ -830,3 +830,32 @@ fn integer_mask_of_the_wrong_length() {
         "column 0 has 2 values but a missing mask of length 1"
     );
 }
+
+#[test]
+fn missing_columns_are_rows_of_missing_values() {
+    let mut j = base();
+    let m = load(&j);
+    assert!(m.features().all(|f| f.is_used()));
+    let x = [0.5, 2.5];
+    let columns = [Column::Numbers(&x), Column::Missing(2)];
+    assert_eq!(m.decision_function_batch(&columns).unwrap(), [1.0, 3.0]);
+    let binned = m.bin_columns(&columns).unwrap();
+    assert_eq!(m.decision_function_binned(&binned).unwrap(), [1.0, 3.0]);
+    assert!(matches!(
+        m.decision_function_batch(&[Column::Numbers(&x), Column::Missing(3)]),
+        Err(Error::ColumnLength { column: 1, .. })
+    ));
+
+    // Without its term, `c` changes nothing.
+    j["ebm"]["terms"].as_array_mut().unwrap().pop();
+    let m = load(&j);
+    let used: Vec<bool> = m.features().map(|f| f.is_used()).collect();
+    assert_eq!(used, [true, false]);
+    assert!(!m.feature(1).unwrap().is_used());
+    let c = [Some("a"), Some("b")];
+    assert_eq!(
+        m.decision_function_batch(&columns).unwrap(),
+        m.decision_function_batch(&[Column::Numbers(&x), Column::Texts(&c)])
+            .unwrap()
+    );
+}

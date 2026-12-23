@@ -11,6 +11,7 @@ use crate::model::{Binning, Ebm, Feature, FeatureKind, Term, TermMeta, Value};
 pub struct FeatureRef<'m> {
     index: usize,
     feature: &'m Feature,
+    used: bool,
 }
 
 impl<'m> FeatureRef<'m> {
@@ -27,6 +28,12 @@ impl<'m> FeatureRef<'m> {
     /// How the feature is binned.
     pub fn kind(&self) -> FeatureKind {
         self.feature.kind
+    }
+
+    /// Whether some term reads the feature. If not, its values change
+    /// nothing: batches can have [`Column::Missing`] in their place.
+    pub fn is_used(&self) -> bool {
+        self.used
     }
 
     /// Number of binning levels. `interpret` bins a feature once per level:
@@ -231,7 +238,7 @@ impl Ebm {
     pub fn feature(&self, index: usize) -> Option<FeatureRef<'_>> {
         self.features
             .get(index)
-            .map(|feature| FeatureRef { index, feature })
+            .map(|feature| self.feature_ref(index, feature))
     }
 
     /// Every feature, in model order.
@@ -239,7 +246,15 @@ impl Ebm {
         self.features
             .iter()
             .enumerate()
-            .map(|(index, feature)| FeatureRef { index, feature })
+            .map(|(index, feature)| self.feature_ref(index, feature))
+    }
+
+    fn feature_ref<'m>(&'m self, index: usize, feature: &'m Feature) -> FeatureRef<'m> {
+        FeatureRef {
+            index,
+            feature,
+            used: self.used_features[index],
+        }
     }
 
     /// Number of terms.

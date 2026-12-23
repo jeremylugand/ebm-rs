@@ -211,13 +211,20 @@ fn convert_arrow(arr: &ArrayRef) -> std::result::Result<ArrowCol<'_>, String> {
     }
 }
 
-/// The index of the column of each feature name in `schema`.
-fn feature_indexes<'a>(
+/// The index in `schema` of the column of each name, or `None` for those that
+/// aren't `used`, whether there is one or not.
+fn feature_indexes(
     schema: &Schema,
-    names: impl Iterator<Item = &'a str>,
-) -> Result<Vec<usize>> {
+    names: &[&str],
+    used: impl Fn(usize) -> bool,
+) -> Result<Vec<Option<usize>>> {
     names
-        .map(|name| {
+        .iter()
+        .enumerate()
+        .map(|(j, &name)| {
+            if !used(j) {
+                return Ok(None);
+            }
             let mut matches = schema
                 .fields()
                 .iter()
@@ -229,7 +236,7 @@ fn feature_indexes<'a>(
             if matches.next().is_some() {
                 return Err(Error::DuplicateColumn(name.to_string()));
             }
-            Ok(index)
+            Ok(Some(index))
         })
         .collect()
 }
@@ -250,9 +257,9 @@ fn arrow_uses_threads(_rows: usize, _columns: usize) -> bool {
 /// `f(j, indexes[j])` for every feature `j`, in feature order, on rayon's
 /// thread pool when `parallel` is set (and the `parallel` feature is on).
 fn map_features<T: Send>(
-    indexes: &[usize],
+    indexes: &[Option<usize>],
     parallel: bool,
-    f: impl Fn(usize, usize) -> T + Sync,
+    f: impl Fn(usize, Option<usize>) -> T + Sync,
 ) -> Vec<T> {
     #[cfg(feature = "parallel")]
     if parallel {
@@ -280,6 +287,8 @@ impl Ebm {
     /// ```
     ///
     /// Columns are matched to features by name; other columns are ignored.
+    /// A feature that no term reads needs no column, and one it has isn't
+    /// read: `f` gets [`Column::Missing`] in its place.
     /// Supported types: numbers and booleans, integers of any width (kept
     /// exact), text and ASCII binary, decimals (binned by the text Python's
     /// `Decimal` shows), dictionaries of any of these (each category is
@@ -292,15 +301,14 @@ impl Ebm {
     /// `arrow-array` version this crate depends on.
     ///
     /// Fails with [`Error::MissingColumn`] or [`Error::DuplicateColumn`]
-    /// when a feature has no column or several, and with
-    /// [`Error::UnsupportedColumn`] for a column of another type.
+    /// when a feature some term reads has no column or several, and with
+    /// [`Error::UnsupportedColumn`] if its column is of another type.
     pub fn with_arrow_columns<T>(
         &self,
         batch: &RecordBatch,
         f: impl FnOnce(&[Column<'_>]) -> Result<T>,
     ) -> Result<T> {
-        let names: Vec<&str> = self.feature_names().collect();
-        arrow_columns(batch, &names, f)
+        self.arrow_columns(batch, false, f)
     }
 
     /// Multi-core [`with_arrow_columns`](Self::with_arrow_columns): a large
@@ -312,8 +320,17 @@ impl Ebm {
         batch: &RecordBatch,
         f: impl FnOnce(&[Column<'_>]) -> Result<T>,
     ) -> Result<T> {
+        self.arrow_columns(batch, true, f)
+    }
+
+    fn arrow_columns<T>(
+        &self,
+        batch: &RecordBatch,
+        parallel: bool,
+        f: impl FnOnce(&[Column<'_>]) -> Result<T>,
+    ) -> Result<T> {
         let names: Vec<&str> = self.feature_names().collect();
-        arrow_columns_par(batch, &names, f)
+        arrow_columns_impl(batch, &names, |j| self.used_features[j], parallel, f)
     }
 
     /// Bin the rows of every record batch, one batch after another, into one
@@ -345,9 +362,8 @@ impl Ebm {
             parts.push((batch, part));
             others = rest;
         }
-        let names: Vec<&str> = self.feature_names().collect();
         let bin = |(batch, out): (&RecordBatch, RowsMut<'_>)| {
-            arrow_columns_impl(batch, &names, parallel, |columns| {
+            self.arrow_columns(batch, parallel, |columns| {
                 let rows = self.check_columns(columns)?;
                 self.bin_rows(columns, out, rows, parallel);
                 Ok(())
@@ -378,7 +394,7 @@ pub fn arrow_columns<T>(
     names: &[&str],
     f: impl FnOnce(&[Column<'_>]) -> Result<T>,
 ) -> Result<T> {
-    arrow_columns_impl(batch, names, false, f)
+    arrow_columns_impl(batch, names, |_| true, false, f)
 }
 
 /// Multi-core [`arrow_columns`]: a large batch's columns are converted one
@@ -389,32 +405,47 @@ pub fn arrow_columns_par<T>(
     names: &[&str],
     f: impl FnOnce(&[Column<'_>]) -> Result<T>,
 ) -> Result<T> {
-    arrow_columns_impl(batch, names, true, f)
+    arrow_columns_impl(batch, names, |_| true, true, f)
 }
 
+/// The columns named `names`, with [`Column::Missing`] for those that aren't
+/// `used`.
 fn arrow_columns_impl<T>(
     batch: &RecordBatch,
     names: &[&str],
+    used: impl Fn(usize) -> bool,
     parallel: bool,
     f: impl FnOnce(&[Column<'_>]) -> Result<T>,
 ) -> Result<T> {
-    let indexes = feature_indexes(&batch.schema(), names.iter().copied())?;
-    let parallel = parallel && arrow_uses_threads(batch.num_rows(), indexes.len());
+    let indexes = feature_indexes(&batch.schema(), names, used)?;
+    let n_read = indexes.iter().flatten().count();
+    let parallel = parallel && arrow_uses_threads(batch.num_rows(), n_read);
     let normalized = map_features(&indexes, parallel, |_, i| {
-        normalize_arrow_decimals(batch.column(i).as_ref())
+        i.and_then(|i| normalize_arrow_decimals(batch.column(i).as_ref()))
     });
     // Every result, then the first error in feature order, so the error
     // names the same column with or without threads.
     let converted = map_features(&indexes, parallel, |j, i| {
-        convert_arrow(normalized[j].as_ref().unwrap_or_else(|| batch.column(i))).map_err(|reason| {
-            Error::UnsupportedColumn {
+        let Some(i) = i else {
+            return Ok(None);
+        };
+        let column = normalized[j].as_ref().unwrap_or_else(|| batch.column(i));
+        match convert_arrow(column) {
+            Ok(column) => Ok(Some(column)),
+            Err(reason) => Err(Error::UnsupportedColumn {
                 name: names[j].to_string(),
                 reason,
-            }
-        })
+            }),
+        }
     })
     .into_iter()
     .collect::<Result<Vec<_>>>()?;
-    let columns: Vec<Column<'_>> = converted.iter().map(ArrowCol::as_column).collect();
+    let columns: Vec<Column<'_>> = converted
+        .iter()
+        .map(|column| match column {
+            Some(column) => column.as_column(),
+            None => Column::Missing(batch.num_rows()),
+        })
+        .collect();
     f(&columns)
 }

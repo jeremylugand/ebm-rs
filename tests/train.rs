@@ -1320,3 +1320,28 @@ fn trainers_are_unwind_safe() {
     fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
     check::<EbmTrainer>();
 }
+
+#[test]
+fn missing_columns_train_as_missing_values() {
+    let train = Synthetic::new(1000, 1);
+    let target = Target::Values(&train.score);
+    let (nan, none) = (vec![f64::NAN; 1000], vec![None; 1000]);
+    let fit = |kind: FeatureKind, column: Column<'_>| {
+        fast(EbmTrainer::regressor())
+            .feature_kinds(&[Some(FeatureKind::Continuous), Some(kind)])
+            .fit(&["x", "none"], &[Column::Numbers(&train.x), column], target)
+            .unwrap()
+            .to_json_string()
+            .unwrap()
+    };
+    for (kind, same) in [
+        (FeatureKind::Continuous, Column::Numbers(&nan)),
+        (FeatureKind::Nominal, Column::Texts(&none)),
+    ] {
+        assert_eq!(fit(kind, Column::Missing(1000)), fit(kind, same));
+    }
+    assert_eq!(
+        ebm::train::default_kind(&Column::Missing(3)),
+        FeatureKind::Continuous
+    );
+}

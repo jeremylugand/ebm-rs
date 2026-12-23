@@ -235,8 +235,10 @@ Column names that aren't text go by their text: the columns of `pd.DataFrame(arr
 `"0"`, `"1"`, ... A model trained without names (on a numpy array) reads the columns of a
 table in order, if it has as many columns as the model has features.
 
-Extra columns are ignored. Missing values can be `None`, `NaN`, `pd.NA` or nulls.
-For a model without features, the first column in a mapping provides the row count.
+Extra columns are ignored. A feature that no term reads (after `remove_terms` in `interpret`,
+for example) needs no column in inputs matched by name, nor a key in a row's dict, and its
+values are never read. Missing values can be `None`, `NaN`, `pd.NA` or nulls.
+For a model without terms, the first column in a mapping provides the row count.
 
 Integers stay exact (Python and numpy ints, and integer columns of every input type),
 so on a categorical feature an ID-like code such as `12345678901234567` finds its
@@ -253,7 +255,7 @@ feature, `interpret` reads a Python bool as the category `"1"`/`"0"`, except whe
 other value in the column is text, bytes or an int (missing values, NaN included,
 don't count), where it reads `"True"`/`"False"`; ebm-rs always reads `"1"`/`"0"`, except in a pandas
 categorical, read as `interpret` does.
-Lists, tuples, dicts and sets are refused as values for any feature; `interpret` refuses them on categorical
+Lists, tuples, dicts and sets are refused as values for any feature a term reads; `interpret` refuses them on categorical
 features and scores them as unknown on continuous ones.
 
 ## Speed

@@ -452,6 +452,9 @@ struct Model {
     inner: RwLock<Arc<Ebm>>,
     /// Reused Python keys for single-row dictionary lookups.
     feature_keys: Vec<Py<PyString>>,
+    /// Per feature: whether some term reads it. The values of the others are
+    /// neither needed nor read. Edits don't change it.
+    used: Vec<bool>,
     /// Class labels as Python objects (empty for regression).
     classes: Vec<Py<PyAny>>,
     /// Whether what scoring doesn't need was kept when loading.
@@ -524,6 +527,7 @@ impl Model {
     }
 
     fn new(py: Python<'_>, ebm: Ebm, keep_all_fields: bool) -> PyResult<Self> {
+        let used = ebm.features().map(|f| f.is_used()).collect();
         let feature_keys = ebm
             .feature_names()
             .map(|name| PyString::new(py, name).unbind())
@@ -539,17 +543,23 @@ impl Model {
         Ok(Model {
             inner: RwLock::new(Arc::new(ebm)),
             feature_keys,
+            used,
             classes,
             keep_all_fields,
         })
     }
 
-    /// The row's values in feature order, from a mapping or a sequence.
+    /// The row's values in feature order, from a mapping (`None` for features
+    /// no term reads) or a sequence.
     fn row<'py>(&self, m: &Ebm, row: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let n = m.n_features();
         if let Ok(d) = row.cast::<PyDict>() {
             let mut items = Vec::with_capacity(n);
-            for key in &self.feature_keys {
+            for (key, &used) in self.feature_keys.iter().zip(&self.used) {
+                if !used {
+                    items.push(row.py().None().into_bound(row.py()));
+                    continue;
+                }
                 let key = key.bind(row.py());
                 let value = d.get_item(key)?.ok_or_else(|| {
                     PyKeyError::new_err(format!(
@@ -581,7 +591,14 @@ impl Model {
         if let Ok(mapping) = row.cast::<PyMapping>() {
             return m
                 .feature_names()
-                .map(|name| mapping.get_item(name))
+                .zip(&self.used)
+                .map(|(name, &used)| {
+                    if used {
+                        mapping.get_item(name)
+                    } else {
+                        Ok(row.py().None().into_bound(row.py()))
+                    }
+                })
                 .collect();
         }
         if row.is_instance_of::<PyString>() || row.is_instance_of::<PyBytes>() {
@@ -614,6 +631,10 @@ impl Model {
         let mut values = Vec::with_capacity(items.len());
         let mut owned_text = Vec::new();
         for (j, item) in items.iter().enumerate() {
+            if !self.used[j] {
+                values.push(Value::Missing);
+                continue;
+            }
             let value = match read_value(item, categorical(m, j))? {
                 Read::Value(value) => value,
                 Read::Text(text) => {
@@ -855,6 +876,7 @@ fn prepared_columns<'a>(
         .iter()
         .zip(values)
         .map(|(p, values)| match p {
+            Prepared::Missing(n) => Column::Missing(*n),
             Prepared::Numbers(v) => Column::Numbers(v),
             Prepared::Integers(v, missing) => Column::Integers {
                 values: v,
@@ -886,6 +908,7 @@ fn prepare<'a>(
         .map(|(j, s)| {
             let categorical = categorical(j);
             Ok(match s {
+                Spec::Missing(n) => Prepared::Missing(*n),
                 Spec::Numbers(a) => Prepared::Numbers(a.as_slice().map_err(value_error)?),
                 Spec::Integers(a, mask) => Prepared::Integers(
                     a.as_slice().map_err(value_error)?,
@@ -907,6 +930,8 @@ fn prepare<'a>(
 
 /// A column borrowed as plain Rust data, so scoring can run without the GIL.
 enum Prepared<'a> {
+    /// A feature no term reads: this many rows.
+    Missing(usize),
     Numbers(&'a [f64]),
     Integers(&'a [i64], Option<&'a [bool]>),
     Codes(&'a [i32], Vec<Read<'a>>),
@@ -969,6 +994,8 @@ fn object_column<'a>(
 
 /// A column spec from the Python layer, before borrowing it as a `Column`.
 enum Spec<'py> {
+    /// A feature no term reads: this many rows.
+    Missing(usize),
     Numbers(PyReadonlyArray1<'py, f64>),
     /// Values, and optional missing flags.
     Integers(
@@ -983,6 +1010,7 @@ fn parse_spec<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Spec<'py>> {
     if let Ok(t) = obj.cast::<PyTuple>() {
         let kind: String = t.get_item(0)?.extract()?;
         return match kind.as_str() {
+            "missing" => Ok(Spec::Missing(t.get_item(1)?.extract()?)),
             "numbers" => Ok(Spec::Numbers(t.get_item(1)?.extract()?)),
             "integers" => {
                 let mask = t.get_item(2)?;
@@ -1107,6 +1135,7 @@ impl Model {
         Model {
             inner: RwLock::new(self.ebm()),
             feature_keys: self.feature_keys.iter().map(|k| k.clone_ref(py)).collect(),
+            used: self.used.clone(),
             classes: self.classes.iter().map(|c| c.clone_ref(py)).collect(),
             keep_all_fields: self.keep_all_fields,
         }
@@ -1133,6 +1162,12 @@ impl Model {
                 FeatureKind::Ordinal => "ordinal",
             })
             .collect()
+    }
+
+    /// Per feature: whether some term reads it.
+    #[getter]
+    fn used_features(&self) -> Vec<bool> {
+        self.used.clone()
     }
 
     #[getter]
@@ -1338,7 +1373,8 @@ impl Model {
 
     /// Score a batch given as one column spec per feature, in feature order:
     /// `("numbers", float64 array)`, `("integers", int64 array, bool mask or
-    /// None)`, `("codes", int32 array, [categories])` or `("values", [python values])`.
+    /// None)`, `("codes", int32 array, [categories])`, `("values", [python values])`
+    /// or, for a feature no term reads, `("missing", number of rows)`.
     #[pyo3(signature = (op, specs, parallel = true, n_rows = 0, init = None))]
     fn score_columns(
         &self,
@@ -1414,7 +1450,13 @@ impl Model {
         let prepared = columns
             .iter()
             .enumerate()
-            .map(|(j, c)| object_column(c, categorical(&m, j)).map(Prepared::Objects))
+            .map(|(j, c)| {
+                if self.used[j] {
+                    object_column(c, categorical(&m, j)).map(Prepared::Objects)
+                } else {
+                    Ok(Prepared::Missing(n_rows))
+                }
+            })
             .collect::<PyResult<Vec<_>>>()?;
         self.score_prepared(py, op, &prepared, parallel, n_rows, init.as_ref())
     }
