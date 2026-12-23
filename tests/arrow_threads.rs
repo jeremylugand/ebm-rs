@@ -35,6 +35,8 @@ fn only_the_par_methods_use_other_threads() {
     }))
     .unwrap();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    m.bin_arrow_batches_with(&[batch.clone(), batch.clone()], false)
+        .unwrap();
 
     let one = m
         .with_arrow_columns(&batch, |columns| m.decision_function_batch(columns))

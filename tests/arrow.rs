@@ -420,3 +420,58 @@ fn the_first_unsupported_column_is_named_in_large_batches() {
         assert!(matches!(&err, Error::UnsupportedColumn { name, .. } if name == "x"));
     }
 }
+
+/// Bin `batches` on one thread and on several, and check that both give the
+/// scores of the batches, one after another.
+fn check_binned(m: &Ebm, batches: &[RecordBatch]) {
+    let want: Vec<f64> = batches.iter().flat_map(|b| scores(m, b).unwrap()).collect();
+    for binned in [
+        m.bin_arrow_batches(batches).unwrap(),
+        m.bin_arrow_batches_with(batches, false).unwrap(),
+    ] {
+        assert_eq!(binned.n_rows(), want.len());
+        assert_eq!(m.decision_function_binned(&binned).unwrap(), want);
+    }
+}
+
+#[test]
+fn batches_are_binned_one_after_another() {
+    let m = model();
+    let xs = [Some(0.5), Some(1.0), None, Some(2.5), Some(f64::NAN)];
+    let cs = [Some("a"), Some("c"), None, Some("10"), Some("zz")];
+    let rows = |n: usize| {
+        let x: Float64Array = (0..n).map(|i| xs[i % 5]).collect();
+        let c: StringArray = (0..n).map(|i| cs[(i / 5) % 5]).collect();
+        batch(vec![("x", Arc::new(x)), ("c", Arc::new(c))])
+    };
+    let one = rows(LARGE);
+    let sliced = |size: usize| -> Vec<RecordBatch> {
+        (0..LARGE)
+            .step_by(size)
+            .map(|start| one.slice(start, size.min(LARGE - start)))
+            .collect()
+    };
+    check_binned(&m, &sliced(LARGE));
+    check_binned(&m, &sliced(LARGE / 2));
+    check_binned(&m, &sliced(997));
+    check_binned(&m, &[rows(3), rows(0), rows(7)]);
+    check_binned(&m, &[rows(0)]);
+    check_binned(&m, &[]);
+}
+
+#[test]
+fn binning_reports_the_first_batch_it_cant_read() {
+    let m = model();
+    let column = |values: ArrayRef| batch(vec![("x", values.clone()), ("c", values)]);
+    let good = column(Arc::new(Float64Array::from(vec![1.0; LARGE])));
+    let dates = column(Arc::new(Date32Array::from(vec![1; LARGE])));
+    let no_c = batch(vec![("x", Arc::new(Float64Array::from(vec![1.0])))]);
+    for parallel in [true, false] {
+        let batches = [good.clone(), no_c.clone(), dates.clone()];
+        let err = m.bin_arrow_batches_with(&batches, parallel).unwrap_err();
+        assert!(matches!(&err, Error::MissingColumn(name) if name == "c"));
+        let batches = [good.clone(), dates.clone(), no_c.clone()];
+        let err = m.bin_arrow_batches_with(&batches, parallel).unwrap_err();
+        assert!(matches!(&err, Error::UnsupportedColumn { name, .. } if name == "x"));
+    }
+}

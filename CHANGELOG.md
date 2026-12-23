@@ -19,7 +19,9 @@ initial scores. Uncertainties are available.
 - Python: bin rows once with `Ebm.bin_rows(X)`, then give the resulting `Binned` in
   place of `X` to score them as many times as needed, after editing the model for
   example. `Ebm.term_contributions(term, X)` gives one term's contributions.
-- Rust: `Ebm::explain_binned`, every term's contribution to binned rows.
+- Rust: `Ebm::explain_binned`, every term's contribution to binned rows, and
+  `Ebm::bin_arrow_batches` (feature `arrow`), which bins many record batches into
+  one `Binned`, several at a time.
 - Python: `decision_function`, `predict_proba` and `predict` take `init_score`, as
   in `interpret`: an array of scores to start from, or a fitted model (an `Ebm` or
   a scikit-learn estimator). A model trained with one needs it to predict. The

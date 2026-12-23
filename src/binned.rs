@@ -95,16 +95,52 @@ impl Bins {
         }
     }
 
-    /// Bin `column` into rows `first_row..first_row + column.len()`.
-    fn fill(
-        &mut self,
-        binning: &crate::model::Binning,
-        column: &Column<'_>,
-        first_row: usize,
-        parallel: bool,
-    ) {
-        let rows = first_row..first_row + column.len();
-        with_bins!(self, v => bin_column_into(binning, column, &mut v[rows], parallel))
+    fn as_mut(&mut self) -> BinsMut<'_> {
+        match self {
+            Bins::U8(v) => BinsMut::U8(v),
+            Bins::U16(v) => BinsMut::U16(v),
+            Bins::U32(v) => BinsMut::U32(v),
+        }
+    }
+}
+
+/// The bins of some rows of a column, to fill.
+enum BinsMut<'a> {
+    U8(&'a mut [u8]),
+    U16(&'a mut [u16]),
+    U32(&'a mut [u32]),
+}
+
+impl<'a> BinsMut<'a> {
+    /// The first `rows` rows, and the others.
+    fn split_at(self, rows: usize) -> (Self, Self) {
+        macro_rules! split {
+            ($kind:ident, $bins:ident) => {{
+                let (first, others) = $bins.split_at_mut(rows);
+                (BinsMut::$kind(first), BinsMut::$kind(others))
+            }};
+        }
+        match self {
+            BinsMut::U8(v) => split!(U8, v),
+            BinsMut::U16(v) => split!(U16, v),
+            BinsMut::U32(v) => split!(U32, v),
+        }
+    }
+}
+
+/// Some rows of a [`Binned`], to fill: per slot of the model, their bins, or
+/// `None` when no term reads it. Separate rows can be filled on separate
+/// threads.
+pub(crate) struct RowsMut<'a>(Vec<Option<BinsMut<'a>>>);
+
+impl RowsMut<'_> {
+    /// The first `rows` rows, and the others.
+    pub(crate) fn split_at(self, rows: usize) -> (Self, Self) {
+        let columns = self.0.into_iter();
+        let (first, others) = columns
+            .map(|column| column.map(|bins| bins.split_at(rows)).unzip())
+            .unzip();
+        (RowsMut(first), RowsMut(others))
     }
 }
 
@@ -143,6 +179,12 @@ impl Binned {
     pub fn column(&self, feature: usize, level: usize) -> Option<BinColumn<'_>> {
         let slot = self.slots.iter().position(|&s| s == (feature, level))?;
         self.columns[slot].as_ref().map(Bins::as_column)
+    }
+
+    /// Every row, to fill.
+    pub(crate) fn rows_mut(&mut self) -> RowsMut<'_> {
+        let columns = self.columns.iter_mut();
+        RowsMut(columns.map(|c| c.as_mut().map(Bins::as_mut)).collect())
     }
 
     /// Number of bytes the bin indexes take.
@@ -267,13 +309,13 @@ fn for_row_chunks(
 /// are worth spreading over threads. Only affects speed: both paths give
 /// identical results.
 #[cfg(feature = "parallel")]
-fn binned_uses_threads(parallel: bool, rows: usize, k: usize, terms: usize) -> bool {
+pub(crate) fn binned_uses_threads(parallel: bool, rows: usize, k: usize, terms: usize) -> bool {
     parallel
         && rows.saturating_mul(crate::batch::terms_work(terms, k)) >= crate::batch::PAR_MIN_WORK
 }
 
 #[cfg(not(feature = "parallel"))]
-fn binned_uses_threads(_: bool, _: usize, _: usize, _: usize) -> bool {
+pub(crate) fn binned_uses_threads(_: bool, _: usize, _: usize, _: usize) -> bool {
     false
 }
 
@@ -379,21 +421,36 @@ impl Ebm {
                 n_rows: binned.n_rows,
             });
         }
-        let bin = |(slot, bins): (usize, &mut Option<Bins>)| {
+        let (_, from_first) = binned.rows_mut().split_at(first_row);
+        let (out, _) = from_first.split_at(rows);
+        self.bin_rows(columns, out, rows, parallel);
+        Ok(())
+    }
+
+    /// Bin `columns`, checked and of `rows` rows, into `out`, as many rows of
+    /// a [`Binned`] of this model's layout.
+    pub(crate) fn bin_rows(
+        &self,
+        columns: &[Column<'_>],
+        out: RowsMut<'_>,
+        rows: usize,
+        parallel: bool,
+    ) {
+        let bin = |(slot, bins): (usize, Option<BinsMut<'_>>)| {
             if let Some(bins) = bins {
                 let (fi, level) = self.slots[slot];
                 let binning = &self.features[fi].levels[level];
-                bins.fill(binning, &columns[fi], first_row, parallel);
+                with_bins!(BinsMut: bins, v => bin_column_into(binning, &columns[fi], v, parallel));
             }
         };
         #[cfg(feature = "parallel")]
         if binned_uses_threads(parallel, rows, 1, self.used_slots.len()) {
             use rayon::prelude::*;
-            binned.columns.par_iter_mut().enumerate().for_each(bin);
-            return Ok(());
+            out.0.into_par_iter().enumerate().for_each(bin);
+            return;
         }
-        binned.columns.iter_mut().enumerate().for_each(bin);
-        Ok(())
+        let _ = rows;
+        out.0.into_iter().enumerate().for_each(bin);
     }
 
     /// Raw scores of binned rows: `n_rows * n_scores` values, row-major,
