@@ -195,6 +195,76 @@ fn binned_data_is_refused_by_a_model_with_another_binning() {
     ));
 }
 
+/// The same numbers of bins, for other values.
+#[test]
+fn binned_data_is_refused_by_a_model_with_other_cuts_or_categories() {
+    let m = load(&small_model());
+    let x = [0.5, 1.7];
+    let c = [Some("a"), Some("b")];
+    let columns = [Column::Numbers(&x), Column::Texts(&c)];
+    let mut binned = m.bin_columns(&columns).unwrap();
+    let refused = |feature: usize, key: &str, bins: Json| {
+        let mut other = small_model();
+        other["ebm"]["features"][feature][key] = bins.clone();
+        let other = load(&other);
+        let mut filled = binned.clone();
+        for result in [
+            other.decision_function_binned(&binned).map(drop),
+            other.term_contributions_binned(1, &binned).map(drop),
+            other.bin_columns_into(&mut filled, 0, &columns),
+        ] {
+            assert!(matches!(result, Err(Error::BinnedMismatch)), "{bins}");
+        }
+    };
+    refused(0, "cuts", json!([[1.0, 2.5], [1.5]]));
+    refused(0, "cuts", json!([[1.0, 2.0], [1.6]]));
+    refused(1, "categories", json!([["a", "z"]]));
+    refused(1, "categories", json!([["b", "a"]]));
+    refused(1, "categories", json!([["a", ["b", "z"]]]));
+
+    // The same model, loaded again.
+    let again = load(&small_model());
+    again.bin_columns_into(&mut binned, 0, &columns).unwrap();
+    assert_eq!(
+        again.decision_function_binned(&binned).unwrap(),
+        m.decision_function_batch(&columns).unwrap()
+    );
+}
+
+/// Differences that change no value's bin.
+#[test]
+fn binned_data_is_shared_by_models_that_bin_alike() {
+    let model = |cut: f64, bin: [&str; 2], unread: f64, name: &str| {
+        load(&json!({"version": "1.0", "ebm": {
+            "outputs": [{"task": "regression", "link": "identity"}],
+            "intercept": [0.0],
+            "features": [
+                {"name": name, "type": "continuous", "cuts": [[cut], [unread]]},
+                {"name": "c", "type": "nominal", "categories": [[bin, "d"]]}
+            ],
+            "terms": [
+                {"term_features": [name], "scores": [0, 1, 2, 0]},
+                {"term_features": ["c"], "scores": [0, 10, 20, 0]}
+            ]
+        }}))
+    };
+    let m = model(0.0, ["a", "b"], 1.0, "x");
+    let x = [-1.0, -0.0, 0.0];
+    let c = [Some("a"), Some("b"), Some("d")];
+    let columns = [Column::Numbers(&x), Column::Texts(&c)];
+    let binned = m.bin_columns(&columns).unwrap();
+    for other in [
+        model(-0.0, ["a", "b"], 1.0, "x"),
+        model(0.0, ["b", "a"], 1.0, "x"),
+        model(0.0, ["a", "b"], 5.0, "x"), // cuts no term reads
+        model(0.0, ["a", "b"], 1.0, "y"),
+    ] {
+        let scores = other.decision_function_binned(&binned).unwrap();
+        assert_eq!(scores, [11.0, 12.0, 22.0]);
+        assert_eq!(scores, other.decision_function_batch(&columns).unwrap());
+    }
+}
+
 #[test]
 fn binned_methods_check_their_arguments() {
     let m = load(&small_model());

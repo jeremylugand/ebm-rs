@@ -37,6 +37,12 @@ initial scores. Uncertainties are available.
   100 classes and 10 terms, `predict_proba` of 2,000 rows takes 0.38 ms instead of
   1.0 ms. Scoring binned rows follows the same rule.
 
+### Fixed
+
+- Rust: a model refuses `Binned` rows (`Error::BinnedMismatch`) binned with other
+  cuts or categories. With the same numbers of bins, it accepted them and gave
+  wrong scores.
+
 ## [0.5.1] - 2026-12-23
 
 Training now learns categories in a meaningful order, such as dates, about as well

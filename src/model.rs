@@ -227,6 +227,26 @@ impl Binning {
         }
     }
 
+    /// A hash of what decides a value's bin, the number of bins aside: the
+    /// same for two binnings that put every value in the same bin, and, but
+    /// for a chance in 2^64, only for them.
+    pub(crate) fn fingerprint(&self) -> u64 {
+        use std::hash::BuildHasher;
+        let state = foldhash::quality::FixedState::default();
+        match self {
+            // -0.0 and 0.0 cut at the same place.
+            Binning::Continuous { cuts } => cuts
+                .as_slice()
+                .iter()
+                .fold(0, |hash, &cut| state.hash_one((hash, number_key(cut)))),
+            // The numeric maps come from the same names. A sum: the names of
+            // one bin may be listed in any order.
+            Binning::Categorical { lookup, .. } => lookup
+                .iter()
+                .fold(1, |sum: u64, entry| sum.wrapping_add(state.hash_one(entry))),
+        }
+    }
+
     pub(crate) fn bin(&self, value: Value<'_>) -> usize {
         match self {
             Binning::Continuous { cuts } => {
@@ -490,6 +510,14 @@ pub(crate) struct Feature {
     pub(crate) levels: Vec<Binning>,
 }
 
+/// How the values of a slot are binned; the default when no term reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SlotLayout {
+    pub(crate) n_bins: usize,
+    /// [`Binning::fingerprint`]: bins of other cuts mean other values.
+    pub(crate) fingerprint: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Term {
     pub(crate) name: String,
@@ -556,6 +584,8 @@ pub struct Ebm {
     pub(crate) slots: Vec<(usize, usize)>,
     /// The slots some term reads; only these need binning.
     pub(crate) used_slots: Vec<usize>,
+    /// Per slot: what [`Binned`](crate::Binned) data must agree on.
+    pub(crate) binned_layout: Vec<SlotLayout>,
     pub(crate) terms: Vec<Term>,
     /// One entry per term.
     pub(crate) term_meta: Vec<TermMeta>,
@@ -767,7 +797,16 @@ impl Ebm {
                 used[slot] = true;
             }
         }
-        let used_slots = (0..slots.len()).filter(|&s| used[s]).collect();
+        let used_slots: Vec<usize> = (0..slots.len()).filter(|&s| used[s]).collect();
+        let mut binned_layout = vec![SlotLayout::default(); slots.len()];
+        for &s in &used_slots {
+            let (fi, level) = slots[s];
+            let binning: &Binning = &features[fi].levels[level];
+            binned_layout[s] = SlotLayout {
+                n_bins: binning.n_bins(),
+                fingerprint: binning.fingerprint(),
+            };
+        }
         let edited_terms = vec![false; terms.len()];
 
         let extra = Extra {
@@ -781,6 +820,7 @@ impl Ebm {
             features,
             slots,
             used_slots,
+            binned_layout,
             terms,
             term_meta,
             intercept,

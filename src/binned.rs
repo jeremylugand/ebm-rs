@@ -13,7 +13,7 @@
 use crate::access::BinIndex;
 use crate::batch::{Column, bin_column_into, check_output, output_buffer, output_len};
 use crate::error::{Error, Result};
-use crate::model::{Ebm, Term};
+use crate::model::{Ebm, SlotLayout, Term};
 
 /// Run `$body` with `$bins` bound to the slice inside a [`Bins`], or with
 /// `BinColumn:` first inside a [`BinColumn`], monomorphized for each index
@@ -108,17 +108,17 @@ impl Bins {
 /// number of bins (`u8` up to 256 bins, as interactions usually have).
 ///
 /// It can be scored by the model that binned it, or by any model with the
-/// same features, binning levels and number of bins (the same model after
-/// edits to its scores, typically). For a model with other cuts or
-/// categories but the same numbers of bins, the bins mean different things:
-/// bin with the model you score with.
+/// same cuts and categories, feature by feature (the same model after edits
+/// to its scores, typically). Any other model refuses it with
+/// [`Error::BinnedMismatch`]: its bins stand for other values. Features are
+/// told apart by their position, not their name, as in the batch methods.
 #[derive(Debug, Clone)]
 pub struct Binned {
     n_rows: usize,
-    /// Per slot of the model: its number of bins, or 0 when no term reads
-    /// it. Scoring checks that the model's layout is the same, so every bin
-    /// is within its term's table.
-    layout: Vec<usize>,
+    /// Per slot of the model: how it is binned. Scoring checks that the
+    /// model's layout is the same, so every bin is within its term's table
+    /// and stands for the same values.
+    layout: Vec<SlotLayout>,
     /// Per slot: the bins of every row, or `None` when no term reads it.
     columns: Vec<Option<Bins>>,
     /// Per slot: its feature index and binning level.
@@ -267,18 +267,8 @@ fn binned_uses_threads(values: usize, width: usize, terms: usize) -> bool {
 }
 
 impl Ebm {
-    /// Per slot: its number of bins, or 0 when no term reads it.
-    fn binned_layout(&self) -> Vec<usize> {
-        let mut layout = vec![0; self.slots.len()];
-        for &s in &self.used_slots {
-            let (fi, level) = self.slots[s];
-            layout[s] = self.features[fi].levels[level].n_bins();
-        }
-        layout
-    }
-
     fn check_binned(&self, binned: &Binned) -> Result<()> {
-        if binned.layout == self.binned_layout() {
+        if binned.layout == self.binned_layout {
             Ok(())
         } else {
             Err(Error::BinnedMismatch)
@@ -320,10 +310,10 @@ impl Ebm {
     ///
     /// Fails with [`Error::OutputTooLarge`] if the bins can't be allocated.
     pub fn new_binned(&self, n_rows: usize) -> Result<Binned> {
-        let layout = self.binned_layout();
-        let columns = layout
+        let columns = self
+            .binned_layout
             .iter()
-            .map(|&n_bins| {
+            .map(|&SlotLayout { n_bins, .. }| {
                 (n_bins > 0)
                     .then(|| Bins::zeros(n_bins, n_rows))
                     .transpose()
@@ -331,7 +321,7 @@ impl Ebm {
             .collect::<Result<_>>()?;
         Ok(Binned {
             n_rows,
-            layout,
+            layout: self.binned_layout.clone(),
             columns,
             slots: self.slots.clone(),
         })
