@@ -19,6 +19,7 @@ use arrow_array::{Array, ArrayRef, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Schema};
 
 use crate::batch::Column;
+use crate::binned::{Binned, RowsMut};
 use crate::error::{Error, Result};
 use crate::model::{Ebm, Value};
 
@@ -313,6 +314,55 @@ impl Ebm {
     ) -> Result<T> {
         let names: Vec<&str> = self.feature_names().collect();
         arrow_columns_par(batch, &names, f)
+    }
+
+    /// Bin the rows of every record batch, one batch after another, into one
+    /// [`Binned`], as [`bin_columns`](Self::bin_columns) bins columns. Read
+    /// the batches' columns as [`with_arrow_columns`](Self::with_arrow_columns)
+    /// does.
+    ///
+    /// Uses rayon's thread pool when there are enough rows in all, even in
+    /// many small batches, with the `parallel` feature (on by default).
+    /// Fails like `with_arrow_columns`, for the first batch it can't read.
+    pub fn bin_arrow_batches(&self, batches: &[RecordBatch]) -> Result<Binned> {
+        self.bin_arrow_batches_with(batches, true)
+    }
+
+    /// [`bin_arrow_batches`](Self::bin_arrow_batches), on the calling thread
+    /// unless `parallel`. For the Python bindings.
+    #[doc(hidden)]
+    pub fn bin_arrow_batches_with(
+        &self,
+        batches: &[RecordBatch],
+        parallel: bool,
+    ) -> Result<Binned> {
+        let n_rows = batches.iter().map(RecordBatch::num_rows).sum();
+        let mut binned = self.new_binned(n_rows)?;
+        let mut others = binned.rows_mut();
+        let mut parts = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let (part, rest) = others.split_at(batch.num_rows());
+            parts.push((batch, part));
+            others = rest;
+        }
+        let names: Vec<&str> = self.feature_names().collect();
+        let bin = |(batch, out): (&RecordBatch, RowsMut<'_>)| {
+            arrow_columns_impl(batch, &names, parallel, |columns| {
+                let rows = self.check_columns(columns)?;
+                self.bin_rows(columns, out, rows, parallel);
+                Ok(())
+            })
+        };
+        #[cfg(feature = "parallel")]
+        if crate::binned::binned_uses_threads(parallel, n_rows, 1, self.used_slots.len()) {
+            use rayon::prelude::*;
+            let done: Vec<Result<()>> = parts.into_par_iter().map(bin).collect();
+            // In order, so the error is the first batch's that has one.
+            done.into_iter().collect::<Result<()>>()?;
+            return Ok(binned);
+        }
+        parts.into_iter().try_for_each(bin)?;
+        Ok(binned)
     }
 }
 

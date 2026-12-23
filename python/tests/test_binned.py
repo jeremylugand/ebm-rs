@@ -88,6 +88,10 @@ def test_binned_rows_give_the_same(kind: str) -> None:
     assert binned.nbytes % len(many) == 0
     for parallel in (True, False):
         check(model, binned, many, parallel=parallel)
+    batches = pa.Table.from_pandas(many).to_batches(max_chunksize=1_000)
+    for parallel in (True, False):
+        binned = model.bin_rows(pa.Table.from_batches(batches), parallel=parallel)
+        check(model, binned, many)
 
 
 @pytest.mark.parametrize("kind", KINDS)

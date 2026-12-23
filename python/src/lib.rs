@@ -1048,30 +1048,6 @@ fn score_record_batch(
     .map_err(|e| e.to_string())
 }
 
-/// Bin record batches of `n_rows` rows in all, one after another.
-fn bin_record_batches(
-    m: &Ebm,
-    batches: &[RecordBatch],
-    n_rows: usize,
-    parallel: bool,
-) -> Result<Binned, String> {
-    let mut binned = m.new_binned(n_rows).map_err(|e| e.to_string())?;
-    let mut first_row = 0;
-    for batch in batches {
-        let bin = |columns: &[Column<'_>]| {
-            m.bin_columns_into_with(&mut binned, first_row, columns, parallel)
-        };
-        if parallel {
-            m.with_arrow_columns_par(batch, bin)
-        } else {
-            m.with_arrow_columns(batch, bin)
-        }
-        .map_err(|e| e.to_string())?;
-        first_row += batch.num_rows();
-    }
-    Ok(binned)
-}
-
 #[pymethods]
 impl Model {
     /// Load a model from the JSON written by interpret's `ebm.to_json(path)`.
@@ -1470,7 +1446,8 @@ impl Model {
                     .collect::<Result<_, _>>()?;
             }
             if matches!(op, Op::Bin) {
-                return bin_record_batches(&m, &batches, n, parallel).map(Output::Binned);
+                let binned = m.bin_arrow_batches_with(&batches, parallel);
+                return binned.map(Output::Binned).map_err(|e| e.to_string());
             }
             let score = |batch| score_record_batch(&m, op, batch, parallel);
             // Batches too small to be split are spread over the threads;
