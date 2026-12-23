@@ -46,7 +46,9 @@ from ._ebm_rs import transpose_into as _transpose_into
 __all__ = ["Ebm", "ExplainableBoostingClassifier", "ExplainableBoostingRegressor", "Progress"]
 __version__ = "0.5.1"
 
-_Op = Literal["decision_function", "predict_proba", "predict", "explain"]
+_Op = Literal[
+    "decision_function", "predict_proba", "predict", "explain", "predict_with_uncertainty"
+]
 # One column of a batch, as the compiled module expects it.
 _Spec = (
     tuple[Literal["numbers"], NDArray[np.float64]]
@@ -293,6 +295,22 @@ class Ebm:
         ``(n, n_terms, n_classes)`` for multiclass. Same as interpret's
         ``eval_terms``."""
         return self._score("explain", X, parallel)
+
+    def predict_with_uncertainty(
+        self, X: Any, init_score: Any = None, *, parallel: bool = True
+    ) -> np.ndarray:
+        """Raw scores and their uncertainties, shape ``(n, 2)``, as interpret's
+        method: the mean and the standard deviation of the scores of the bags
+        the model averages, each trained on other rows. They are scores before
+        the link function: log-odds for a binary classifier.
+
+        Needs the scores of each bag: load the model with
+        ``keep_all_fields=True``, from a file saved with ``detail="all"``.
+        Models trained by ebm-rs have them. Edited terms add no uncertainty.
+        Multiclass models are refused, as interpret can't do them either. See
+        :meth:`decision_function` for ``init_score``."""
+        init = self._init(init_score, X)
+        return self._score("predict_with_uncertainty", X, parallel, init)
 
     # ---- single rows ------------------------------------------------------
 

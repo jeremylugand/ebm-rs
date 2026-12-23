@@ -840,7 +840,7 @@ impl Ebm {
         self.terms.iter().map(|t| t.name.as_str())
     }
 
-    fn check_row(&self, row: &[Value<'_>]) -> Result<()> {
+    pub(crate) fn check_row(&self, row: &[Value<'_>]) -> Result<()> {
         if row.len() != self.features.len() {
             return Err(Error::RowLength {
                 expected: self.features.len(),
@@ -852,7 +852,7 @@ impl Ebm {
 
     /// Bin the row into every slot and pass the bin indexes to `f`, using a
     /// stack buffer for typical models so scoring a row doesn't allocate.
-    fn with_bins<T>(&self, row: &[Value<'_>], f: impl FnOnce(&[usize]) -> T) -> T {
+    pub(crate) fn with_bins<T>(&self, row: &[Value<'_>], f: impl FnOnce(&[usize]) -> T) -> T {
         let fill = |bins: &mut [usize]| {
             for &slot in &self.used_slots {
                 let (fi, level) = self.slots[slot];
@@ -862,7 +862,7 @@ impl Ebm {
         with_row_buffer(self.slots.len(), fill, f)
     }
 
-    fn term_offset(term: &Term, bins: &[usize]) -> usize {
+    pub(crate) fn term_offset(term: &Term, bins: &[usize]) -> usize {
         term.dims
             .iter()
             .map(|&(slot, stride)| bins[slot] * stride)

@@ -44,6 +44,7 @@ mod kept;
 mod model;
 #[cfg(feature = "train")]
 pub mod train;
+mod uncertainty;
 mod write;
 
 pub use access::{BinIndex, BinLayout, BinningRef, FeatureRef, TermRef};

@@ -202,6 +202,18 @@ let proba = model.predict_proba_from_scores(&scores)?; // or predict_from_scores
 The same methods give probabilities from the scores of binned rows. Their `_par` versions
 use every core.
 
+### Uncertainty
+
+`predict_with_uncertainty` gives a row's raw score and how much it varies between the
+model's bags (their standard deviation), as in `interpret`, and
+`predict_with_uncertainty_batch` (or `_batch_par`) that of many rows. The scores of each
+bag must be loaded, from a file saved with `detail="all"`:
+
+```rust
+let model = Ebm::from_path_with("model.json", &LoadOptions::new().keep_all_fields(true))?;
+let [score, deviation] = model.predict_with_uncertainty(&row)?;
+```
+
 ### Arrow
 
 With the `arrow` feature, read the feature columns from an Arrow `RecordBatch` (from

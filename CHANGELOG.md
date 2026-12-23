@@ -7,10 +7,15 @@ All notable changes to this project are listed here. The format follows
 ## [Unreleased]
 
 Batch scoring uses every core for more inputs, with the same results, and takes
-initial scores.
+initial scores. Uncertainties are available.
 
 ### Added
 
+- `predict_with_uncertainty`, as in `interpret`: each row's raw score and its
+  standard deviation across the model's bags, for regression and binary models that
+  have the scores of each bag (loaded with `keep_all_fields`, or trained by
+  ebm-rs). In Python, on `Ebm` and the estimators; in Rust, for a row or a batch
+  (`predict_with_uncertainty_batch`, and `_par`).
 - Python: `decision_function`, `predict_proba` and `predict` take `init_score`, as
   in `interpret`: an array of scores to start from, or a fitted model (an `Ebm` or
   a scikit-learn estimator). A model trained with one needs it to predict. The

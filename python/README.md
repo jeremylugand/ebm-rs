@@ -68,6 +68,20 @@ model.predict_proba(df, init_score=base_model)  # an Ebm or a scikit-learn estim
 An array is added to the scores, before the link function. A model's predictions for `df`
 are first turned into scores. `explain` and the `*_one` methods don't take it.
 
+`predict_with_uncertainty` gives each row's raw score and how much it varies between the
+bags the model averages, as in `interpret`: two columns, the mean and the standard
+deviation, before the link function (log-odds for a binary classifier).
+
+```python
+fitted_ebm.to_json("model.json", detail="all")  # with the scores of each bag
+
+model = Ebm.load("model.json", keep_all_fields=True)  # or from_interpret(...)
+score, deviation = model.predict_with_uncertainty(df).T
+```
+
+It needs a regression or binary model: `interpret` has no uncertainties for multiclass
+ones either.
+
 ## Inspecting and editing a model
 
 The model's binning and score tables are available as in `interpret`, and can be
