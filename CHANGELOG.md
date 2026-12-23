@@ -6,7 +6,18 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
-Batch scoring uses every core for more inputs. Results are the same.
+Batch scoring uses every core for more inputs, with the same results, and takes
+initial scores.
+
+### Added
+
+- Python: `decision_function`, `predict_proba` and `predict` take `init_score`, as
+  in `interpret`: an array of scores to start from, or a fitted model (an `Ebm` or
+  a scikit-learn estimator). A model trained with one needs it to predict. The
+  estimators take it too.
+- Rust: `Ebm::predict_proba_from_scores` and `Ebm::predict_from_scores` (and their
+  `_par` versions) turn raw scores into probabilities and predictions: after adding
+  an offset, or from the scores of binned rows.
 
 ### Changed
 

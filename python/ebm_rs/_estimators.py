@@ -297,13 +297,15 @@ class _ExplainableBoosting(_Base):
 
     # ---- scoring ----------------------------------------------------------
 
-    def decision_function(self, X: Any) -> np.ndarray:
-        """Raw additive scores: shape ``(n,)``, or ``(n, n_classes)`` for multiclass."""
-        return self._ebm().decision_function(X)
+    def decision_function(self, X: Any, init_score: Any = None) -> np.ndarray:
+        """Raw additive scores: shape ``(n,)``, or ``(n, n_classes)`` for multiclass.
+        See :meth:`Ebm.decision_function` for ``init_score``."""
+        return self._ebm().decision_function(X, init_score)
 
-    def predict(self, X: Any) -> np.ndarray:
-        """Class labels for a classifier, or predicted values for a regressor."""
-        return self._ebm().predict(X)
+    def predict(self, X: Any, init_score: Any = None) -> np.ndarray:
+        """Class labels for a classifier, or predicted values for a regressor.
+        See :meth:`Ebm.decision_function` for ``init_score``."""
+        return self._ebm().predict(X, init_score)
 
     def eval_terms(self, X: Any) -> np.ndarray:
         """Each term's contribution per row, as interpret's ``eval_terms``."""
@@ -410,9 +412,10 @@ class ExplainableBoostingClassifier(_ClassifierMixin, _ExplainableBoosting):
         self.cat_smooth = cat_smooth
         self.random_state = random_state
 
-    def predict_proba(self, X: Any) -> np.ndarray:
-        """Class probabilities, shape ``(n, n_classes)``."""
-        return self._ebm().predict_proba(X)
+    def predict_proba(self, X: Any, init_score: Any = None) -> np.ndarray:
+        """Class probabilities, shape ``(n, n_classes)``.
+        See :meth:`Ebm.decision_function` for ``init_score``."""
+        return self._ebm().predict_proba(X, init_score)
 
 
 class ExplainableBoostingRegressor(_RegressorMixin, _ExplainableBoosting):

@@ -266,17 +266,26 @@ class Ebm:
 
     # ---- batches ----------------------------------------------------------
 
-    def decision_function(self, X: Any, *, parallel: bool = True) -> np.ndarray:
-        """Raw additive scores: shape ``(n,)``, or ``(n, n_classes)`` for multiclass."""
-        return self._score("decision_function", X, parallel)
+    def decision_function(
+        self, X: Any, init_score: Any = None, *, parallel: bool = True
+    ) -> np.ndarray:
+        """Raw additive scores: shape ``(n,)``, or ``(n, n_classes)`` for multiclass.
 
-    def predict_proba(self, X: Any, *, parallel: bool = True) -> np.ndarray:
-        """Class probabilities, shape ``(n, n_classes)``."""
-        return self._score("predict_proba", X, parallel)
+        ``init_score``, as in interpret, is what the scores start from: an
+        array of the same shape, added to them, or a fitted model (an ``Ebm``
+        or a scikit-learn estimator), whose predictions for ``X`` are turned
+        into scores. Give the one the model was trained with, if any."""
+        return self._score("decision_function", X, parallel, self._init(init_score, X))
 
-    def predict(self, X: Any, *, parallel: bool = True) -> np.ndarray:
-        """Class labels for a classifier, or predicted values for a regressor."""
-        out = self._score("predict", X, parallel)
+    def predict_proba(self, X: Any, init_score: Any = None, *, parallel: bool = True) -> np.ndarray:
+        """Class probabilities, shape ``(n, n_classes)``. See
+        :meth:`decision_function` for ``init_score``."""
+        return self._score("predict_proba", X, parallel, self._init(init_score, X))
+
+    def predict(self, X: Any, init_score: Any = None, *, parallel: bool = True) -> np.ndarray:
+        """Class labels for a classifier, or predicted values for a regressor.
+        See :meth:`decision_function` for ``init_score``."""
+        out = self._score("predict", X, parallel, self._init(init_score, X))
         return out if self._classes is None else self._classes[out]
 
     def explain(self, X: Any, *, parallel: bool = True) -> np.ndarray:
@@ -309,47 +318,75 @@ class Ebm:
 
     # ---- input dispatch ---------------------------------------------------
 
-    def _score(self, op: _Op, X: Any, parallel: bool) -> np.ndarray:
+    def _init(self, init_score: Any, X: Any) -> NDArray[np.float64] | None:
+        """``init_score`` as one row of scores after another. The number of
+        rows is checked against ``X`` when scoring."""
+        if init_score is None:
+            return None
+        k = self._model.n_scores
+        predictions = _model_predictions(init_score, X)
+        if predictions is not None:
+            # Certain predictions (a probability of 0 or 1) are infinite scores.
+            scores = _link_scores(*predictions, self.link)
+        else:
+            scores = np.asarray(_plain_array(init_score), dtype=np.float64)
+            if not np.isfinite(scores).all():
+                raise ValueError("init_score cannot contain missing values or infinities")
+        shape = scores.shape
+        if k == 1:
+            scores = np.atleast_1d(scores.squeeze())  # (n, 1) is (n,), as in interpret
+        elif scores.ndim == 1 and scores.size in (0, k):  # no rows, or one
+            scores = scores.reshape(-1, k)
+        if scores.ndim != (1 if k == 1 else 2) or (k > 1 and scores.shape[1] != k):
+            expected = "(rows,)" if k == 1 else f"(rows, {k})"
+            raise ValueError(f"init_score has shape {shape}, expected {expected}")
+        return _aligned(np.ascontiguousarray(scores)).reshape(-1)
+
+    def _score(
+        self, op: _Op, X: Any, parallel: bool, init: NDArray[np.float64] | None = None
+    ) -> np.ndarray:
         X = _plain_array(X)
         pd = sys.modules.get("pandas")
         if pd is not None:
             if isinstance(X, pd.DataFrame):
-                return self._model.score_columns(op, self._pandas_specs(X), parallel, len(X))
+                return self._model.score_columns(op, self._pandas_specs(X), parallel, len(X), init)
             if isinstance(X, pd.Series):
                 raise ValueError(
                     "a pandas Series is unsupported as input; pass a DataFrame or rows"
                 )
         if isinstance(X, np.ndarray):
-            return self._model.score_columns(op, self._numpy_specs(X, parallel), parallel, len(X))
+            return self._model.score_columns(
+                op, self._numpy_specs(X, parallel), parallel, len(X), init
+            )
         if isinstance(X, Mapping):
             specs = self._mapping_specs(X)
             if specs:
-                return self._model.score_columns(op, specs, parallel)
+                return self._model.score_columns(op, specs, parallel, init=init)
             # With no model features, the first column still gives the batch size.
             column = next(iter(X.values()), ())
             if isinstance(column, (str, bytes, bytearray)):
                 raise TypeError("expected a 1-D array of values for a column")
             n_rows = len(column) if isinstance(column, Sized) else sum(1 for _ in column)
-            return self._model.score_columns(op, specs, parallel, n_rows)
+            return self._model.score_columns(op, specs, parallel, n_rows, init)
         if isinstance(X, (list, tuple)):
             # Value by value, as single rows: numpy would infer one type for all.
             try:
-                return self._model.score_rows(op, X, parallel)
+                return self._model.score_rows(op, X, parallel, init)
             except ValueError as e:
                 if not str(e).startswith("expected a list of rows"):
                     raise
-            return self._model.score_rows(op, self._rows_as_lists(X), parallel)
+            return self._model.score_rows(op, self._rows_as_lists(X), parallel, init)
         if hasattr(X, "__arrow_c_stream__"):
-            return self._model.score_arrow(op, _without_polars_nulls(X), parallel)
+            return self._model.score_arrow(op, _without_polars_nulls(X), parallel, init)
         if hasattr(X, "__arrow_c_array__"):  # a single record batch, from any Arrow library
-            return self._model.score_arrow_batch(op, X, parallel)
+            return self._model.score_arrow_batch(op, X, parallel, init)
         if type(X).__name__ == "LazyFrame":
             raise TypeError("call .collect() on the polars LazyFrame first")
         if isinstance(X, (str, bytes, bytearray)):
             raise TypeError("expected a batch of feature values, got text")
         if hasattr(X, "__array__"):  # array-likes with their own dtype
-            return self._score(op, np.asarray(X), parallel)
-        return self._score(op, list(X), parallel)
+            return self._score(op, np.asarray(X), parallel, init)
+        return self._score(op, list(X), parallel, init)
 
     def _rows_as_lists(self, X: list[Any] | tuple[Any, ...]) -> list[Any]:
         """Rows that aren't lists or tuples, read by position as interpret does:
@@ -424,6 +461,55 @@ class Ebm:
                 raise ValueError(f"input has more than one column named {name!r}")
             specs.append(_pandas_column_spec(name, s, kinds[name] == "continuous"))
         return specs
+
+
+def _model_predictions(model: Any, X: Any) -> tuple[bool, NDArray[np.float64]] | None:
+    """Whether ``model`` is a classifier, and its probabilities or predicted
+    values for ``X``. ``None`` if it isn't a model."""
+    kind: str | None
+    if isinstance(model, Ebm):
+        kind = "classifier" if model.task == "classification" else "regressor"
+    elif hasattr(model, "__sklearn_tags__"):
+        kind = model.__sklearn_tags__().estimator_type
+    else:
+        kind = getattr(model, "_estimator_type", None)  # scikit-learn before 1.6
+    if kind not in ("classifier", "regressor"):
+        if callable(getattr(model, "predict", None)):
+            raise TypeError(
+                f"init_score is a {type(model).__name__}, neither an Ebm nor a scikit-learn "
+                "classifier or regressor: pass its scores for X as an array"
+            )
+        return None
+    classifier = kind == "classifier"
+    values = model.predict_proba(X) if classifier else model.predict(X)
+    return classifier, np.asarray(values, dtype=np.float64)
+
+
+def _link_scores(classifier: bool, values: NDArray[np.float64], link: str) -> NDArray[np.float64]:
+    """A model's probabilities or predicted values as scores for ``link``, as
+    interpret's ``link_func``."""
+    if classifier != (link not in ("identity", "log")):
+        raise ValueError(
+            "init_score must be a model of the same kind: a classifier for a classifier, "
+            "a regressor for a regressor"
+        )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if link == "identity":
+            return values
+        if link == "log":
+            return np.log(values)
+        if link == "monoclassification":  # certain whatever the scores
+            return np.zeros(len(values))
+        if link == "logit":
+            if values.ndim != 2 or values.shape[1] != 2:
+                raise ValueError(
+                    f"init_score gives probabilities of shape {values.shape}, expected (rows, 2)"
+                )
+            p = values[:, 1] / values.sum(axis=1)
+            scores: NDArray[np.float64] = np.log(p / (1.0 - p))
+        else:
+            scores = np.log(values / values.max(axis=-1, keepdims=True))
+        return scores
 
 
 def _unpickle(cls: type[Ebm], json_str: str, keep_all_fields: bool) -> Ebm:

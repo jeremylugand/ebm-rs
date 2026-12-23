@@ -186,6 +186,22 @@ the binned rows 2.8 ms and one term's contributions 0.14 ms, against 13 ms for
 `decision_function_batch_par`. These methods use every core for large batches when the
 `parallel` feature is on.
 
+### Offsets
+
+To add a score known for each row (`init_score` in `interpret`), change the scores, then
+turn them into probabilities or predictions:
+
+```rust
+let mut scores = model.decision_function_batch(&columns)?;
+for (score, offset) in scores.iter_mut().zip(&offsets) {
+    *score += offset;
+}
+let proba = model.predict_proba_from_scores(&scores)?; // or predict_from_scores
+```
+
+The same methods give probabilities from the scores of binned rows. Their `_par` versions
+use every core.
+
 ### Arrow
 
 With the `arrow` feature, read the feature columns from an Arrow `RecordBatch` (from

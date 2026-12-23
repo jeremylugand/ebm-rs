@@ -195,9 +195,40 @@ fn check_batch(name: &str, mode: Mode) {
         other => panic!("unexpected task {other:?}"),
     };
 
+    // Starting from the scores gives the same results.
+    assert_eq!(model.predict_from_scores(&scores).unwrap(), predictions);
+    match &proba {
+        Some(p) => assert_eq!(&model.predict_proba_from_scores(&scores).unwrap(), p),
+        None => assert!(matches!(
+            model.predict_proba_from_scores(&scores),
+            Err(ebm::Error::NotClassifier)
+        )),
+    }
+    for result in [
+        model.predict_from_scores(&scores[..k + 1]).map(|_| ()),
+        model.predict_from_scores(&scores[..k - 1]).map(|_| ()),
+    ] {
+        assert_eq!(k == 1, result.is_ok());
+        if let Err(e) = result {
+            assert!(matches!(e, ebm::Error::ScoresLength { n_scores, .. } if n_scores == k));
+        }
+    }
+
     // The multi-core methods must give bit-identical results.
     #[cfg(feature = "parallel")]
     {
+        // Enough scores for threads, and a last chunk that isn't full.
+        let many = scores.repeat(120_000 / scores.len());
+        assert_eq!(
+            model.predict_from_scores_par(&many).unwrap(),
+            model.predict_from_scores(&many).unwrap()
+        );
+        if proba.is_some() {
+            assert_eq!(
+                model.predict_proba_from_scores_par(&many).unwrap(),
+                model.predict_proba_from_scores(&many).unwrap()
+            );
+        }
         assert_eq!(model.decision_function_batch_par(&columns).unwrap(), scores);
         assert_eq!(model.predict_batch_par(&columns).unwrap(), predictions);
         assert_eq!(model.explain_batch_par(&columns).unwrap(), explained);

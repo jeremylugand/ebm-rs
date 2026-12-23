@@ -13,6 +13,7 @@ exclude_globs = ["src/train/**"]
 # strategies agree (parallel vs sequential, grid lookup vs binary search).
 exclude_re = [
     "Ebm::use_threads",   # parallel or sequential batch
+    "scores_use_threads", # parallel or sequential predictions from scores
     "column_uses_threads", # parallel or sequential column binning
     "binned_uses_threads", # parallel or sequential binned scoring
     "Cuts::bucket",       # any monotonic bucketing gives the same counts
